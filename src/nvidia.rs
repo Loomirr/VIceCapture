@@ -1,0 +1,628 @@
+use std::{
+    ffi::{c_char, c_void},
+    os::windows::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    ptr,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use libloading::os::windows::{
+    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LOAD_LIBRARY_SEARCH_USER_DIRS,
+    Library,
+};
+use windows::{
+    Win32::{
+        Graphics::Direct3D11::ID3D11Texture2D,
+        System::LibraryLoader::{AddDllDirectory, RemoveDllDirectory},
+    },
+    core::{Interface, PCWSTR},
+};
+
+use crate::{
+    capture::Mode,
+    config::{Quality, RtxMode},
+};
+
+type Handle = *mut c_void;
+type Selector = *const c_char;
+type Status = i32;
+type SetImage = unsafe extern "C" fn(Handle, Selector, *const NvImage) -> Status;
+type EffectOperation = unsafe extern "C" fn(Handle) -> Status;
+type MapImage = unsafe extern "C" fn(*mut NvImage, Handle) -> Status;
+type Transfer =
+    unsafe extern "C" fn(*const NvImage, *mut NvImage, f32, Handle, *mut NvImage) -> Status;
+
+// Layout from NVIDIA's NvCVImage API for Windows x64.
+#[repr(C)]
+#[derive(Default)]
+struct NvImage {
+    width: u32,
+    height: u32,
+    pitch: u32,
+    format: u32,
+    component_type: u32,
+    pixel_bytes: u8,
+    component_bytes: u8,
+    components: u8,
+    layout: u8,
+    memory: u8,
+    colorspace: u8,
+    reserved: [u8; 2],
+    pixels: *mut c_void,
+    delete_ptr: *mut c_void,
+    delete_proc: Option<unsafe extern "C" fn(*mut c_void)>,
+    buffer_bytes: u64,
+}
+
+const _: () = assert!(size_of::<NvImage>() == 64);
+const RGBA: u32 = 6;
+const U8: u32 = 1;
+const INTERLEAVED: u32 = 0;
+const CUDA_MEMORY: u32 = 1;
+
+pub struct Vfg {
+    api: Api,
+    cuda: Cuda,
+    effect: Handle,
+    stream: Handle,
+    mapped: [NvImage; 3],
+    images: [NvImage; 3],
+    textures: [ID3D11Texture2D; 3],
+    copied: Option<(usize, u64)>,
+}
+
+struct Api {
+    create: unsafe extern "C" fn(Selector, *mut Handle) -> Status,
+    destroy: unsafe extern "C" fn(Handle),
+    version: unsafe extern "C" fn(*mut u32) -> Status,
+    set_stream: unsafe extern "C" fn(Handle, Selector, Handle) -> Status,
+    set_u32: unsafe extern "C" fn(Handle, Selector, u32) -> Status,
+    set_f32: unsafe extern "C" fn(Handle, Selector, f32) -> Status,
+    set_image: SetImage,
+    load: EffectOperation,
+    run: unsafe extern "C" fn(Handle, i32) -> Status,
+    init_texture: unsafe extern "C" fn(*mut NvImage, *mut c_void) -> Status,
+    allocate: unsafe extern "C" fn(*mut NvImage, u32, u32, u32, u32, u32, u32, u32) -> Status,
+    deallocate: unsafe extern "C" fn(*mut NvImage),
+    map: MapImage,
+    unmap: MapImage,
+    transfer: Transfer,
+    _effects: Library,
+    _feature: Library,
+    _image: Library,
+    _ngx: Option<Library>,
+    _model: Option<Library>,
+    _cuda: Option<Library>,
+    _directory: DllDirectory,
+}
+
+struct DllDirectory(*mut c_void);
+
+impl Drop for DllDirectory {
+    fn drop(&mut self) {
+        let _ = unsafe { RemoveDllDirectory(self.0) };
+    }
+}
+
+struct Cuda {
+    context: Handle,
+    device: i32,
+    release: unsafe extern "system" fn(i32) -> Status,
+    push: unsafe extern "system" fn(Handle) -> Status,
+    pop: unsafe extern "system" fn(*mut Handle) -> Status,
+    create_stream: unsafe extern "system" fn(*mut Handle, u32) -> Status,
+    destroy_stream: unsafe extern "system" fn(Handle) -> Status,
+    synchronize: unsafe extern "system" fn(Handle) -> Status,
+    _driver: Library,
+}
+
+impl Cuda {
+    fn new(luid: [u8; 8]) -> Result<Self> {
+        unsafe {
+            let driver = Library::load_with_flags("nvcuda.dll", LOAD_LIBRARY_SEARCH_SYSTEM32)?;
+            let init: unsafe extern "system" fn(u32) -> Status = symbol(&driver, b"cuInit")?;
+            let count: unsafe extern "system" fn(*mut i32) -> Status =
+                symbol(&driver, b"cuDeviceGetCount")?;
+            let get: unsafe extern "system" fn(*mut i32, i32) -> Status =
+                symbol(&driver, b"cuDeviceGet")?;
+            let get_luid: unsafe extern "system" fn(*mut u8, *mut u32, i32) -> Status =
+                symbol(&driver, b"cuDeviceGetLuid")?;
+            let retain: unsafe extern "system" fn(*mut Handle, i32) -> Status =
+                symbol(&driver, b"cuDevicePrimaryCtxRetain")?;
+            check(init(0), "Initializing CUDA driver")?;
+            let mut devices = 0;
+            check(count(&mut devices), "Counting CUDA devices")?;
+            let mut matched = None;
+            for ordinal in 0..devices {
+                let mut device = 0;
+                let mut candidate = [0; 8];
+                let mut mask = 0;
+                check(get(&mut device, ordinal), "Opening CUDA device")?;
+                if get_luid(candidate.as_mut_ptr(), &mut mask, device) == 0
+                    && candidate == luid
+                    && mask != 0
+                {
+                    matched = Some(device);
+                    break;
+                }
+            }
+            let device = matched.context("CUDA could not match the Direct3D graphics adapter")?;
+            let mut cuda = Self {
+                context: ptr::null_mut(),
+                device,
+                release: symbol(&driver, b"cuDevicePrimaryCtxRelease_v2")?,
+                push: symbol(&driver, b"cuCtxPushCurrent_v2")?,
+                pop: symbol(&driver, b"cuCtxPopCurrent_v2")?,
+                create_stream: symbol(&driver, b"cuStreamCreate")?,
+                destroy_stream: symbol(&driver, b"cuStreamDestroy_v2")?,
+                synchronize: symbol(&driver, b"cuStreamSynchronize")?,
+                _driver: driver,
+            };
+            check(
+                retain(&mut cuda.context, device),
+                "Retaining primary CUDA context",
+            )?;
+            Ok(cuda)
+        }
+    }
+
+    fn enter(&self) -> Result<CurrentCuda> {
+        check(
+            unsafe { (self.push)(self.context) },
+            "Selecting CUDA context",
+        )?;
+        Ok(CurrentCuda(self.pop))
+    }
+}
+
+impl Drop for Cuda {
+    fn drop(&mut self) {
+        if !self.context.is_null() {
+            unsafe {
+                (self.release)(self.device);
+            }
+        }
+    }
+}
+
+struct CurrentCuda(unsafe extern "system" fn(*mut Handle) -> Status);
+
+impl Drop for CurrentCuda {
+    fn drop(&mut self) {
+        unsafe {
+            (self.0)(&mut ptr::null_mut());
+        }
+    }
+}
+
+impl Api {
+    fn load(dir: &Path, feature_name: &str, model_name: Option<&str>) -> Result<Self> {
+        let dir = std::path::absolute(dir)?;
+        let dir = if dir.join("NVVideoEffects.dll").is_file() {
+            dir
+        } else {
+            dir.join("bin")
+        };
+        let wide: Vec<_> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let cookie = unsafe { AddDllDirectory(PCWSTR(wide.as_ptr())) };
+        if cookie.is_null() {
+            return Err(windows::core::Error::from_thread())
+                .with_context(|| format!("Opening NVIDIA runtime directory {}", dir.display()));
+        }
+        let directory = DllDirectory(cookie);
+        let open = |name: &str| {
+            let path = dir.join(name);
+            // Restrict dependency resolution to the supplied SDK directory and Windows' default safe locations.
+            unsafe {
+                Library::load_with_flags(
+                    &path,
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+                        | LOAD_LIBRARY_SEARCH_SYSTEM32
+                        | LOAD_LIBRARY_SEARCH_USER_DIRS,
+                )
+            }
+            .with_context(|| format!("Loading {}", path.display()))
+        };
+        let cuda = dir
+            .join("cudart64_12.dll")
+            .is_file()
+            .then(|| open("cudart64_12.dll"))
+            .transpose()?;
+        let image = open("NVCVImage.dll")?;
+        let ngx = dir
+            .join("nvngxruntime.dll")
+            .is_file()
+            .then(|| open("nvngxruntime.dll"))
+            .transpose()?;
+        let effects = open("NVVideoEffects.dll")?;
+        let model = model_name.map(open).transpose()?;
+        let feature = open(feature_name)?;
+        unsafe {
+            Ok(Self {
+                create: symbol(&effects, b"NvVFX_CreateEffect")?,
+                destroy: symbol(&effects, b"NvVFX_DestroyEffect")?,
+                version: symbol(&effects, b"NvVFX_GetVersion")?,
+                set_stream: symbol(&effects, b"NvVFX_SetCudaStream")?,
+                set_u32: symbol(&effects, b"NvVFX_SetU32")?,
+                set_f32: symbol(&effects, b"NvVFX_SetF32")?,
+                set_image: symbol(&effects, b"NvVFX_SetImage")?,
+                load: symbol(&effects, b"NvVFX_Load")?,
+                run: symbol(&effects, b"NvVFX_Run")?,
+                init_texture: symbol(&image, b"NvCVImage_InitFromD3D11Texture")?,
+                allocate: symbol(&image, b"NvCVImage_Alloc")?,
+                deallocate: symbol(&image, b"NvCVImage_Dealloc")?,
+                map: symbol(&image, b"NvCVImage_MapResource")?,
+                unmap: symbol(&image, b"NvCVImage_UnmapResource")?,
+                transfer: symbol(&image, b"NvCVImage_Transfer")?,
+                _effects: effects,
+                _feature: feature,
+                _image: image,
+                _ngx: ngx,
+                _model: model,
+                _cuda: cuda,
+                _directory: directory,
+            })
+        }
+    }
+
+    fn copy_texture(
+        &self,
+        sdk: &mut NvImage,
+        texture: &mut NvImage,
+        stream: Handle,
+        output: bool,
+    ) -> Result<()> {
+        let sdk = ptr::from_mut(sdk);
+        let texture = ptr::from_mut(texture);
+        let (source, destination) = if output {
+            (sdk, texture)
+        } else {
+            (texture, sdk)
+        };
+        unsafe {
+            check((self.map)(texture, stream), "Mapping Direct3D texture")?;
+            let transfer = (self.transfer)(source, destination, 1.0, stream, ptr::null_mut());
+            let unmap = (self.unmap)(texture, stream);
+            check(transfer, "Copying NVIDIA video texture")?;
+            check(unmap, "Unmapping Direct3D texture")
+        }
+    }
+
+    fn release<'a>(
+        &self,
+        cuda: &Cuda,
+        effect: Handle,
+        stream: Handle,
+        images: impl Iterator<Item = &'a mut NvImage>,
+    ) {
+        let Ok(_context) = cuda.enter() else { return };
+        unsafe {
+            if !stream.is_null() {
+                (cuda.synchronize)(stream);
+            }
+            if !effect.is_null() {
+                (self.destroy)(effect);
+            }
+            for image in images {
+                if !image.delete_ptr.is_null() || !image.pixels.is_null() {
+                    (self.deallocate)(image);
+                }
+            }
+            if !stream.is_null() {
+                (cuda.destroy_stream)(stream);
+            }
+        }
+    }
+}
+
+impl Vfg {
+    pub fn new(
+        dir: &Path,
+        mode: Mode,
+        quality: Quality,
+        multiplier: u32,
+        scene_detection: bool,
+        textures: [&ID3D11Texture2D; 3],
+        luid: [u8; 8],
+    ) -> Result<Box<Self>> {
+        let cuda = Cuda::new(luid)?;
+        let api = Api::load(dir, "nvVFXVideoFrameGeneration.dll", None)?;
+        let mut effect = Box::new(Self {
+            api,
+            cuda,
+            effect: ptr::null_mut(),
+            stream: ptr::null_mut(),
+            mapped: Default::default(),
+            images: Default::default(),
+            textures: textures.map(Clone::clone),
+            copied: None,
+        });
+        let _current = effect.cuda.enter()?;
+        unsafe {
+            let api = &effect.api;
+            let mut version = 0;
+            check((api.version)(&mut version), "Reading NVIDIA SDK version")?;
+            check(
+                (effect.cuda.create_stream)(&mut effect.stream, 1),
+                "Creating CUDA stream",
+            )?;
+            check(
+                (api.create)(c"VideoFrameGeneration".as_ptr(), &mut effect.effect),
+                "Creating NVIDIA VFG",
+            )?;
+            check(
+                (api.set_stream)(effect.effect, c"CudaStream".as_ptr(), effect.stream),
+                "Setting CUDA stream",
+            )?;
+            for (name, value) in [
+                (c"InputWidth", mode.width),
+                (c"InputHeight", mode.height),
+                (c"Mode", quality as u32),
+                (
+                    c"AutomaticShotChangeDetectionEnabled",
+                    u32::from(scene_detection),
+                ),
+            ] {
+                check(
+                    (api.set_u32)(effect.effect, name.as_ptr(), value),
+                    "Configuring NVIDIA VFG",
+                )?;
+            }
+            check((api.load)(effect.effect), "Loading NVIDIA VFG model")?;
+            check(
+                (api.set_u32)(effect.effect, c"FrameMultiplier".as_ptr(), multiplier),
+                "Selecting NVIDIA VFG multiplier",
+            )?;
+            for index in 0..3 {
+                check(
+                    (api.allocate)(
+                        &mut effect.images[index],
+                        mode.width,
+                        mode.height,
+                        RGBA,
+                        U8,
+                        INTERLEAVED,
+                        CUDA_MEMORY,
+                        32,
+                    ),
+                    "Allocating CUDA image",
+                )?;
+                check(
+                    (api.init_texture)(&mut effect.mapped[index], effect.textures[index].as_raw()),
+                    "Registering Direct3D texture with CUDA",
+                )?;
+            }
+            check(
+                (api.set_image)(effect.effect, c"DstImage0".as_ptr(), &effect.images[2]),
+                "Binding NVIDIA VFG output",
+            )?;
+        }
+        Ok(effect)
+    }
+
+    pub fn generate(
+        &mut self,
+        previous: (usize, u64),
+        current: (usize, u64),
+        index: u32,
+    ) -> Result<()> {
+        let _context = self.cuda.enter()?;
+        unsafe {
+            let api = &self.api;
+            if self.copied != Some(current) {
+                if self.copied != Some(previous) {
+                    api.copy_texture(
+                        &mut self.images[previous.0],
+                        &mut self.mapped[previous.0],
+                        self.stream,
+                        false,
+                    )?;
+                }
+                api.copy_texture(
+                    &mut self.images[current.0],
+                    &mut self.mapped[current.0],
+                    self.stream,
+                    false,
+                )?;
+                check(
+                    (api.set_image)(self.effect, c"SrcImage0".as_ptr(), &self.images[previous.0]),
+                    "Binding previous NVIDIA VFG input",
+                )?;
+                check(
+                    (api.set_image)(self.effect, c"SrcImage1".as_ptr(), &self.images[current.0]),
+                    "Binding current NVIDIA VFG input",
+                )?;
+                self.copied = Some(current);
+            }
+            check(
+                (api.set_u32)(self.effect, c"FrameIndex".as_ptr(), index),
+                "Selecting interpolated frame",
+            )?;
+            check((api.run)(self.effect, 0), "Generating NVIDIA VFG frame")?;
+            api.copy_texture(&mut self.images[2], &mut self.mapped[2], self.stream, true)?;
+            // Unmapping makes this texture available to D3D. Wait for CUDA here so timing and deadline decisions include inference.
+            check(
+                (self.cuda.synchronize)(self.stream),
+                "Synchronizing NVIDIA VFG output",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Vfg {
+    fn drop(&mut self) {
+        self.api.release(
+            &self.cuda,
+            self.effect,
+            self.stream,
+            self.mapped.iter_mut().chain(&mut self.images),
+        );
+    }
+}
+
+pub struct Vsr {
+    api: Api,
+    cuda: Cuda,
+    effect: Handle,
+    stream: Handle,
+    mapped: [NvImage; 2],
+    buffers: [NvImage; 2],
+    _textures: Option<[ID3D11Texture2D; 2]>,
+}
+
+// The loader transfers ownership of the unopened D3D bindings to the render thread.
+// Every CUDA operation selects the retained context on its calling thread.
+unsafe impl Send for Vsr {}
+
+impl Vsr {
+    pub fn new(
+        dir: &Path,
+        mode: RtxMode,
+        strength: u32,
+        input: (u32, u32),
+        output: (u32, u32),
+        luid: [u8; 8],
+    ) -> Result<Box<Self>> {
+        let cuda = Cuda::new(luid)?;
+        let api = Api::load(dir, "nvVFXVideoSuperRes.dll", Some("nvngx_vsr.dll"))?;
+        let mut vsr = Box::new(Self {
+            api,
+            cuda,
+            effect: ptr::null_mut(),
+            stream: ptr::null_mut(),
+            mapped: Default::default(),
+            buffers: Default::default(),
+            _textures: None,
+        });
+        let _current = vsr.cuda.enter()?;
+        let api = &vsr.api;
+        unsafe {
+            let mut version = 0;
+            check((api.version)(&mut version), "Reading NVIDIA SDK version")?;
+            check(
+                (vsr.cuda.create_stream)(&mut vsr.stream, 1),
+                "Creating RTX CUDA stream",
+            )?;
+            check(
+                (api.create)(c"VideoSuperRes".as_ptr(), &mut vsr.effect),
+                "Creating RTX Video Super Resolution",
+            )?;
+            for (buffer, (width, height)) in vsr.buffers.iter_mut().zip([input, output]) {
+                check(
+                    (api.allocate)(
+                        buffer,
+                        width,
+                        height,
+                        RGBA,
+                        U8,
+                        INTERLEAVED,
+                        CUDA_MEMORY,
+                        32,
+                    ),
+                    "Allocating RTX CUDA image",
+                )?;
+            }
+            check(
+                (api.set_image)(vsr.effect, c"SrcImage0".as_ptr(), &vsr.buffers[0]),
+                "Binding RTX input",
+            )?;
+            check(
+                (api.set_image)(vsr.effect, c"DstImage0".as_ptr(), &vsr.buffers[1]),
+                "Binding RTX output",
+            )?;
+            check(
+                (api.set_stream)(vsr.effect, c"CudaStream".as_ptr(), vsr.stream),
+                "Setting RTX CUDA stream",
+            )?;
+            check(
+                (api.set_u32)(vsr.effect, c"QualityLevel".as_ptr(), mode.sdk_value()),
+                "Setting RTX quality",
+            )?;
+            check(
+                (api.set_f32)(vsr.effect, c"Strength".as_ptr(), strength as f32 / 100.0),
+                "Setting RTX strength",
+            )?;
+            check((api.load)(vsr.effect), "Loading RTX Video Super Resolution")?;
+        }
+        Ok(vsr)
+    }
+
+    pub fn bind(&mut self, textures: [&ID3D11Texture2D; 2]) -> Result<()> {
+        let _context = self.cuda.enter()?;
+        self._textures = Some(textures.map(Clone::clone));
+        for (image, texture) in self.mapped.iter_mut().zip(textures) {
+            check(
+                unsafe { (self.api.init_texture)(image, texture.as_raw()) },
+                "Registering RTX Direct3D texture",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn process(&mut self) -> Result<()> {
+        let _context = self.cuda.enter()?;
+        self.api.copy_texture(
+            &mut self.buffers[0],
+            &mut self.mapped[0],
+            self.stream,
+            false,
+        )?;
+        unsafe {
+            check(
+                (self.api.run)(self.effect, 0),
+                "Running RTX Video Super Resolution",
+            )?;
+        }
+        self.api
+            .copy_texture(&mut self.buffers[1], &mut self.mapped[1], self.stream, true)?;
+        unsafe {
+            check(
+                (self.cuda.synchronize)(self.stream),
+                "Synchronizing RTX video output",
+            )
+        }
+    }
+}
+
+impl Drop for Vsr {
+    fn drop(&mut self) {
+        self.api.release(
+            &self.cuda,
+            self.effect,
+            self.stream,
+            self.mapped.iter_mut().chain(&mut self.buffers),
+        );
+    }
+}
+
+pub fn find_sdk(explicit: Option<&Path>) -> Result<PathBuf> {
+    let configured = explicit
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("VICE_CAPTURE_NVIDIA_SDK").map(PathBuf::from));
+    if let Some(path) = configured {
+        return Ok(path);
+    }
+    let executable = std::env::current_exe()?;
+    let parent = executable
+        .parent()
+        .context("Executable directory is unavailable")?;
+    let dir = parent.join("runtime").join("nvidia-vfg");
+    ensure!(
+        dir.is_dir(),
+        "Set --sdk-dir to an existing NVIDIA Maxine VFG runtime directory"
+    );
+    Ok(dir)
+}
+
+unsafe fn symbol<T: Copy>(library: &Library, name: &[u8]) -> Result<T> {
+    unsafe { library.get(name).map(|symbol| *symbol) }
+        .with_context(|| format!("Loading {}", String::from_utf8_lossy(name)))
+}
+
+fn check(status: Status, action: &str) -> Result<()> {
+    if status != 0 {
+        bail!("{action} returned NVIDIA status {status}");
+    }
+    Ok(())
+}

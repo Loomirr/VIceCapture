@@ -1,0 +1,447 @@
+use crate::config::*;
+use anyhow::{Context, Result, ensure};
+
+pub const CAPTURE: usize = 5;
+pub const PROFILES: usize = 6;
+pub const TABS: [&str; 7] = [
+    "Frame gen",
+    "RTX video",
+    "Display",
+    "Controls",
+    "HUD",
+    "Capture",
+    "Profiles",
+];
+pub enum Input {
+    Choices(&'static [&'static str]),
+    Number,
+    Device(super::devices::Kind),
+    Profile(usize),
+    Benchmark,
+    Reading(usize),
+}
+pub struct Field {
+    pub label: &'static str,
+    pub hint: &'static str,
+    pub input: Input,
+    pub read: fn(&Settings) -> String,
+    pub write: fn(&mut Settings, &str) -> Result<()>,
+}
+macro_rules! choices {
+    ($name:literal, $hint:literal, $field:ident, [$($label:literal => $value:expr),+]) => {
+        Field {
+            label: $name,
+            hint: $hint,
+            input: Input::Choices(&[$($label),+]),
+            read: |settings| {
+                [$($value),+].iter().position(|v| *v == settings.$field)
+                    .expect("current value is selectable").to_string()
+            },
+            write: |settings, selection| {
+                let index = selection.parse::<usize>()?;
+                settings.$field = *[$($value),+].get(index).context("Choose a value")?;
+                Ok(())
+            }
+        }
+    };
+}
+macro_rules! toggle {
+    ($name:literal, $hint:literal, $field:ident) => {
+        choices!($name, $hint, $field, ["Off" => false, "On" => true])
+    };
+}
+macro_rules! number {
+    ($name:literal,$hint:literal,$field:ident,$valid:expr,$message:literal) => {
+        Field {
+            label: $name,
+            hint: $hint,
+            input: Input::Number,
+            read: |s| s.$field.to_string(),
+            write: |s, v| {
+                let value = v.trim().parse().context($message)?;
+                ensure!(($valid)(value), $message);
+                s.$field = value;
+                Ok(())
+            },
+        }
+    };
+}
+pub const RTX: usize = 1;
+pub const FAMILY: usize = 1;
+pub const TIER: usize = 2;
+const MODELS: [[Option<RtxMode>; 4]; 5] = {
+    use RtxMode::*;
+    [
+        [Some(Low), Some(Medium), Some(High), Some(Ultra)],
+        [
+            Some(GameLow),
+            Some(GameMedium),
+            Some(GameHigh),
+            Some(GameUltra),
+        ],
+        [None, Some(StreamingMedium), None, Some(StreamingUltra)],
+        [
+            Some(DenoiseLow),
+            Some(DenoiseMedium),
+            Some(DenoiseHigh),
+            Some(DenoiseUltra),
+        ],
+        [
+            Some(DeblurLow),
+            Some(DeblurMedium),
+            Some(DeblurHigh),
+            Some(DeblurUltra),
+        ],
+    ]
+};
+fn model_indices(mode: RtxMode) -> (usize, usize) {
+    MODELS
+        .iter()
+        .enumerate()
+        .find_map(|(f, row)| row.iter().position(|m| *m == Some(mode)).map(|q| (f, q)))
+        .expect("all RTX modes have a family and tier")
+}
+fn model(f: usize, q: usize) -> Result<RtxMode> {
+    MODELS
+        .get(f)
+        .and_then(|row| row.get(q))
+        .copied()
+        .flatten()
+        .context("Choose an available RTX model")
+}
+pub fn available_tier(f: usize, q: usize) -> usize {
+    (q..4).find(|&tier| MODELS[f][tier].is_some()).unwrap_or(q)
+}
+
+const fn action(label: &'static str, hint: &'static str, input: Input) -> Field {
+    Field {
+        label,
+        hint,
+        input,
+        read: |_| String::new(),
+        write: |_, _| Ok(()),
+    }
+}
+macro_rules! profile {
+    ($n:literal,$title:literal) => {
+        Field {
+            label: $title,
+            hint: "Rename, recall or store these effects.",
+            input: Input::Profile($n),
+            read: |s| s.profiles[$n].name.clone(),
+            write: |s, v| {
+                let name = v.trim();
+                ensure!(
+                    !name.is_empty() && name.chars().count() <= 32,
+                    "Enter a name of 1–32 characters"
+                );
+                s.profiles[$n].name = name.to_owned();
+                Ok(())
+            },
+        }
+    };
+}
+pub const PAGES: [&[Field]; 7] = [
+    &[
+        toggle!(
+            "Frame generation",
+            "Interpolate between captured frames.",
+            framegen
+        ),
+        choices!(
+            "Engine", "Auto tries NVIDIA VFG first.", engine,
+            ["Auto" => Engine::Auto, "NVIDIA VFG" => Engine::Nvidia, "Optical flow" => Engine::OpticalFlow]
+        ),
+        choices!(
+            "Multiplier", "Target output per source frame.", fg_multiplier,
+            ["2×" => 2, "3×" => 3, "4×" => 4, "5×" => 5, "6×" => 6, "7×" => 7, "8×" => 8]
+        ),
+        choices!(
+            "Generation quality", "Higher settings use more GPU time.", quality,
+            ["Low" => Quality::Low, "Medium" => Quality::Medium, "High" => Quality::High]
+        ),
+        choices!(
+            "Source cadence", "Filter repeats on a doubled HDMI feed.", cadence,
+            ["Native" => Cadence::Native, "Detect repeats" => Cadence::Deduplicate]
+        ),
+        number!(
+            "Duplicate threshold",
+            "Luma difference · 0–8",
+            duplicate_threshold,
+            |v| (0.0..=8.0).contains(&v),
+            "Enter a threshold from 0 to 8"
+        ),
+        number!(
+            "Inference budget",
+            "Percent of each generated frame slot.",
+            fg_budget_percent,
+            |v| (25..=100).contains(&v),
+            "Enter a budget from 25 to 100%"
+        ),
+        toggle!(
+            "Scene-cut detection",
+            "NVIDIA VFG checks for abrupt cuts.",
+            fg_scene_detection
+        ),
+    ],
+    &[
+        toggle!(
+            "RTX Video Super Resolution",
+            "Enhance the picture after frame generation.",
+            rtx
+        ),
+        Field {
+            label: "Model family",
+            hint: "Game uses the high-bitrate model.",
+            input: Input::Choices(&["Upscale", "Game", "Stream", "Denoise", "Deblur"]),
+            read: |s| model_indices(s.rtx_mode).0.to_string(),
+            write: |s, v| {
+                let family = v.parse::<usize>()?;
+                let tier = model_indices(s.rtx_mode).1;
+                s.rtx_mode = model(family, available_tier(family, tier))?;
+                Ok(())
+            },
+        },
+        Field {
+            label: "Model quality",
+            hint: "Available levels depend on the family.",
+            input: Input::Choices(&["Low", "Medium", "High", "Ultra"]),
+            read: |s| model_indices(s.rtx_mode).1.to_string(),
+            write: |s, v| {
+                s.rtx_mode = model(model_indices(s.rtx_mode).0, v.parse()?)?;
+                Ok(())
+            },
+        },
+        number!(
+            "Strength",
+            "Effect intensity · 0–100%",
+            rtx_strength,
+            |v| v <= 100,
+            "Enter a strength from 0 to 100%"
+        ),
+        number!(
+            "Output height",
+            "Even pixels, or 0 to follow the monitor.",
+            rtx_height,
+            |v: u32| v == 0 || (360..=4320).contains(&v) && v.is_multiple_of(2),
+            "Enter 0 or an even height from 360 to 4320"
+        ),
+        action(
+            "RTX latency test",
+            "Uses applied settings · 5 seconds per pass",
+            Input::Benchmark,
+        ),
+        action("RTX off", "Original receipt to Present", Input::Reading(1)),
+        action("RTX on", "Original receipt to Present", Input::Reading(2)),
+    ],
+    &[
+        choices!(
+            "Preview filter", "Resample the final image for the window.", scale,
+            ["Nearest" => Scale::Nearest, "Linear" => Scale::Linear, "Sharp" => Scale::Sharp, "FSR 1" => Scale::Fsr1]
+        ),
+        number!(
+            "FSR 1 sharpness",
+            "Sharpen the upscaled image · 0 turns sharpening off.",
+            fsr_sharpness,
+            |v| v <= 100,
+            "Enter FSR sharpness from 0 to 100%"
+        ),
+        toggle!(
+            "Vertical sync",
+            "Sync presentation to the display refresh.",
+            vsync
+        ),
+        number!(
+            "HDMI volume",
+            "Playback volume · 0–100%",
+            volume,
+            |v| v <= 100,
+            "Enter a volume from 0 to 100%"
+        ),
+        number!(
+            "Audio delay",
+            "Delay playback · 0–500 ms",
+            audio_delay_ms,
+            |v| v <= 500,
+            "Enter a delay from 0 to 500 ms"
+        ),
+        toggle!(
+            "Launch in fullscreen",
+            "Used the next time the viewer starts.",
+            fullscreen
+        ),
+        number!(
+            "Launch window width",
+            "Initial window width in pixels.",
+            window_width,
+            |v| (640..=8192).contains(&v),
+            "Enter a width from 640 to 8192"
+        ),
+        number!(
+            "Launch window height",
+            "Initial window height in pixels.",
+            window_height,
+            |v| (360..=4320).contains(&v),
+            "Enter a height from 360 to 4320"
+        ),
+    ],
+    &[
+        choices!(
+            "Fullscreen toolbar", "Windowed controls stay below the preview.", overlay,
+            ["On hover" => Overlay::Auto, "Always" => Overlay::Always, "Hidden" => Overlay::Hidden]
+        ),
+        choices!(
+            "Toolbar edge", "Reveal the controls near this edge.", overlay_position,
+            ["Bottom" => BarPosition::Bottom, "Top" => BarPosition::Top]
+        ),
+        number!(
+            "Hide delay",
+            "Time after the pointer leaves · milliseconds",
+            overlay_timeout_ms,
+            |v| (250..=10000).contains(&v),
+            "Enter a delay from 250 to 10000 ms"
+        ),
+    ],
+    &[
+        toggle!(
+            "Performance overlay",
+            "Press O during playback to toggle the HUD.",
+            stats
+        ),
+        choices!(
+            "HUD corner", "Anchor within the preview.", stats_corner,
+            ["Top left" => Corner::TopLeft, "Top right" => Corner::TopRight, "Bottom left" => Corner::BottomLeft, "Bottom right" => Corner::BottomRight]
+        ),
+        toggle!(
+            "Frame timing",
+            "Capture, estimated unique and output rates.",
+            hud_timing
+        ),
+        toggle!("CPU usage", "Total processor utilization.", hud_cpu),
+        toggle!(
+            "Memory usage",
+            "Physical RAM in use and app working set.",
+            hud_memory
+        ),
+        toggle!(
+            "GPU usage and VRAM",
+            "Busiest GPU engine and dedicated memory.",
+            hud_gpu
+        ),
+        number!(
+            "HUD size",
+            "Text and panel scale · 75–150%",
+            hud_scale_percent,
+            |v| (75..=150).contains(&v),
+            "Enter a HUD size from 75 to 150%"
+        ),
+    ],
+    &[
+        Field {
+            label: "Video input",
+            hint: "Windows Media Foundation capture device.",
+            input: Input::Device(super::devices::Kind::Video),
+            read: |s| s.device.clone(),
+            write: |s, v| {
+                s.device = v.to_owned();
+                Ok(())
+            },
+        },
+        Field {
+            label: "Audio input",
+            hint: "Choose the card’s audio endpoint or turn it off.",
+            input: Input::Device(super::devices::Kind::Input),
+            read: |s| s.audio_input.clone(),
+            write: |s, v| {
+                s.audio_input = v.to_owned();
+                Ok(())
+            },
+        },
+        Field {
+            label: "Playback device",
+            hint: "Where HDMI audio should play.",
+            input: Input::Device(super::devices::Kind::Output),
+            read: |s| s.audio_output.clone().unwrap_or_default(),
+            write: |s, v| {
+                s.audio_output = (!v.is_empty()).then(|| v.to_owned());
+                Ok(())
+            },
+        },
+        toggle!(
+            "Allow nearest mode",
+            "Use the closest advertised size and rate.",
+            auto_capture_mode
+        ),
+        number!(
+            "Capture width",
+            "Even pixels · 16–8192",
+            width,
+            |v: u32| (16..=8192).contains(&v) && v.is_multiple_of(2),
+            "Enter an even width from 16 to 8192"
+        ),
+        number!(
+            "Capture height",
+            "Even pixels · 16–4320",
+            height,
+            |v: u32| (16..=4320).contains(&v) && v.is_multiple_of(2),
+            "Enter an even height from 16 to 4320"
+        ),
+        number!(
+            "Capture rate",
+            "Frames per second · fractional rates supported",
+            fps,
+            |v| (1.0..=240.0).contains(&v),
+            "Enter a rate from 1 to 240"
+        ),
+        Field {
+            label: "Pixel format",
+            hint: "Auto picks a supported input format.",
+            input: Input::Choices(&["Auto", "NV12", "YUY2", "UYVY", "RGB32", "MJPG"]),
+            read: |s| {
+                ["", "NV12", "YUY2", "UYVY", "RGB32", "MJPG"]
+                    .iter()
+                    .position(|v| v.eq_ignore_ascii_case(s.pixel_format.as_deref().unwrap_or("")))
+                    .unwrap_or(0)
+                    .to_string()
+            },
+            write: |s, v| {
+                let opts = [
+                    None,
+                    Some("NV12"),
+                    Some("YUY2"),
+                    Some("UYVY"),
+                    Some("RGB32"),
+                    Some("MJPG"),
+                ];
+                s.pixel_format = opts[v.parse::<usize>()?].map(str::to_owned);
+                Ok(())
+            },
+        },
+    ],
+    &[
+        profile!(0, "Profile 1"),
+        profile!(1, "Profile 2"),
+        profile!(2, "Profile 3"),
+    ],
+];
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::ValueEnum;
+    #[test]
+    fn all_sdk_models_can_be_selected_from_any_current_model() -> Result<()> {
+        for &old in RtxMode::value_variants() {
+            for &new in RtxMode::value_variants() {
+                let mut settings = Settings {
+                    rtx_mode: old,
+                    ..Default::default()
+                };
+                let (family, tier) = model_indices(new);
+                (PAGES[RTX][FAMILY].write)(&mut settings, &family.to_string())?;
+                (PAGES[RTX][TIER].write)(&mut settings, &tier.to_string())?;
+                assert_eq!(settings.rtx_mode, new);
+            }
+        }
+        Ok(())
+    }
+}

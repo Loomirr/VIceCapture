@@ -1,0 +1,548 @@
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, ensure};
+use clap::{Parser, ValueEnum};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Scale {
+    Nearest,
+    Linear,
+    Sharp,
+    Fsr1,
+}
+
+impl Scale {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Nearest => "Nearest",
+            Self::Linear => "Linear",
+            Self::Sharp => "Sharp",
+            Self::Fsr1 => "FSR 1",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Nearest => Self::Linear,
+            Self::Linear => Self::Sharp,
+            Self::Sharp => Self::Fsr1,
+            Self::Fsr1 => Self::Nearest,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Cadence {
+    Native,
+    Deduplicate,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Quality {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Overlay {
+    #[default]
+    Auto,
+    Always,
+    Hidden,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Corner {
+    #[default]
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Engine {
+    #[default]
+    Auto,
+    Nvidia,
+    OpticalFlow,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum RtxMode {
+    Low,
+    Medium,
+    High,
+    Ultra,
+    GameLow,
+    GameMedium,
+    GameHigh,
+    GameUltra,
+    #[default]
+    StreamingMedium,
+    StreamingUltra,
+    DenoiseLow,
+    DenoiseMedium,
+    DenoiseHigh,
+    DenoiseUltra,
+    DeblurLow,
+    DeblurMedium,
+    DeblurHigh,
+    DeblurUltra,
+}
+
+impl RtxMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Upscale · Low",
+            Self::Medium => "Upscale · Medium",
+            Self::High => "Upscale · High",
+            Self::Ultra => "Upscale · Ultra",
+            Self::DenoiseLow => "Denoise · Low",
+            Self::DenoiseMedium => "Denoise · Medium",
+            Self::DenoiseHigh => "Denoise · High",
+            Self::DenoiseUltra => "Denoise · Ultra",
+            Self::DeblurLow => "Deblur · Low",
+            Self::DeblurMedium => "Deblur · Medium",
+            Self::DeblurHigh => "Deblur · High",
+            Self::DeblurUltra => "Deblur · Ultra",
+            Self::GameLow => "High bitrate · Low",
+            Self::GameMedium => "High bitrate · Medium",
+            Self::GameHigh => "High bitrate · High",
+            Self::GameUltra => "High bitrate · Ultra",
+            Self::StreamingMedium => "Streaming · Medium",
+            Self::StreamingUltra => "Streaming · Ultra",
+        }
+    }
+
+    pub fn sdk_value(self) -> u32 {
+        match self {
+            Self::Low => 1,
+            Self::Medium => 2,
+            Self::High => 3,
+            Self::Ultra => 4,
+            Self::DenoiseLow => 8,
+            Self::DenoiseMedium => 9,
+            Self::DenoiseHigh => 10,
+            Self::DenoiseUltra => 11,
+            Self::DeblurLow => 12,
+            Self::DeblurMedium => 13,
+            Self::DeblurHigh => 14,
+            Self::DeblurUltra => 15,
+            Self::GameLow => 16,
+            Self::GameMedium => 17,
+            Self::GameHigh => 18,
+            Self::GameUltra => 19,
+            Self::StreamingMedium => 21,
+            Self::StreamingUltra => 23,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum BarPosition {
+    Top,
+    #[default]
+    Bottom,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    #[serde(default = "crate::profiles::defaults")]
+    pub profiles: [crate::profiles::Profile; 3],
+    pub render_adapter: Option<String>,
+    pub auto_capture_mode: bool,
+    pub device: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub pixel_format: Option<String>,
+    pub audio_input: String,
+    pub audio_output: Option<String>,
+    pub audio_delay_ms: u32,
+    pub volume: u32,
+    pub fullscreen: bool,
+    pub vsync: bool,
+    pub scale: Scale,
+    pub fsr_sharpness: u32,
+    pub framegen: bool,
+    pub cadence: Cadence,
+    pub quality: Quality,
+    pub sdk_dir: Option<PathBuf>,
+    pub engine: Engine,
+    pub overlay: Overlay,
+    pub stats: bool,
+    pub stats_corner: Corner,
+    pub hud_timing: bool,
+    pub hud_cpu: bool,
+    pub hud_memory: bool,
+    pub hud_gpu: bool,
+    pub hud_scale_percent: u32,
+    pub rtx: bool,
+    pub rtx_mode: RtxMode,
+    pub rtx_strength: u32,
+    pub rtx_height: u32,
+    pub rtx_sdk_dir: Option<PathBuf>,
+    pub fg_multiplier: u32,
+    pub duplicate_threshold: f32,
+    pub fg_budget_percent: u32,
+    pub fg_scene_detection: bool,
+    pub window_width: u32,
+    pub window_height: u32,
+    pub overlay_position: BarPosition,
+    pub overlay_timeout_ms: u64,
+}
+
+pub const fn default_fsr_sharpness() -> u32 {
+    75
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            profiles: crate::profiles::defaults(),
+            render_adapter: None,
+            auto_capture_mode: false,
+            device: "Elgato HD60 X".into(),
+            width: 1920,
+            height: 1080,
+            fps: 60.0,
+            pixel_format: None,
+            audio_input: "Elgato HD60 X".into(),
+            audio_output: None,
+            audio_delay_ms: 0,
+            volume: 70,
+            fullscreen: false,
+            vsync: true,
+            scale: Scale::Linear,
+            fsr_sharpness: default_fsr_sharpness(),
+            framegen: false,
+            cadence: Cadence::Deduplicate,
+            quality: Quality::Low,
+            sdk_dir: None,
+            engine: Engine::Auto,
+            overlay: Overlay::Auto,
+            stats: false,
+            stats_corner: Corner::TopLeft,
+            hud_timing: true,
+            hud_cpu: true,
+            hud_memory: true,
+            hud_gpu: true,
+            hud_scale_percent: 100,
+            rtx: false,
+            rtx_mode: RtxMode::StreamingMedium,
+            rtx_strength: 100,
+            rtx_height: 1440,
+            rtx_sdk_dir: None,
+            fg_multiplier: 2,
+            duplicate_threshold: 0.16,
+            fg_budget_percent: 100,
+            fg_scene_detection: true,
+            window_width: 860,
+            window_height: 560,
+            overlay_position: BarPosition::Bottom,
+            overlay_timeout_ms: 1450,
+        }
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(about = "Low-latency HDMI capture viewer")]
+pub struct Args {
+    /// Use a specific JSON settings file.
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+    /// Enumerate video and audio devices without starting a capture stream.
+    #[arg(long)]
+    pub list_devices: bool,
+    /// List the selected capture device's Windows video modes.
+    #[arg(long)]
+    pub list_modes: bool,
+    /// Capture a test pattern instead of opening the capture card.
+    #[arg(long, conflicts_with_all = ["list_devices", "list_modes"])]
+    pub test_pattern: bool,
+    /// Check the selected mode. Add --seconds to validate live samples without creating a window.
+    #[arg(long)]
+    pub probe: bool,
+    /// End preview after this many seconds and print timing statistics.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
+    pub seconds: Option<u64>,
+    /// Print software frame timing and also write per-frame CSV.
+    #[arg(long, value_name = "PATH")]
+    pub timing_csv: Option<PathBuf>,
+    #[arg(long)]
+    pub device: Option<String>,
+    /// Require this exact DXGI graphics adapter name for rendering and effects.
+    #[arg(long, value_name = "NAME")]
+    pub render_adapter: Option<String>,
+    #[arg(long, value_name = "WIDTHxHEIGHT")]
+    pub size: Option<String>,
+    #[arg(long)]
+    pub fps: Option<f64>,
+    #[arg(long, value_name = "NV12|YUY2|UYVY|RGB32|MJPG")]
+    pub pixel_format: Option<String>,
+    #[arg(long)]
+    pub audio_input: Option<String>,
+    #[arg(long)]
+    pub audio_output: Option<String>,
+    #[arg(long)]
+    pub audio_delay_ms: Option<u32>,
+    #[arg(long, value_parser = clap::value_parser!(u32).range(0..=100))]
+    pub volume: Option<u32>,
+    #[arg(long)]
+    pub no_audio: bool,
+    #[arg(long, conflicts_with = "windowed")]
+    pub fullscreen: bool,
+    #[arg(long)]
+    pub windowed: bool,
+    #[arg(long)]
+    pub no_vsync: bool,
+    #[arg(long, value_enum)]
+    pub scale: Option<Scale>,
+    /// Sharpen the FSR 1 upscaled image, from 0 (off) to 100.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(0..=100))]
+    pub fsr_sharpness: Option<u32>,
+    #[arg(long, conflicts_with = "no_framegen")]
+    pub framegen: bool,
+    #[arg(long)]
+    pub no_framegen: bool,
+    #[arg(long, value_enum)]
+    pub cadence: Option<Cadence>,
+    #[arg(long, value_enum)]
+    pub quality: Option<Quality>,
+    #[arg(long, value_enum)]
+    pub engine: Option<Engine>,
+    #[arg(long, value_enum)]
+    pub overlay: Option<Overlay>,
+    #[arg(long, conflicts_with = "no_stats")]
+    pub stats: bool,
+    #[arg(long)]
+    pub no_stats: bool,
+    #[arg(long, value_enum)]
+    pub stats_corner: Option<Corner>,
+    /// Enable NVIDIA RTX Video Super Resolution.
+    #[arg(long, conflicts_with = "no_rtx")]
+    pub rtx: bool,
+    #[arg(long)]
+    pub no_rtx: bool,
+    #[arg(long, value_enum)]
+    pub rtx_mode: Option<RtxMode>,
+    /// RTX enhancement strength, as a percentage.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(0..=100))]
+    pub rtx_strength: Option<u32>,
+    /// RTX output height. Use 0 to follow the monitor when a capture session is opened.
+    #[arg(long)]
+    pub rtx_height: Option<u32>,
+    #[arg(long, value_name = "PATH")]
+    pub rtx_sdk_dir: Option<PathBuf>,
+    #[arg(long, value_parser = clap::value_parser!(u32).range(2..=8))]
+    pub fg_multiplier: Option<u32>,
+    #[arg(long)]
+    pub duplicate_threshold: Option<f32>,
+    /// Percentage of each interpolation slot available for inference.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(25..=100))]
+    pub fg_budget_percent: Option<u32>,
+    /// Disable NVIDIA VFG's automatic scene-cut detection.
+    #[arg(long)]
+    pub no_fg_scene_detection: bool,
+    #[arg(long)]
+    pub window_size: Option<String>,
+    #[arg(long, value_enum)]
+    pub overlay_position: Option<BarPosition>,
+    #[arg(long)]
+    pub overlay_timeout_ms: Option<u64>,
+    /// Directory of the NVIDIA Maxine VFX SDK runtime, or its bin folder.
+    #[arg(long, value_name = "PATH")]
+    pub sdk_dir: Option<PathBuf>,
+    /// Save the current options to the settings file.
+    #[arg(long)]
+    pub save: bool,
+}
+
+impl Args {
+    pub fn settings(&self) -> Result<(PathBuf, Settings)> {
+        let path = match &self.config {
+            Some(path) => path.clone(),
+            None => {
+                PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is missing")?)
+                    .join("ViceCapture")
+                    .join("settings.json")
+            }
+        };
+        let mut settings: Settings = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .with_context(|| format!("Reading {}", path.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+            Err(error) => return Err(error).with_context(|| format!("Reading {}", path.display())),
+        };
+        if let Some(size) = &self.size {
+            let (width, height) = size
+                .split_once('x')
+                .context("Use WIDTHxHEIGHT for --size")?;
+            settings.width = width.parse().context("Invalid width")?;
+            settings.height = height.parse().context("Invalid height")?;
+        }
+        if let Some(adapter) = &self.render_adapter {
+            settings.render_adapter = Some(adapter.clone());
+        }
+        if let Some(device) = &self.device {
+            settings.device = device.clone();
+        }
+        if let Some(fps) = self.fps {
+            settings.fps = fps;
+        }
+        if let Some(fmt) = &self.pixel_format {
+            settings.pixel_format = Some(fmt.to_ascii_uppercase());
+        }
+        if let Some(input) = &self.audio_input {
+            settings.audio_input = input.clone();
+        }
+        if let Some(output) = &self.audio_output {
+            settings.audio_output = Some(output.clone());
+        }
+        if let Some(delay) = self.audio_delay_ms {
+            settings.audio_delay_ms = delay;
+        }
+        if let Some(volume) = self.volume {
+            settings.volume = volume;
+        }
+        if let Some(sharpness) = self.fsr_sharpness {
+            settings.fsr_sharpness = sharpness;
+        }
+        ensure!(
+            settings.fsr_sharpness <= 100,
+            "FSR sharpness must be 0–100%"
+        );
+        if let Some(scale) = self.scale {
+            settings.scale = scale;
+        }
+        if let Some(cadence) = self.cadence {
+            settings.cadence = cadence;
+        }
+        if let Some(quality) = self.quality {
+            settings.quality = quality;
+        }
+        if let Some(engine) = self.engine {
+            settings.engine = engine;
+        }
+        if let Some(overlay) = self.overlay {
+            settings.overlay = overlay;
+        }
+        if let Some(corner) = self.stats_corner {
+            settings.stats_corner = corner;
+        }
+        settings.stats = (settings.stats || self.stats) && !self.no_stats;
+        if let Some(path) = &self.sdk_dir {
+            settings.sdk_dir = Some(path.clone());
+        }
+        settings.rtx = (settings.rtx || self.rtx) && !self.no_rtx;
+        if let Some(mode) = self.rtx_mode {
+            settings.rtx_mode = mode;
+        }
+        if let Some(strength) = self.rtx_strength {
+            settings.rtx_strength = strength;
+        }
+        if let Some(height) = self.rtx_height {
+            settings.rtx_height = height;
+        }
+        if let Some(dir) = &self.rtx_sdk_dir {
+            settings.rtx_sdk_dir = Some(dir.clone());
+        }
+        if let Some(multiplier) = self.fg_multiplier {
+            settings.fg_multiplier = multiplier;
+        }
+        if let Some(threshold) = self.duplicate_threshold {
+            settings.duplicate_threshold = threshold;
+        }
+        if let Some(percent) = self.fg_budget_percent {
+            settings.fg_budget_percent = percent;
+        }
+        settings.fg_scene_detection &= !self.no_fg_scene_detection;
+        if let Some(size) = &self.window_size {
+            let (width, height) = size
+                .split_once('x')
+                .context("Use WIDTHxHEIGHT for --window-size")?;
+            settings.window_width = width.parse().context("Invalid window width")?;
+            settings.window_height = height.parse().context("Invalid window height")?;
+        }
+        if let Some(position) = self.overlay_position {
+            settings.overlay_position = position;
+        }
+        if let Some(timeout) = self.overlay_timeout_ms {
+            settings.overlay_timeout_ms = timeout;
+        }
+        settings.fullscreen = (settings.fullscreen || self.fullscreen) && !self.windowed;
+        settings.vsync &= !self.no_vsync;
+        settings.framegen = (settings.framegen || self.framegen) && !self.no_framegen;
+        ensure!(
+            (16..=8192).contains(&settings.width)
+                && (16..=4320).contains(&settings.height)
+                && settings.width.is_multiple_of(2)
+                && settings.height.is_multiple_of(2),
+            "Capture dimensions must be even and within 8192×4320"
+        );
+        ensure!((1.0..=240.0).contains(&settings.fps), "Invalid frame rate");
+        ensure!(settings.volume <= 100, "Volume must be between 0 and 100");
+        ensure!(
+            settings.audio_delay_ms <= 500,
+            "Audio delay must be between 0 and 500 ms"
+        );
+        ensure!(
+            settings.rtx_strength <= 100,
+            "RTX strength must be between 0% and 100%"
+        );
+        ensure!(
+            settings.rtx_height == 0
+                || (360..=4320).contains(&settings.rtx_height)
+                    && settings.rtx_height.is_multiple_of(2),
+            "RTX height must be auto (0) or an even 360–4320"
+        );
+        ensure!(
+            (2..=8).contains(&settings.fg_multiplier)
+                && (25..=100).contains(&settings.fg_budget_percent),
+            "Invalid frame generation multiplier or budget"
+        );
+        ensure!(
+            (0.0..=8.0).contains(&settings.duplicate_threshold),
+            "Duplicate threshold must be between 0 and 8"
+        );
+        ensure!(
+            (640..=8192).contains(&settings.window_width)
+                && (360..=4320).contains(&settings.window_height),
+            "Invalid window size"
+        );
+        ensure!(
+            (250..=10000).contains(&settings.overlay_timeout_ms),
+            "Overlay timeout must be 250–10000 ms"
+        );
+        ensure!(
+            (75..=150).contains(&settings.hud_scale_percent),
+            "HUD size must be 75–150%"
+        );
+        crate::profiles::validate(&settings.profiles)?;
+        Ok((path, settings))
+    }
+}
+
+pub fn save(path: &std::path::Path, settings: &Settings) -> Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut data = serde_json::to_vec_pretty(settings)?;
+    data.push(b'\n');
+    std::fs::write(path, data).with_context(|| format!("Writing {}", path.display()))
+}

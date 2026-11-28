@@ -1,0 +1,1136 @@
+mod devices;
+mod fields;
+mod panel;
+use crate::chrome;
+pub use panel::Event as PanelEvent;
+use std::{
+    cell::{Cell, RefCell},
+    ffi::c_void,
+    ptr,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result};
+use windows::{
+    Win32::{
+        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Graphics::{
+            Dwm::{DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DwmSetWindowAttribute},
+            Gdi::*,
+        },
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{
+            HiDpi::{
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+                SetProcessDpiAwarenessContext,
+            },
+            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus},
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{PCWSTR, w},
+};
+
+use crate::config::{BarPosition, Corner, Overlay, Scale, Settings};
+
+const MAIN: PCWSTR = w!("ViceCapture.Main");
+const CONTROLS: PCWSTR = w!("ViceCapture.Controls");
+const HUD: PCWSTR = w!("ViceCapture.Hud");
+const VIDEO: PCWSTR = w!("ViceCapture.Video");
+const BLACK: COLORREF = rgb(17, 15, 24);
+const PANEL: COLORREF = rgb(29, 26, 39);
+const BUTTON: COLORREF = rgb(38, 34, 49);
+const STROKE: COLORREF = rgb(59, 49, 70);
+const PINK: COLORREF = rgb(255, 67, 161);
+const BLUE: COLORREF = rgb(156, 214, 255);
+const WHITE: COLORREF = rgb(247, 244, 252);
+const MUTED: COLORREF = rgb(181, 171, 197);
+
+#[derive(Clone, Copy)]
+pub enum Command {
+    Compare(bool),
+    Benchmark,
+    Profiles,
+    UseProfile(usize),
+    Fullscreen,
+    Escape,
+    FrameGen,
+    Rtx,
+    EditConfig,
+    Mute,
+    Volume(u32),
+    ChangeVolume(i32),
+    Scale,
+    Controls,
+    Stats,
+    Settings,
+    Panel(PanelEvent),
+    Redraw,
+}
+
+pub struct View {
+    pub source: String,
+    pub signal: String,
+    pub warning: bool,
+    pub stats: Vec<String>,
+    pub fullscreen: bool,
+    pub framegen: bool,
+    pub fg_multiplier: u32,
+    pub rtx: bool,
+    pub rtx_loading: bool,
+    pub comparing: bool,
+    pub profile: Option<usize>,
+    pub muted: bool,
+    pub volume: u32,
+    pub scale: Scale,
+}
+
+impl View {
+    pub fn new(settings: &Settings) -> Self {
+        Self {
+            source: settings.device.clone(),
+            signal: "Opening capture…".into(),
+            warning: false,
+            stats: vec!["Waiting for frames".into()],
+            fullscreen: false,
+            framegen: false,
+            fg_multiplier: settings.fg_multiplier,
+            rtx: false,
+            rtx_loading: false,
+            comparing: false,
+            profile: crate::profiles::active(settings),
+            muted: false,
+            volume: settings.volume,
+            scale: settings.scale,
+        }
+    }
+}
+
+struct Shared {
+    view: RefCell<View>,
+    commands: RefCell<Vec<Command>>,
+    dragging: Cell<bool>,
+}
+
+pub struct Ui {
+    pub window: HWND,
+    pub video_window: HWND,
+    pub panel: Option<panel::Panel>,
+    _graphics: chrome::Graphics,
+    toolbar: HWND,
+    dock: HWND,
+    hud: HWND,
+    shared: Box<Shared>,
+    placement: Option<WINDOWPLACEMENT>,
+    last_pointer: POINT,
+    show_until: Instant,
+    bar_rect: RECT,
+    hud_rect: RECT,
+    bar_visible: bool,
+    hud_visible: bool,
+    dock_visible: bool,
+    dock_rect: RECT,
+    video_rect: RECT,
+    hide_delay: Duration,
+}
+
+impl Ui {
+    pub fn new(settings: &Settings, activate: bool) -> Result<Self> {
+        let graphics = chrome::Graphics::start()?;
+        let shared = Box::new(Shared {
+            view: RefCell::new(View::new(settings)),
+            commands: RefCell::new(Vec::new()),
+            dragging: Cell::new(false),
+        });
+        let data = ptr::from_ref(shared.as_ref()).cast::<c_void>();
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            register(instance, MAIN, main_proc)?;
+            register(instance, CONTROLS, toolbar_proc)?;
+            register(instance, HUD, hud_proc)?;
+            register(instance, VIDEO, video_proc)?;
+            let window = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                MAIN,
+                w!("Vice Capture"),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                settings.window_width as i32,
+                settings.window_height as i32,
+                None,
+                None,
+                Some(instance),
+                Some(data),
+            )?;
+            for (attribute, color) in [(DWMWA_CAPTION_COLOR, BLACK), (DWMWA_TEXT_COLOR, BLUE)] {
+                let _ = DwmSetWindowAttribute(
+                    window,
+                    attribute,
+                    ptr::from_ref(&color).cast(),
+                    size_of::<COLORREF>() as u32,
+                );
+            }
+            let child = |class, visible| {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class,
+                    w!(""),
+                    if visible {
+                        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS
+                    } else {
+                        WS_CHILD | WS_CLIPSIBLINGS
+                    },
+                    0,
+                    0,
+                    1,
+                    1,
+                    Some(window),
+                    None,
+                    Some(instance),
+                    Some(data),
+                )
+            };
+            let popup = |class, flags| {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | flags,
+                    class,
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    1,
+                    1,
+                    Some(window),
+                    None,
+                    Some(instance),
+                    Some(data),
+                )
+            };
+            let windows = (|| -> Result<_> {
+                Ok((
+                    popup(CONTROLS, WINDOW_EX_STYLE(0))?,
+                    popup(HUD, WS_EX_TRANSPARENT)?,
+                    child(VIDEO, true)?,
+                    child(CONTROLS, false)?,
+                ))
+            })();
+            let (toolbar, hud, video_window, dock) = match windows {
+                Ok(windows) => windows,
+                Err(error) => {
+                    let _ = DestroyWindow(window);
+                    return Err(error);
+                }
+            };
+            let _ = ShowWindow(window, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
+            let hide_delay = Duration::from_millis(settings.overlay_timeout_ms);
+            let mut ui = Self {
+                window,
+                video_window,
+                panel: None,
+                _graphics: graphics,
+                toolbar,
+                dock,
+                hud,
+                shared,
+                placement: None,
+                last_pointer: POINT::default(),
+                show_until: Instant::now() + hide_delay,
+                bar_rect: RECT::default(),
+                hud_rect: RECT::default(),
+                bar_visible: false,
+                hud_visible: false,
+                dock_visible: false,
+                dock_rect: RECT::default(),
+                video_rect: RECT::default(),
+                hide_delay,
+            };
+            if settings.fullscreen {
+                ui.fullscreen(true)?;
+            }
+            ui.update_popups(settings, true)?;
+            Ok(ui)
+        }
+    }
+
+    pub fn view(&self, update: impl FnOnce(&mut View)) {
+        update(&mut self.shared.view.borrow_mut());
+        unsafe {
+            if self.bar_visible {
+                let _ = InvalidateRect(Some(self.toolbar), None, false);
+            }
+            if self.hud_visible {
+                let _ = InvalidateRect(Some(self.hud), None, false);
+            }
+            if self.dock_visible {
+                let _ = InvalidateRect(Some(self.dock), None, false);
+            }
+        }
+    }
+
+    pub fn set_stats(&self, rows: Vec<String>) {
+        unsafe {
+            let _ = SetWindowTextW(self.hud, PCWSTR(wide(&rows.join(" · ")).as_ptr()));
+        }
+        self.view(|view| view.stats = rows);
+    }
+
+    pub fn commands(&self) -> Vec<Command> {
+        std::mem::take(&mut *self.shared.commands.borrow_mut())
+    }
+
+    pub fn pump(&self) -> bool {
+        let mut message = MSG::default();
+        unsafe {
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                if message.message == WM_QUIT {
+                    return false;
+                }
+                if let Some(panel) = &self.panel
+                    && (message.hwnd == panel.hwnd || IsChild(panel.hwnd, message.hwnd).as_bool())
+                {
+                    let list_key = message.message == WM_KEYDOWN
+                        && matches!(message.wParam.0, 0x0d | 0x1b)
+                        && SendMessageW(message.hwnd, CB_GETDROPPEDSTATE, None, None).0 > 0;
+                    if !list_key
+                        && matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+                        && matches!(message.wParam.0, 0x1b | 0x79 | 0x7a)
+                    {
+                        self.shared
+                            .commands
+                            .borrow_mut()
+                            .push(if message.wParam.0 == 0x7a {
+                                Command::Fullscreen
+                            } else {
+                                Command::Settings
+                            });
+                        continue;
+                    }
+                    if !list_key && message.message == WM_KEYDOWN && message.wParam.0 == 0x0d {
+                        panel.press_enter(message.hwnd, &self.shared);
+                        continue;
+                    }
+                    if message.message == WM_MOUSEWHEEL {
+                        self.shared
+                            .commands
+                            .borrow_mut()
+                            .push(Command::Panel(PanelEvent::Scroll(
+                                -((message.wParam.0 >> 16) as i16 as i32) * 51 / 120,
+                            )));
+                        continue;
+                    }
+                    if message.message == WM_KEYDOWN
+                        && message.wParam.0 == 0x09
+                        && IsDialogMessageW(panel.hwnd, &message).as_bool()
+                    {
+                        continue;
+                    }
+                }
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        true
+    }
+
+    pub fn fullscreen(&mut self, enabled: bool) -> Result<()> {
+        unsafe {
+            if enabled && self.placement.is_none() {
+                let mut placement = WINDOWPLACEMENT {
+                    length: size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                GetWindowPlacement(self.window, &mut placement)?;
+                let monitor = MonitorFromWindow(self.window, MONITOR_DEFAULTTONEAREST);
+                let mut information = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                GetMonitorInfoW(monitor, &mut information).ok()?;
+                let bounds = information.rcMonitor;
+                SetWindowLongPtrW(
+                    self.window,
+                    GWL_STYLE,
+                    (WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN).0 as isize,
+                );
+                SetWindowPos(
+                    self.window,
+                    Some(HWND_TOP),
+                    bounds.left,
+                    bounds.top,
+                    bounds.right - bounds.left,
+                    bounds.bottom - bounds.top,
+                    SWP_FRAMECHANGED,
+                )?;
+                self.placement = Some(placement);
+            } else if !enabled && let Some(placement) = self.placement.take() {
+                SetWindowLongPtrW(
+                    self.window,
+                    GWL_STYLE,
+                    (WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN).0 as isize,
+                );
+                SetWindowPlacement(self.window, &placement)?;
+                SetWindowPos(
+                    self.window,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER,
+                )?;
+            }
+        }
+        self.view(|view| view.fullscreen = enabled);
+        self.reveal();
+        Ok(())
+    }
+
+    pub fn reveal(&mut self) {
+        self.show_until = Instant::now() + self.hide_delay;
+    }
+
+    pub fn drawable(&self) -> bool {
+        !unsafe { IsIconic(self.window) }.as_bool()
+    }
+
+    pub fn monitor_height(&self) -> u32 {
+        unsafe {
+            let monitor = MonitorFromWindow(self.window, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                (info.rcMonitor.bottom - info.rcMonitor.top).max(1) as u32
+            } else {
+                1080
+            }
+        }
+    }
+
+    pub fn refresh_hz(&self) -> u32 {
+        unsafe {
+            let monitor = MonitorFromWindow(self.window, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            if !GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool() {
+                return 0;
+            }
+            let mut mode = DEVMODEW {
+                dmSize: size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if !EnumDisplaySettingsW(
+                PCWSTR(info.szDevice.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut mode,
+            )
+            .as_bool()
+            {
+                return 0;
+            }
+            mode.dmDisplayFrequency
+        }
+    }
+
+    pub fn update_popups(&mut self, settings: &Settings, waiting: bool) -> Result<()> {
+        unsafe {
+            self.hide_delay = Duration::from_millis(settings.overlay_timeout_ms);
+            let mut screen = POINT::default();
+            let _ = GetCursorPos(&mut screen);
+            let mut bounds = RECT::default();
+            GetClientRect(self.window, &mut bounds)?;
+            let mut origin = POINT::default();
+            let _ = ClientToScreen(self.window, &mut origin);
+            let dpi = GetDpiForWindow(self.window).max(96) as i32;
+            let margin = 18 * dpi / 96;
+            let width = (730 * dpi / 96).min(bounds.right - margin * 2);
+            let height = 58 * dpi / 96;
+            let fullscreen = self.placement.is_some();
+            let video_bounds = if fullscreen {
+                bounds
+            } else {
+                RECT {
+                    left: margin,
+                    top: margin,
+                    right: (bounds.right - margin).max(margin + 1),
+                    bottom: (bounds.bottom - height - margin * 2).max(margin + 1),
+                }
+            };
+            if self.video_rect != video_bounds {
+                SetWindowPos(
+                    self.video_window,
+                    None,
+                    video_bounds.left,
+                    video_bounds.top,
+                    video_bounds.right - video_bounds.left,
+                    video_bounds.bottom - video_bounds.top,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                )?;
+                self.video_rect = video_bounds;
+                self.shared.commands.borrow_mut().push(Command::Redraw);
+                let _ = InvalidateRect(Some(self.window), None, false);
+            }
+            if let Some(panel) = &mut self.panel {
+                panel.poll_devices()?;
+                let w = (720 * dpi / 96).min((video_bounds.right - video_bounds.left).max(1));
+                let h = (630 * dpi / 96).min((video_bounds.bottom - video_bounds.top).max(1));
+                let left = (bounds.right - w) / 2;
+                let top = (video_bounds.top + video_bounds.bottom - h) / 2;
+                panel.position(
+                    RECT {
+                        left,
+                        top,
+                        right: left + w,
+                        bottom: top + h,
+                    },
+                    dpi,
+                )?;
+            }
+            let dock_left = (bounds.right - width) / 2;
+            let dock_top = bounds.bottom - margin - height;
+            let dock_bounds = RECT {
+                left: dock_left,
+                top: dock_top,
+                right: dock_left + width,
+                bottom: dock_top + height,
+            };
+            position(
+                self.dock,
+                dock_bounds,
+                &mut self.dock_rect,
+                &mut self.dock_visible,
+                !fullscreen && width >= 250 && !IsIconic(self.window).as_bool(),
+            )?;
+            let foreground = GetForegroundWindow();
+            let owner_active =
+                foreground == self.window || foreground == self.toolbar || foreground == self.hud;
+            let available = width >= 250
+                && bounds.bottom > height + margin * 2
+                && !IsIconic(self.window).as_bool();
+            let left = origin.x + (bounds.right - width) / 2;
+            let top = origin.y
+                + match settings.overlay_position {
+                    BarPosition::Bottom => bounds.bottom - margin - height,
+                    BarPosition::Top => margin,
+                };
+            let bar = RECT {
+                left,
+                top,
+                right: left + width,
+                bottom: top + height,
+            };
+            let near = screen.x >= left - margin
+                && screen.x <= bar.right + margin
+                && screen.y >= top - margin
+                && screen.y <= bar.bottom + margin;
+            if near && self.last_pointer != screen {
+                self.reveal();
+            }
+            self.last_pointer = screen;
+            let over_controls = self.bar_visible && PtInRect(&bar, screen).as_bool();
+            let show = fullscreen
+                && available
+                && owner_active
+                && match settings.overlay {
+                    Overlay::Always => true,
+                    Overlay::Auto => {
+                        waiting
+                            || self.shared.view.borrow().comparing
+                            || over_controls
+                            || self.shared.dragging.get()
+                            || Instant::now() < self.show_until
+                    }
+                    Overlay::Hidden => false,
+                };
+            position(
+                self.toolbar,
+                bar,
+                &mut self.bar_rect,
+                &mut self.bar_visible,
+                show,
+            )?;
+            let top_corner = matches!(settings.stats_corner, Corner::TopLeft | Corner::TopRight);
+            let same_edge = top_corner == (settings.overlay_position == BarPosition::Top);
+            let bar_offset = if show && same_edge {
+                height + 8 * dpi / 96
+            } else {
+                0
+            };
+            let height_units = 18 + 21 * (self.shared.view.borrow().stats.len() as i32).max(1);
+            let free_w = (video_bounds.right - video_bounds.left - 2 * margin).max(1);
+            let free_h = (video_bounds.bottom - video_bounds.top - 2 * margin - bar_offset).max(1);
+            let factor = (f64::from(dpi) * f64::from(settings.hud_scale_percent) / 9600.0)
+                .min(f64::from(free_w) / 300.0)
+                .min(f64::from(free_h) / f64::from(height_units));
+            let hw = (300.0 * factor).round().max(1.) as i32;
+            let hh = (f64::from(height_units) * factor).round().max(1.) as i32;
+            let x = origin.x
+                + match settings.stats_corner {
+                    Corner::TopLeft | Corner::BottomLeft => video_bounds.left + margin,
+                    _ => video_bounds.right - margin - hw,
+                };
+            let y = origin.y
+                + if top_corner {
+                    video_bounds.top + margin + bar_offset
+                } else {
+                    video_bounds.bottom - margin - bar_offset - hh
+                };
+            let hud = RECT {
+                left: x,
+                top: y,
+                right: x + hw,
+                bottom: y + hh,
+            };
+            position(
+                self.hud,
+                hud,
+                &mut self.hud_rect,
+                &mut self.hud_visible,
+                available
+                    && owner_active
+                    && settings.stats
+                    && self.panel.as_ref().is_none_or(|panel| {
+                        let mut p = RECT::default();
+                        let _ = GetWindowRect(panel.hwnd, &mut p);
+                        hud.right <= p.left
+                            || hud.left >= p.right
+                            || hud.bottom <= p.top
+                            || hud.top >= p.bottom
+                    }),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn toggle_settings(&mut self, settings: &Settings) -> Result<()> {
+        if self.panel.take().is_none() {
+            self.panel = Some(panel::Panel::new(self.window, &self.shared, settings)?);
+            self.update_popups(settings, false)?;
+            if let Some(panel) = &self.panel {
+                unsafe {
+                    let _ = SetFocus(Some(panel.first_tab()));
+                }
+            }
+        } else {
+            unsafe {
+                let _ = SetFocus(Some(self.window));
+            }
+        }
+        self.reveal();
+        Ok(())
+    }
+    pub fn panel_event(
+        &mut self,
+        event: PanelEvent,
+        settings: &Settings,
+    ) -> Result<Option<Settings>> {
+        match &mut self.panel {
+            Some(panel) => panel.event(event, settings, &self.shared),
+            None => Ok(None),
+        }
+    }
+}
+
+impl Drop for Ui {
+    fn drop(&mut self) {
+        self.panel.take();
+        unsafe {
+            let _ = DestroyWindow(self.window);
+        }
+    }
+}
+
+unsafe fn position(
+    window: HWND,
+    rect: RECT,
+    previous: &mut RECT,
+    visible: &mut bool,
+    show: bool,
+) -> Result<()> {
+    unsafe {
+        if show && (!*visible || rect != *previous) {
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            SetWindowPos(
+                window,
+                Some(HWND_TOP),
+                rect.left,
+                rect.top,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+            )?;
+            *previous = rect;
+        }
+        if !show && *visible {
+            let _ = ShowWindow(window, SW_HIDE);
+        }
+        *visible = show;
+        Ok(())
+    }
+}
+
+type Proc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
+
+unsafe fn register(instance: HINSTANCE, name: PCWSTR, procedure: Proc) -> Result<()> {
+    let class = WNDCLASSW {
+        hInstance: instance,
+        lpszClassName: name,
+        lpfnWndProc: Some(procedure),
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
+        ..Default::default()
+    };
+    if unsafe { RegisterClassW(&class) } == 0
+        && windows::core::Error::from_thread().code().0 != 0x80070582_u32 as i32
+    {
+        return Err(windows::core::Error::from_thread()).context("Registering the capture window");
+    }
+    Ok(())
+}
+
+unsafe fn window_data(window: HWND, message: u32, lparam: LPARAM) -> Option<&'static Shared> {
+    unsafe {
+        if message == WM_NCCREATE {
+            let create = &*(lparam.0 as *const CREATESTRUCTW);
+            SetWindowLongPtrW(window, GWLP_USERDATA, create.lpCreateParams as isize);
+        }
+        (GetWindowLongPtrW(window, GWLP_USERDATA) as *const Shared).as_ref()
+    }
+}
+
+unsafe extern "system" fn main_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        let shared = window_data(window, message, lparam);
+        match message {
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                let surface = BeginPaint(window, &mut paint);
+                let brush = CreateSolidBrush(BLACK);
+                FillRect(surface, &paint.rcPaint, brush);
+                let _ = DeleteObject(brush.into());
+                let _ = EndPaint(window, &paint);
+                if let Some(shared) = shared {
+                    shared.commands.borrow_mut().push(Command::Redraw);
+                }
+                return LRESULT(0);
+            }
+            WM_KEYUP if wparam.0 == 0x43 => {
+                if let Some(shared) = shared {
+                    shared.commands.borrow_mut().push(Command::Compare(false));
+                }
+                return LRESULT(0);
+            }
+            WM_KILLFOCUS | WM_ACTIVATEAPP if message == WM_KILLFOCUS || wparam.0 == 0 => {
+                if let Some(shared) = shared {
+                    shared.commands.borrow_mut().push(Command::Compare(false));
+                }
+            }
+            WM_GETMINMAXINFO => {
+                let limits = &mut *(lparam.0 as *mut MINMAXINFO);
+                let dpi = GetDpiForWindow(window).max(96) as i32;
+                limits.ptMinTrackSize.x = 660 * dpi / 96;
+                limits.ptMinTrackSize.y = 380 * dpi / 96;
+                return LRESULT(0);
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                if let Some(shared) = shared {
+                    let repeated = lparam.0 & (1 << 30) != 0;
+                    let command = match (wparam.0, repeated) {
+                        (0x7A | 0x0D, false) => Some(Command::Fullscreen),
+                        (0x1B, false) => Some(Command::Escape),
+                        (0x47, false) => Some(Command::FrameGen),
+                        (0x52, false) => Some(Command::Rtx),
+                        (0x43, false) => Some(Command::Compare(true)),
+                        (0x50, false) => Some(Command::Profiles),
+                        (k @ 0x31..=0x33, false) => Some(Command::UseProfile(k - 0x31)),
+                        (0x79, false) => Some(Command::Settings),
+                        (0x4D, false) => Some(Command::Mute),
+                        (0x4F, false) => Some(Command::Stats),
+                        (0x48, false) => Some(Command::Controls),
+                        (0x53, false) => Some(Command::Scale),
+                        (0x26, _) => Some(Command::ChangeVolume(5)),
+                        (0x28, _) => Some(Command::ChangeVolume(-5)),
+                        _ => None,
+                    };
+                    if let Some(command) = command {
+                        shared.commands.borrow_mut().push(command);
+                        return LRESULT(0);
+                    }
+                }
+            }
+            WM_RBUTTONUP => {
+                if let Some(shared) = shared {
+                    shared.commands.borrow_mut().push(Command::Settings);
+                }
+                return LRESULT(0);
+            }
+            WM_DPICHANGED => {
+                let rect = &*(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    window,
+                    None,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(window, message, wparam, lparam)
+    }
+}
+
+unsafe extern "system" fn video_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        let shared = window_data(window, message, lparam);
+        match message {
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                BeginPaint(window, &mut paint);
+                let _ = EndPaint(window, &paint);
+                if let Some(shared) = shared {
+                    shared.commands.borrow_mut().push(Command::Redraw);
+                }
+                return LRESULT(0);
+            }
+            WM_RBUTTONUP => {
+                if let Some(shared) = shared {
+                    shared.commands.borrow_mut().push(Command::Settings);
+                }
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(window, message, wparam, lparam)
+    }
+}
+
+unsafe extern "system" fn toolbar_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        if let Some(shared) = window_data(window, message, lparam) {
+            match message {
+                WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+                WM_ERASEBKGND => return LRESULT(1),
+                WM_PAINT => {
+                    paint_window(window, |canvas| draw_toolbar(canvas, &shared.view.borrow()));
+                    return LRESULT(0);
+                }
+                WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE => {
+                    let mut rect = RECT::default();
+                    let _ = GetClientRect(window, &mut rect);
+                    let x = ((lparam.0 & 0xffff) as i16) as i32 * 730 / rect.right.max(1);
+                    let drag = shared.dragging.get();
+                    if message == WM_LBUTTONDOWN && (190..304).contains(&x) {
+                        shared.dragging.set(true);
+                        SetCapture(window);
+                    } else if message == WM_LBUTTONUP && drag {
+                        shared.dragging.set(false);
+                        let _ = ReleaseCapture();
+                    }
+                    let command = if shared.dragging.get() || drag {
+                        Some(Command::Volume(((x - 195) * 100 / 79).clamp(0, 100) as u32))
+                    } else if message == WM_LBUTTONUP {
+                        match x {
+                            148..=186 => Some(Command::Mute),
+                            308..=363 => Some(Command::Rtx),
+                            368..=436 => Some(Command::FrameGen),
+                            440..=515 => Some(Command::Scale),
+                            519..=566 => Some(Command::Fullscreen),
+                            570..=642 => Some(Command::Settings),
+                            646..=718 => Some(Command::Profiles),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(command) = command {
+                        shared.commands.borrow_mut().push(command);
+                    }
+                    return LRESULT(0);
+                }
+                WM_CAPTURECHANGED => {
+                    shared.dragging.set(false);
+                }
+                _ => {}
+            }
+        }
+        DefWindowProcW(window, message, wparam, lparam)
+    }
+}
+
+unsafe extern "system" fn hud_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        if let Some(shared) = window_data(window, message, lparam) {
+            match message {
+                WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
+                WM_ERASEBKGND => return LRESULT(1),
+                WM_PAINT => {
+                    paint_window(window, |canvas| draw_hud(canvas, &shared.view.borrow()));
+                    return LRESULT(0);
+                }
+                _ => {}
+            }
+        }
+        DefWindowProcW(window, message, wparam, lparam)
+    }
+}
+
+struct Canvas {
+    surface: HDC,
+    width: i32,
+    height: i32,
+    base_width: i32,
+    base_height: i32,
+}
+
+unsafe fn paint_window(window: HWND, paint: impl FnOnce(&Canvas)) {
+    unsafe {
+        let mut state = PAINTSTRUCT::default();
+        let target = BeginPaint(window, &mut state);
+        let mut rect = RECT::default();
+        let _ = GetClientRect(window, &mut rect);
+        let buffer = CreateCompatibleDC(Some(target));
+        let bitmap = CreateCompatibleBitmap(target, rect.right.max(1), rect.bottom.max(1));
+        let previous = SelectObject(buffer, bitmap.into());
+        let canvas = Canvas {
+            surface: buffer,
+            width: rect.right,
+            height: rect.bottom,
+            base_width: 730,
+            base_height: 58,
+        };
+        paint(&canvas);
+        let _ = BitBlt(
+            target,
+            0,
+            0,
+            rect.right,
+            rect.bottom,
+            Some(buffer),
+            0,
+            0,
+            SRCCOPY,
+        );
+        SelectObject(buffer, previous);
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(buffer);
+        let _ = EndPaint(window, &state);
+    }
+}
+
+const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
+    COLORREF(r | (g << 8) | (b << 16))
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+impl Canvas {
+    fn rect(&self, left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left: left * self.width / self.base_width,
+            top: top * self.height / self.base_height,
+            right: right * self.width / self.base_width,
+            bottom: bottom * self.height / self.base_height,
+        }
+    }
+
+    fn round(&self, rect: RECT, radius: i32, fill: COLORREF, border: COLORREF) {
+        let scale = self.height as f32 / self.base_height as f32;
+        chrome::button(
+            self.surface,
+            rect,
+            radius as f32 * 0.5 * scale,
+            border,
+            fill,
+            scale.round().max(1.) as i32,
+        );
+    }
+
+    fn text(&self, rect: RECT, text: &str, color: COLORREF, size: i32, weight: i32, center: bool) {
+        unsafe {
+            let font = CreateFontW(
+                -(size * self.height / self.base_height).max(9),
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
+                0,
+                w!("Segoe UI"),
+            );
+            let old = SelectObject(self.surface, font.into());
+            chrome::text(self.surface, rect, text, color, center);
+            SelectObject(self.surface, old);
+            let _ = DeleteObject(font.into());
+        }
+    }
+}
+
+fn draw_toolbar(canvas: &Canvas, view: &View) {
+    chrome::fill(canvas.surface, canvas.rect(0, 0, 730, 58), STROKE);
+    chrome::fill(
+        canvas.surface,
+        chrome::inset(canvas.rect(0, 0, 730, 58), 1),
+        BLACK,
+    );
+    let signal = if view.warning { PINK } else { BLUE };
+    canvas.round(canvas.rect(12, 16, 15, 43), 3, signal, signal);
+    canvas.text(
+        canvas.rect(22, 7, 146, 31),
+        &view.source,
+        WHITE,
+        14,
+        650,
+        false,
+    );
+    canvas.text(
+        canvas.rect(22, 29, 146, 50),
+        &view.signal,
+        if view.warning { PINK } else { MUTED },
+        12,
+        500,
+        false,
+    );
+    let framegen = format!("{}× FG", view.fg_multiplier);
+    let buttons = [
+        (
+            148,
+            186,
+            if view.muted { "Off" } else { "Vol" },
+            view.muted,
+            true,
+        ),
+        (
+            308,
+            363,
+            if view.comparing {
+                "Original"
+            } else if view.rtx_loading {
+                "RTX …"
+            } else {
+                "RTX"
+            },
+            view.rtx,
+            true,
+        ),
+        (368, 436, &framegen, view.framegen, true),
+        (440, 515, view.scale.label(), false, true),
+        (
+            519,
+            566,
+            if view.fullscreen { "Exit" } else { "Full" },
+            false,
+            true,
+        ),
+        (570, 642, "Settings", false, false),
+        (
+            646,
+            718,
+            match view.profile {
+                Some(0) => "Profile 1",
+                Some(1) => "Profile 2",
+                Some(2) => "Profile 3",
+                _ => "Profiles",
+            },
+            false,
+            false,
+        ),
+    ];
+    for (left, right, label, active, accent) in buttons {
+        let rect = canvas.rect(left, 12, right, 46);
+        canvas.round(
+            rect,
+            13,
+            if active { PINK } else { BUTTON },
+            if active { PINK } else { STROKE },
+        );
+        canvas.text(
+            rect,
+            label,
+            if active {
+                BLACK
+            } else if accent {
+                BLUE
+            } else {
+                WHITE
+            },
+            12,
+            650,
+            true,
+        );
+    }
+    canvas.round(canvas.rect(195, 27, 274, 31), 4, STROKE, STROKE);
+    let knob = 195 + view.volume as i32 * 79 / 100;
+    canvas.round(canvas.rect(195, 27, knob.max(196), 31), 4, BLUE, BLUE);
+    canvas.round(canvas.rect(knob - 5, 24, knob + 5, 34), 9, BLUE, BLUE);
+    canvas.text(
+        canvas.rect(276, 14, 304, 44),
+        &format!("{}", view.volume),
+        MUTED,
+        12,
+        500,
+        true,
+    );
+}
+
+fn draw_hud(canvas: &Canvas, view: &View) {
+    let canvas = Canvas {
+        base_width: 300,
+        base_height: 18 + 21 * (view.stats.len() as i32).max(1),
+        ..*canvas
+    };
+    let outer = canvas.rect(0, 0, 300, canvas.base_height);
+    chrome::fill(canvas.surface, outer, STROKE);
+    chrome::fill(canvas.surface, chrome::inset(outer, 1), BLACK);
+    for (row, text) in view.stats.iter().enumerate() {
+        let top = 7 + row as i32 * 21;
+        canvas.text(
+            canvas.rect(14, top, 291, top + 21),
+            text,
+            if row == 0 { BLUE } else { MUTED },
+            12,
+            600,
+            false,
+        );
+    }
+}

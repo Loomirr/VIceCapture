@@ -1,0 +1,1175 @@
+mod audio;
+mod capture;
+mod chrome;
+mod config;
+mod nvidia;
+mod platform;
+mod profiles;
+mod telemetry;
+mod timing;
+mod trial;
+mod ui;
+mod video;
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{atomic::Ordering, mpsc},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail};
+use capture::{Frame, Inbox, Mode, Update};
+use clap::Parser;
+use config::{Args, Cadence, Engine, Overlay, Settings};
+use platform::{Com, Timer};
+use timing::Input;
+use ui::{Command, Ui};
+use video::{Image, Signature, Video};
+use windows::Win32::{
+    Foundation::{WAIT_FAILED, WAIT_OBJECT_0},
+    System::Threading::WaitForSingleObject,
+    UI::WindowsAndMessaging::{MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, QS_ALLINPUT},
+};
+
+fn main() {
+    if let Err(error) = execute() {
+        eprintln!("Vice Capture: {error:#}");
+        std::process::exit(1);
+    }
+}
+
+fn execute() -> Result<()> {
+    let args = Args::parse();
+    let (config_path, settings) = args.settings()?;
+    if args.save {
+        config::save(&config_path, &settings)?;
+    }
+    let _com = Com::init()?;
+    if args.list_devices || args.list_modes || args.probe {
+        return diagnostics(&args, settings);
+    }
+    preview(args, settings, &config_path)
+}
+
+fn diagnostics(args: &Args, settings: Settings) -> Result<()> {
+    let _foundation = capture::Foundation::start()?;
+    if args.list_devices {
+        for device in capture::devices()? {
+            println!("Video input: {}", device.name);
+        }
+        audio::list()?;
+    }
+    if args.list_modes || args.probe {
+        if args.test_pattern {
+            println!("Test pattern: {}", Mode::pattern(&settings));
+        } else {
+            let source = capture::Source::open(&settings)?;
+            if args.list_modes {
+                for mode in source.modes() {
+                    println!("{}: {mode}", source.name);
+                }
+            }
+            if args.probe {
+                let (native, output) = source.probe(&settings)?;
+                println!("{} negotiated {native} → {output}", source.name);
+            }
+        }
+    }
+    if args.probe
+        && let Some(seconds) = args.seconds
+    {
+        let inbox = Inbox::start(settings, args.test_pattern)?;
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        let mut frames = 0;
+        let mut last = 0;
+        while Instant::now() < deadline {
+            if unsafe { WaitForSingleObject(inbox.event.handle(), 50) } == WAIT_FAILED {
+                return Err(windows::core::Error::from_thread().into());
+            }
+            if let Some(Update::Fault(error)) = inbox.take_update() {
+                bail!("{error}");
+            }
+            if let Some(frame) = inbox.take() {
+                frame.with_plane(|_| Ok(()))?;
+                last = frame.sequence;
+                frames += 1;
+            }
+        }
+        inbox.stop.store(true, Ordering::Relaxed);
+        println!("Read and checked {frames} frames, device delivered {last} in {seconds}s");
+        if frames == 0 {
+            bail!("No capture frames arrived");
+        }
+    }
+    Ok(())
+}
+
+enum Generation {
+    Off,
+    Nvidia(Box<nvidia::Vfg>),
+    OpticalFlow,
+}
+
+impl Generation {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Off => "Frame generation off",
+            Self::Nvidia(_) => "NVIDIA VFG",
+            Self::OpticalFlow => "GPU optical flow",
+        }
+    }
+
+    fn start(video: &mut Video, mode: Mode, settings: &Settings) -> Result<Self> {
+        if !settings.framegen {
+            return Ok(Self::Off);
+        }
+        if settings.engine != Engine::OpticalFlow {
+            let candidate = (|| -> Result<_> {
+                if video.vendor != 0x10de {
+                    bail!("Direct3D selected a non-NVIDIA GPU");
+                }
+                let path = nvidia::find_sdk(settings.sdk_dir.as_deref())?;
+                let textures = video
+                    .textures()
+                    .context("NVIDIA VFG needs initialized video textures")?;
+                nvidia::Vfg::new(
+                    &path,
+                    mode,
+                    settings.quality,
+                    settings.fg_multiplier,
+                    settings.fg_scene_detection,
+                    textures,
+                    video.luid,
+                )
+            })();
+            match candidate {
+                Ok(vfg) => return Ok(Self::Nvidia(vfg)),
+                Err(error) if settings.engine == Engine::Nvidia => return Err(error),
+                Err(error) => {
+                    eprintln!("NVIDIA VFG unavailable, using GPU optical flow. {error:#}")
+                }
+            }
+        }
+        video.prepare_flow()?;
+        Ok(Self::OpticalFlow)
+    }
+
+    fn generate(
+        &mut self,
+        video: &Video,
+        previous: Anchor,
+        current: Anchor,
+        index: u32,
+        settings: &Settings,
+    ) -> Result<()> {
+        match self {
+            Self::Nvidia(vfg) => vfg.generate(
+                (previous.index, previous.input.sequence),
+                (current.index, current.input.sequence),
+                index,
+            ),
+            Self::OpticalFlow => video.optical_flow(
+                previous.index,
+                current.index,
+                settings.quality,
+                index,
+                settings.fg_multiplier,
+            ),
+            Self::Off => Ok(()),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Anchor {
+    index: usize,
+    input: Input,
+}
+
+struct Scheduled {
+    anchor: Anchor,
+    previous: Anchor,
+    when: Instant,
+    step: Duration,
+    index: u32,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RtxConfig {
+    path: PathBuf,
+    mode: config::RtxMode,
+    strength: u32,
+    input: (u32, u32),
+    output: (u32, u32),
+}
+
+struct RtxLoad {
+    config: RtxConfig,
+    result: mpsc::Receiver<Result<Box<nvidia::Vsr>>>,
+}
+
+struct Playback {
+    video: Video,
+    mode: Option<Mode>,
+    generation: Generation,
+    fg_error: Option<String>,
+    previous: Option<Anchor>,
+    scheduled: Option<Scheduled>,
+    signature: Option<Signature>,
+    last_image: Option<Image>,
+    last_enhanced: bool,
+    last_sequence: u64,
+    last_signal: Instant,
+    refresh: u32,
+    display_height: u32,
+    rtx: Option<Box<nvidia::Vsr>>,
+    rtx_status: String,
+    compare: bool,
+    trial: trial::Trial,
+    rtx_request: Option<RtxConfig>,
+    rtx_loading: Option<RtxLoad>,
+}
+
+impl Playback {
+    fn new(video: Video) -> Self {
+        Self {
+            video,
+            mode: None,
+            generation: Generation::Off,
+            fg_error: None,
+            previous: None,
+            scheduled: None,
+            signature: None,
+            last_image: None,
+            last_enhanced: false,
+            last_sequence: 0,
+            last_signal: Instant::now(),
+            refresh: 0,
+            display_height: 1080,
+            rtx: None,
+            rtx_status: "RTX off".into(),
+            compare: false,
+            trial: Default::default(),
+            rtx_request: None,
+            rtx_loading: None,
+        }
+    }
+
+    fn set_mode(&mut self, mode: Mode, settings: &Settings) -> Result<()> {
+        self.generation = Generation::Off;
+        self.rtx = None;
+        self.video.set_mode(mode)?;
+        self.mode = Some(mode);
+        self.configure_generation(settings);
+        self.configure_rtx(settings);
+        Ok(())
+    }
+
+    fn effects_changed(&mut self, before: &Settings, next: &Settings) {
+        if (
+            before.framegen,
+            before.engine,
+            before.quality,
+            before.cadence,
+            before.fg_multiplier,
+            before.fg_scene_detection,
+        ) != (
+            next.framegen,
+            next.engine,
+            next.quality,
+            next.cadence,
+            next.fg_multiplier,
+            next.fg_scene_detection,
+        ) {
+            self.configure_generation(next);
+        }
+        if (
+            before.rtx,
+            before.rtx_mode,
+            before.rtx_strength,
+            before.rtx_height,
+        ) != (next.rtx, next.rtx_mode, next.rtx_strength, next.rtx_height)
+        {
+            self.configure_rtx(next);
+        }
+    }
+    fn cancel_trial(&mut self, settings: &Settings, message: &str) {
+        if self.trial.active() {
+            self.trial.stop(message);
+            if !settings.rtx {
+                self.configure_rtx(settings);
+            }
+        }
+    }
+    fn configure_generation(&mut self, settings: &Settings) {
+        self.fg_error = None;
+        self.generation = Generation::Off;
+        if let Some(mode) = self.mode {
+            match Generation::start(&mut self.video, mode, settings) {
+                Ok(generation) => self.generation = generation,
+                Err(error) => {
+                    let reason = format!("Frame generation unavailable · {error:#}");
+                    eprintln!("{reason}");
+                    self.fg_error = Some(reason);
+                }
+            }
+        }
+        self.signature = None;
+        if let Some(scheduled) = &mut self.scheduled {
+            scheduled.when = Instant::now();
+            scheduled.index = settings.fg_multiplier;
+        }
+        eprintln!("{}", self.generation.label());
+    }
+
+    fn configure_rtx(&mut self, settings: &Settings) {
+        self.rtx = None;
+        self.rtx_request = None;
+        self.last_enhanced = false;
+        self.rtx_status = "RTX off".into();
+        if !settings.rtx {
+            self.video.clear_enhancement();
+            return;
+        }
+        let Some(mode) = self.mode else { return };
+        let native = (8..=15).contains(&settings.rtx_mode.sdk_value());
+        let preferred = if settings.rtx_height == 0 {
+            self.display_height
+        } else {
+            settings.rtx_height
+        };
+        let height = if native {
+            mode.height
+        } else {
+            preferred.max(mode.height)
+        };
+        let width = ((u64::from(mode.width) * u64::from(height)).div_ceil(u64::from(mode.height))
+            as u32)
+            .next_multiple_of(2);
+        let requested = (|| -> Result<RtxConfig> {
+            if self.video.vendor != 0x10de {
+                bail!("Direct3D selected a non-NVIDIA GPU");
+            }
+            if height < 360 || width > 8192 {
+                bail!("Unsupported RTX output size {width}×{height}");
+            }
+            let path = nvidia::find_sdk(
+                settings
+                    .rtx_sdk_dir
+                    .as_deref()
+                    .or(settings.sdk_dir.as_deref()),
+            )?;
+            Ok(RtxConfig {
+                path,
+                mode: settings.rtx_mode,
+                strength: settings.rtx_strength,
+                input: (mode.width, mode.height),
+                output: (width, height),
+            })
+        })();
+        match requested {
+            Ok(config) => {
+                self.rtx_request = Some(config);
+                self.start_rtx_load();
+            }
+            Err(error) => {
+                self.video.clear_enhancement();
+                self.rtx_status = format!("RTX unavailable: {error:#}");
+            }
+        }
+        eprintln!("{}", self.rtx_status);
+    }
+
+    fn start_rtx_load(&mut self) {
+        let Some(config) = self.rtx_request.clone() else {
+            return;
+        };
+        self.rtx_status = "Loading RTX…".into();
+        if self.rtx_loading.is_some() {
+            return;
+        }
+        let job = config.clone();
+        let luid = self.video.luid;
+        let (sender, result) = mpsc::channel();
+        match std::thread::Builder::new()
+            .name("rtx-model-load".into())
+            .spawn(move || {
+                let outcome = nvidia::Vsr::new(
+                    &job.path,
+                    job.mode,
+                    job.strength,
+                    job.input,
+                    job.output,
+                    luid,
+                );
+                let _ = sender.send(outcome);
+            }) {
+            Ok(_) => self.rtx_loading = Some(RtxLoad { config, result }),
+            Err(error) => self.rtx_status = format!("RTX unavailable: {error}"),
+        }
+    }
+
+    fn finish_rtx_load(&mut self) -> bool {
+        let Some(pending) = self.rtx_loading.as_ref() else {
+            return false;
+        };
+        let result = match pending.result.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!("NVIDIA loader stopped")),
+        };
+        let pending = self.rtx_loading.take().unwrap();
+        let config = pending.config;
+        if self.rtx_request.as_ref() != Some(&config) {
+            drop(result);
+            self.start_rtx_load();
+            return true;
+        }
+        let bound = result.and_then(|mut rtx| {
+            self.video
+                .enhancement_texture(config.output.0, config.output.1)?;
+            rtx.bind(
+                self.video
+                    .rtx_textures()
+                    .context("Preparing RTX video textures")?,
+            )?;
+            Ok(rtx)
+        });
+        match bound {
+            Ok(rtx) => {
+                self.rtx_status = format!("RTX {}p · {}", config.output.1, config.mode.label());
+                self.rtx = Some(rtx);
+            }
+            Err(error) => {
+                self.video.clear_enhancement();
+                self.rtx_status = format!("RTX unavailable: {error:#}");
+            }
+        }
+        eprintln!("{}", self.rtx_status);
+        true
+    }
+
+    fn present(
+        &mut self,
+        image: Option<Image>,
+        input: Option<Input>,
+        settings: &Settings,
+        metrics: &mut timing::Stats,
+    ) -> Result<bool> {
+        let mut rtx_time = None;
+        let mut enhanced = false;
+        if !self.compare
+            && !self.trial.bypass()
+            && let (Some(effect), Some(image)) = (&mut self.rtx, image)
+        {
+            if input.is_none() && self.last_enhanced && self.last_image == Some(image) {
+                enhanced = true;
+            } else {
+                let started = Instant::now();
+                match self.video.stage_rtx(image).and_then(|()| effect.process()) {
+                    Ok(()) => {
+                        enhanced = true;
+                        rtx_time = Some(started.elapsed());
+                    }
+                    Err(error) => {
+                        self.rtx = None;
+                        self.video.clear_enhancement();
+                        self.rtx_status = format!("RTX interrupted: {error:#}");
+                        eprintln!("{}", self.rtx_status);
+                    }
+                }
+            }
+        }
+        let submitted = self.video.present(
+            image,
+            enhanced,
+            settings.scale,
+            settings.fsr_sharpness,
+            settings.vsync,
+        )?;
+        if submitted {
+            self.last_image = image;
+            self.last_enhanced = enhanced;
+            if let Some(input) = input {
+                self.trial.record(
+                    input,
+                    matches!(image, Some(Image::Generated)),
+                    enhanced,
+                    Instant::now(),
+                );
+                metrics.submit(input, matches!(image, Some(Image::Generated)), rtx_time);
+            }
+        }
+        Ok(submitted)
+    }
+
+    fn emit(
+        &mut self,
+        mut pair: Scheduled,
+        settings: &Settings,
+        metrics: &mut timing::Stats,
+    ) -> Result<bool> {
+        let multiplier = settings.fg_multiplier;
+        if pair.index < multiplier && !matches!(self.generation, Generation::Off) {
+            let cutoff = pair.when + pair.step * settings.fg_budget_percent / 100;
+            if Instant::now() < cutoff {
+                match self.generation.generate(
+                    &self.video,
+                    pair.previous,
+                    pair.anchor,
+                    pair.index,
+                    settings,
+                ) {
+                    Ok(()) if Instant::now() < cutoff => {
+                        if self.present(
+                            Some(Image::Generated),
+                            Some(pair.anchor.input),
+                            settings,
+                            metrics,
+                        )? {
+                            pair.index += 1;
+                            pair.when += pair.step;
+                            self.scheduled = Some(pair);
+                            return Ok(true);
+                        }
+                    }
+                    Ok(()) => {}
+                    Err(error) => {
+                        eprintln!("{} failed. {error:#}", self.generation.label());
+                        self.fg_error = Some(format!("Frame generation interrupted · {error:#}"));
+                        self.generation = Generation::Off;
+                        if settings.engine == Engine::Auto {
+                            self.video.prepare_flow()?;
+                            self.generation = Generation::OpticalFlow;
+                            self.fg_error = None;
+                        }
+                    }
+                }
+            }
+            metrics.skipped += u64::from(multiplier - pair.index);
+        }
+        self.present(
+            Some(Image::Anchor(pair.anchor.index)),
+            Some(pair.anchor.input),
+            settings,
+            metrics,
+        )
+    }
+
+    fn accept(
+        &mut self,
+        frame: &Frame,
+        settings: &Settings,
+        metrics: &mut timing::Stats,
+    ) -> Result<bool> {
+        let sequence = frame.sequence;
+        let gap = sequence.saturating_sub(self.last_sequence);
+        metrics.captured += gap;
+        metrics.missed += gap.saturating_sub(1);
+        self.last_sequence = sequence;
+        self.last_signal = frame.received;
+        if !matches!(self.generation, Generation::Off) && settings.cadence == Cadence::Deduplicate {
+            let signature = match frame.signature {
+                Some(s) => s,
+                None => Video::signature(frame)?,
+            };
+            if self
+                .signature
+                .is_some_and(|previous| signature.repeats(previous, settings.duplicate_threshold))
+            {
+                metrics.duplicates += 1;
+                return Ok(false);
+            }
+            self.signature = Some(signature);
+        }
+        let previous = self.previous;
+        let anchor = Anchor {
+            index: previous.map_or(0, |previous| 1 - previous.index),
+            input: Input {
+                arrival: frame.received,
+                sequence,
+                source_pts: frame.timestamp,
+            },
+        };
+        self.video.upload(frame, anchor.index)?;
+        self.previous = Some(anchor);
+        if let Some(previous) = previous
+            && !matches!(self.generation, Generation::Off)
+        {
+            let source_delta = frame.timestamp.saturating_sub(previous.input.source_pts);
+            let nominal = frame.mode.period();
+            let period = if source_delta > 0 {
+                Duration::from_nanos(source_delta as u64 * 100)
+            } else {
+                frame
+                    .received
+                    .saturating_duration_since(previous.input.arrival)
+            };
+            let min_slot = if self.refresh > 0 && settings.vsync {
+                Duration::from_secs_f64(0.96 / self.refresh as f64)
+            } else {
+                Duration::ZERO
+            };
+            let step = period / settings.fg_multiplier;
+            let available = period >= nominal.mul_f32(0.7)
+                && period <= nominal.mul_f32(2.75)
+                && step >= min_slot;
+            if available {
+                return self.emit(
+                    Scheduled {
+                        anchor,
+                        previous,
+                        when: frame.received,
+                        step,
+                        index: 1,
+                    },
+                    settings,
+                    metrics,
+                );
+            }
+            metrics.skipped += u64::from(settings.fg_multiplier - 1);
+        }
+        self.present(
+            Some(Image::Anchor(anchor.index)),
+            Some(anchor.input),
+            settings,
+            metrics,
+        )
+    }
+}
+
+fn update_panel_status(
+    ui: &Ui,
+    playback: &Playback,
+    monitor: Option<&audio::Monitor>,
+    fault: Option<&str>,
+    settings: &Settings,
+) {
+    if let Some(panel) = &ui.panel {
+        let audio = monitor.map_or_else(|| "Audio off".into(), audio::Monitor::status);
+        panel.show_trial(&playback.trial);
+        let current = crate::profiles::active(settings)
+            .map_or("Custom", |i| settings.profiles[i].name.as_str());
+        let capture = fault.map(str::to_owned).unwrap_or_else(|| {
+            playback.mode.map_or_else(
+                || "Opening capture…".into(),
+                |mode| format!("Active signal · {mode}"),
+            )
+        });
+        panel.status(
+            fault
+                .or(playback.fg_error.as_deref())
+                .unwrap_or(playback.generation.label()),
+            &playback.rtx_status,
+            &audio,
+            &capture,
+            &format!("Active · {current}     |     1–3 to recall during playback"),
+            &playback.video.adapter,
+        );
+    }
+}
+
+fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()> {
+    let _foundation = (!args.test_pattern)
+        .then(capture::Foundation::start)
+        .transpose()?;
+    let mut ui = Ui::new(&settings, !args.test_pattern || args.seconds.is_none())?;
+    let mut playback = Playback::new(Video::new(
+        ui.video_window,
+        settings.render_adapter.as_deref(),
+    )?);
+    playback.display_height = ui.monitor_height();
+    println!("Direct3D: {}", playback.video.adapter);
+    let mut inbox = Inbox::start(settings.clone(), args.test_pattern)?;
+    let mut monitor = if args.test_pattern || args.no_audio || settings.audio_input == "off" {
+        None
+    } else {
+        Some(audio::Monitor::start(settings.clone())?)
+    };
+    let timer = Timer::new()?;
+    let timed = args.seconds.map(Duration::from_secs);
+    let mut end = None;
+    let startup_deadline =
+        Instant::now() + Duration::from_secs(if settings.rtx { 120 } else { 20 });
+    let mut metrics = timing::Stats::new(args.timing_csv.is_some());
+    let mut hardware: Option<telemetry::Monitor> = None;
+    let mut redraw = true;
+    let mut permit = false;
+    let mut muted = false;
+    let mut reported_fault = None;
+    let mut signal = String::from("Opening capture…");
+    let mut next_refresh = Instant::now();
+    let mut next_overlay = Instant::now();
+    let mut fullscreen = settings.fullscreen;
+    let mut last_waiting = true;
+    loop {
+        if !ui.pump() || end.is_some_and(|end| Instant::now() >= end) {
+            break;
+        }
+        if timed.is_some() && end.is_none() && Instant::now() >= startup_deadline {
+            bail!("Timed preview never became ready. {}", playback.rtx_status);
+        }
+        for command in ui.commands() {
+            next_overlay = Instant::now();
+            let was_tracking = settings.stats && settings.hud_timing;
+            if matches!(
+                command,
+                Command::FrameGen
+                    | Command::Rtx
+                    | Command::Fullscreen
+                    | Command::Scale
+                    | Command::UseProfile(_)
+            ) {
+                playback.cancel_trial(&settings, "Test canceled · playback settings changed");
+            }
+            match command {
+                Command::Compare(held) => {
+                    let compare = held
+                        && ui.panel.is_none()
+                        && playback.rtx.is_some()
+                        && !playback.trial.active();
+                    if compare != playback.compare {
+                        playback.compare = compare;
+                        redraw = true;
+                        ui.reveal();
+                    }
+                }
+                Command::Profiles => {
+                    if ui.panel.is_none() {
+                        ui.toggle_settings(&settings)?;
+                    }
+                    if let Some(panel) = &mut ui.panel {
+                        panel.select_profiles()?;
+                    }
+                }
+                Command::UseProfile(index) => {
+                    if ui.panel.is_none() {
+                        let mut next = settings.clone();
+                        settings.profiles[index].effects.apply(&mut next);
+                        playback.effects_changed(&settings, &next);
+                        settings = next;
+                        ui.reveal();
+                        redraw = true;
+                    }
+                }
+                Command::Benchmark => {
+                    if playback.trial.active() {
+                        playback.cancel_trial(&settings, "Test canceled");
+                    } else if reported_fault.is_some() || playback.previous.is_none() {
+                        playback
+                            .trial
+                            .stop("Test unavailable · waiting for capture");
+                    } else {
+                        playback.compare = false;
+                        playback.trial.start();
+                        if playback.rtx.is_none()
+                            && (playback.rtx_loading.is_none() || playback.rtx_request.is_none())
+                        {
+                            let mut test = settings.clone();
+                            test.rtx = true;
+                            playback.configure_rtx(&test);
+                        }
+                    }
+                    if let Some(panel) = &ui.panel {
+                        panel.show_trial(&playback.trial);
+                    }
+                    redraw = true;
+                }
+                Command::Fullscreen => {
+                    fullscreen = !fullscreen;
+                    ui.fullscreen(fullscreen)?;
+                    redraw = true;
+                }
+                Command::Escape => {
+                    if ui.panel.is_some() {
+                        ui.toggle_settings(&settings)?;
+                    } else if fullscreen {
+                        fullscreen = false;
+                        ui.fullscreen(false)?;
+                        redraw = true;
+                    }
+                }
+                Command::FrameGen => {
+                    settings.framegen = !settings.framegen;
+                    playback.configure_generation(&settings);
+                    ui.reveal();
+                }
+                Command::Rtx => {
+                    settings.rtx = !settings.rtx;
+                    playback.configure_rtx(&settings);
+                    redraw = true;
+                    ui.reveal();
+                }
+                Command::EditConfig => {
+                    let open = (|| -> Result<()> {
+                        if !config_path.is_file() {
+                            config::save(config_path, &settings)?;
+                        }
+                        std::process::Command::new("notepad.exe")
+                            .arg(config_path)
+                            .spawn()?;
+                        Ok(())
+                    })();
+                    if let Err(error) = open {
+                        eprintln!("Opening advanced settings: {error:#}");
+                    }
+                }
+                Command::Mute => {
+                    muted = !muted;
+                    ui.reveal();
+                }
+                Command::Volume(volume) => settings.volume = volume,
+                Command::ChangeVolume(step) => {
+                    settings.volume = (settings.volume as i32 + step).clamp(0, 100) as u32;
+                    ui.reveal();
+                }
+                Command::Scale => {
+                    settings.scale = settings.scale.next();
+                    redraw = true;
+                }
+                Command::Controls => {
+                    settings.overlay = match settings.overlay {
+                        Overlay::Hidden => Overlay::Auto,
+                        _ => Overlay::Hidden,
+                    };
+                    ui.reveal();
+                }
+                Command::Stats => settings.stats = !settings.stats,
+                Command::Settings => {
+                    ui.toggle_settings(&settings)?;
+                }
+                Command::Panel(event) => {
+                    if let Some(next) = ui.panel_event(event, &settings)? {
+                        match config::save(config_path, &next) {
+                            Ok(()) => {
+                                playback
+                                    .cancel_trial(&settings, "Test canceled · settings applied");
+                                let source_changed = next.device != settings.device
+                                    || next.width != settings.width
+                                    || next.height != settings.height
+                                    || next.fps != settings.fps
+                                    || next.pixel_format != settings.pixel_format
+                                    || next.auto_capture_mode != settings.auto_capture_mode;
+                                if source_changed {
+                                    inbox = Inbox::replace(
+                                        next.clone(),
+                                        args.test_pattern,
+                                        Some(inbox.clone()),
+                                    )?;
+                                    playback.generation = Generation::Off;
+                                    playback.mode = None;
+                                    playback.previous = None;
+                                    playback.signature = None;
+                                    playback.scheduled = None;
+                                    playback.last_image = None;
+                                    playback.last_sequence = 0;
+                                    playback.last_enhanced = false;
+                                    playback.configure_rtx(&next);
+                                    reported_fault = None;
+                                    signal = "Opening capture…".into();
+                                    ui.view(|v| {
+                                        v.signal = signal.clone();
+                                        v.warning = false;
+                                    });
+                                    metrics.reset_rates((0, 0));
+                                } else {
+                                    playback.effects_changed(&settings, &next);
+                                }
+                                if next.audio_input != settings.audio_input
+                                    || next.audio_output != settings.audio_output
+                                {
+                                    drop(monitor.take());
+                                    if !args.test_pattern
+                                        && !args.no_audio
+                                        && next.audio_input != "off"
+                                    {
+                                        monitor = Some(audio::Monitor::start(next.clone())?);
+                                    }
+                                }
+                                settings = next;
+                                if let Some(panel) = &mut ui.panel {
+                                    panel.saved(&settings)?;
+                                }
+                                redraw = true;
+                            }
+                            Err(error) => {
+                                if let Some(panel) = &ui.panel {
+                                    panel.note(&format!("Save failed · {error}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                Command::Redraw => redraw = true,
+            }
+            inbox.track(&settings);
+            if was_tracking != (settings.stats && settings.hud_timing) {
+                metrics.reset_rates(inbox.counts());
+            }
+            if matches!(
+                command,
+                Command::Profiles | Command::Settings | Command::Panel(ui::PanelEvent::Click(_))
+            ) {
+                update_panel_status(
+                    &ui,
+                    &playback,
+                    monitor.as_ref(),
+                    reported_fault.as_deref(),
+                    &settings,
+                );
+            }
+            if let Some(audio) = &monitor {
+                audio.set(settings.volume, muted, settings.audio_delay_ms);
+            }
+            ui.view(|view| {
+                view.framegen = !matches!(playback.generation, Generation::Off);
+                view.scale = settings.scale;
+                view.volume = settings.volume;
+                view.muted = muted;
+                view.profile = crate::profiles::active(&settings);
+                view.comparing = playback.compare;
+                view.rtx = playback.rtx.is_some() && !playback.compare;
+                view.rtx_loading = settings.rtx && playback.rtx_loading.is_some();
+                view.fg_multiplier = settings.fg_multiplier;
+            });
+        }
+        if let Some(update) = inbox.take_update() {
+            match update {
+                Update::Ready(name, native, mode) => {
+                    println!("{name}: {native} → {mode}");
+                    playback.set_mode(mode, &settings)?;
+                    signal = format!(
+                        "{}p · {:.2} {}",
+                        mode.height,
+                        mode.fps(),
+                        native.format.label()
+                    );
+                    ui.view(|view| {
+                        view.source = name;
+                        view.signal = signal.clone();
+                        view.warning = false;
+                        view.framegen = !matches!(playback.generation, Generation::Off);
+                        view.rtx = playback.rtx.is_some();
+                        view.rtx_loading = settings.rtx && playback.rtx_loading.is_some();
+                    });
+                }
+                Update::Fault(error) => {
+                    eprintln!("{error}");
+                    reported_fault = Some(error);
+                    ui.view(|view| {
+                        view.signal = "Capture unavailable".into();
+                        view.warning = true;
+                    });
+                }
+            }
+        }
+        if playback.finish_rtx_load() {
+            redraw = true;
+            ui.view(|view| {
+                view.rtx = playback.rtx.is_some();
+                view.rtx_loading = settings.rtx && playback.rtx_loading.is_some();
+            });
+        }
+        if let Some(duration) = timed
+            && end.is_none()
+        {
+            if let Some(error) = &reported_fault {
+                bail!("{error}");
+            }
+            if settings.rtx && playback.rtx_status.starts_with("RTX unavailable") {
+                bail!("{}", playback.rtx_status);
+            }
+            if playback.previous.is_some() && (!settings.rtx || playback.rtx.is_some()) {
+                metrics = timing::Stats::new(args.timing_csv.is_some());
+                metrics.reset_rates(inbox.counts());
+                end = Some(Instant::now() + duration);
+            }
+        }
+        if Instant::now() >= next_refresh {
+            playback.refresh = ui.refresh_hz();
+            let height = ui.monitor_height();
+            if height != playback.display_height {
+                playback.display_height = height;
+                if settings.rtx && settings.rtx_height == 0 {
+                    playback.configure_rtx(&settings);
+                }
+            }
+            next_refresh = Instant::now() + Duration::from_secs(1);
+        }
+        let showable = playback.video.drawable() && ui.drawable();
+        if showable && !permit {
+            let status = unsafe { WaitForSingleObject(playback.video.ready_handle(), 0) };
+            if status == WAIT_FAILED {
+                return Err(windows::core::Error::from_thread().into());
+            }
+            permit = status == WAIT_OBJECT_0;
+        }
+        let mut used = false;
+        if showable && permit {
+            if playback
+                .scheduled
+                .as_ref()
+                .is_some_and(|frame| frame.when <= Instant::now())
+            {
+                let frame = playback.scheduled.take().unwrap();
+                used = playback.emit(frame, &settings, &mut metrics)?;
+            } else if playback.scheduled.is_none()
+                && playback.mode.is_some()
+                && let Some(frame) = inbox.take()
+            {
+                match playback.accept(&frame, &settings, &mut metrics) {
+                    Ok(presented) => used = presented,
+                    Err(error) => {
+                        let error = format!("Processing captured frame: {error:#}");
+                        if reported_fault.is_none() {
+                            eprintln!("{error}");
+                        }
+                        reported_fault = Some(error);
+                        ui.view(|view| {
+                            view.signal = "Capture format error".into();
+                            view.warning = true;
+                        });
+                    }
+                }
+            }
+            if !used && redraw && playback.scheduled.is_none() {
+                used = playback.present(playback.last_image, None, &settings, &mut metrics)?;
+            }
+            if used {
+                permit = false;
+                redraw = false;
+            }
+        }
+        let silent = playback.last_signal.elapsed() > Duration::from_secs(2);
+        let waiting = silent || playback.previous.is_none() || reported_fault.is_some();
+        if waiting != last_waiting && reported_fault.is_none() {
+            ui.view(|view| {
+                view.signal = if waiting {
+                    "Waiting for HDMI".into()
+                } else {
+                    signal.clone()
+                };
+                view.warning = waiting;
+            });
+            last_waiting = waiting;
+        }
+        if playback.trial.active() {
+            let ended = playback.trial.tick(
+                playback.rtx.is_some(),
+                playback.rtx_loading.is_some(),
+                &playback.rtx_status,
+                !waiting,
+                &metrics,
+                Instant::now(),
+            );
+            if ended {
+                eprintln!(
+                    "{} | off {} | on {}",
+                    playback.trial.lines[0], playback.trial.lines[1], playback.trial.lines[2]
+                );
+                if !settings.rtx {
+                    playback.configure_rtx(&settings);
+                }
+                ui.view(|v| {
+                    v.rtx = playback.rtx.is_some();
+                    v.rtx_loading = false;
+                });
+                redraw = true;
+            }
+        }
+        if let Some([input_fps, fps, age]) = metrics.update(inbox.counts()) {
+            update_panel_status(
+                &ui,
+                &playback,
+                monitor.as_ref(),
+                reported_fault.as_deref(),
+                &settings,
+            );
+            let needs_sample =
+                settings.stats && (settings.hud_cpu || settings.hud_memory || settings.hud_gpu);
+            if !needs_sample {
+                hardware = None;
+            } else if hardware
+                .as_ref()
+                .is_none_or(|m| m.gpu_enabled != settings.hud_gpu)
+            {
+                hardware = telemetry::Monitor::start(playback.video.luid, settings.hud_gpu)
+                    .map_err(|e| eprintln!("Starting performance sampler: {e}"))
+                    .ok();
+            }
+            if settings.stats {
+                let mut rows = vec![];
+                if settings.hud_timing {
+                    rows.extend([input_fps, fps, age, playback.generation.label().into()]);
+                    if settings.rtx {
+                        rows.push(if playback.compare {
+                            "RTX bypassed · original preview".into()
+                        } else {
+                            playback.rtx_status.clone()
+                        });
+                    }
+                }
+                if needs_sample {
+                    rows.extend(
+                        hardware
+                            .as_ref()
+                            .map(|m| m.sample())
+                            .unwrap_or_default()
+                            .rows(&settings, playback.video.dedicated_memory),
+                    );
+                }
+                if rows.is_empty() {
+                    rows.push("No HUD metrics selected".into());
+                }
+                ui.set_stats(rows);
+            }
+        }
+        if Instant::now() >= next_overlay {
+            ui.update_popups(&settings, waiting)?;
+            next_overlay = Instant::now() + Duration::from_millis(40);
+        }
+        let need_swap_slot = showable && !permit;
+        let next_event = if need_swap_slot {
+            Some(playback.video.ready_handle())
+        } else if showable
+            && permit
+            && let Some(frame) = &playback.scheduled
+        {
+            timer.arm(frame.when.saturating_duration_since(Instant::now()))?;
+            Some(timer.handle())
+        } else {
+            None
+        };
+        let handles = [inbox.event.handle(), next_event.unwrap_or_default()];
+        let handles = &handles[..1 + usize::from(next_event.is_some())];
+        let event = unsafe {
+            MsgWaitForMultipleObjectsEx(Some(handles), 40, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        };
+        if event == WAIT_FAILED {
+            return Err(windows::core::Error::from_thread().into());
+        }
+        if need_swap_slot && event.0 == WAIT_OBJECT_0.0 + 1 {
+            permit = true;
+        }
+    }
+    inbox.stop.store(true, Ordering::Relaxed);
+    metrics.finish(args.timing_csv.as_deref())?;
+    if args.seconds.is_some() {
+        if let Some(error) = reported_fault {
+            bail!("{error}");
+        }
+        if metrics.originals == 0 {
+            bail!("No video frames were presented");
+        }
+        if args.framegen && metrics.generated == 0 {
+            bail!("No generated frames were presented");
+        }
+        if args.rtx && metrics.enhanced == 0 {
+            bail!(
+                "No RTX-enhanced frames were presented. {}",
+                playback.rtx_status
+            );
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,806 @@
+use std::{
+    ptr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use windows::{
+    Win32::{Media::MediaFoundation::*, System::Com::CoTaskMemFree},
+    core::{GUID, Interface, PWSTR},
+};
+
+use crate::{
+    config::Settings,
+    platform::{Com, Event},
+};
+
+const VIDEO_STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+
+pub struct Foundation;
+
+impl Foundation {
+    pub fn start() -> Result<Self> {
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE)? };
+        Ok(Self)
+    }
+}
+impl Drop for Foundation {
+    fn drop(&mut self) {
+        let _ = unsafe { MFShutdown() };
+    }
+}
+
+pub struct Device {
+    pub name: String,
+    pub id: String,
+    activator: IMFActivate,
+}
+
+pub fn devices() -> Result<Vec<Device>> {
+    unsafe {
+        let attrs = attributes(1)?;
+        attrs.SetGUID(
+            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+        )?;
+        let mut list = ptr::null_mut();
+        let mut count = 0;
+        MFEnumDeviceSources(&attrs, &mut list, &mut count)?;
+        let mut devices = Vec::new();
+        for index in 0..count as usize {
+            if let Some(activator) = (*list.add(index)).take() {
+                let mut name = PWSTR::null();
+                let mut length = 0;
+                if activator
+                    .GetAllocatedString(
+                        &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+                        &mut name,
+                        &mut length,
+                    )
+                    .is_ok()
+                {
+                    let text = name.to_string();
+                    CoTaskMemFree(Some(name.0.cast()));
+                    if let Ok(name) = text {
+                        let mut link = PWSTR::null();
+                        let id = if activator
+                            .GetAllocatedString(
+                                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+                                &mut link,
+                                &mut length,
+                            )
+                            .is_ok()
+                        {
+                            let id = link.to_string().ok();
+                            CoTaskMemFree(Some(link.0.cast()));
+                            id.map(|id| format!("mf:{id}"))
+                                .unwrap_or_else(|| name.clone())
+                        } else {
+                            name.clone()
+                        };
+                        devices.push(Device {
+                            name,
+                            id,
+                            activator,
+                        });
+                    }
+                }
+            }
+        }
+        CoTaskMemFree(Some(list.cast()));
+        Ok(devices)
+    }
+}
+
+unsafe fn attributes(size: u32) -> Result<IMFAttributes> {
+    let mut attrs = None;
+    unsafe { MFCreateAttributes(&mut attrs, size)? };
+    attrs.context("Media Foundation returned no attribute store")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Nv12,
+    Yuy2,
+    Uyvy,
+    Bgrx,
+    Mjpeg,
+}
+
+impl Format {
+    #[allow(non_upper_case_globals)]
+    fn from_guid(guid: GUID) -> Option<Self> {
+        match guid {
+            MFVideoFormat_NV12 => Some(Self::Nv12),
+            MFVideoFormat_YUY2 => Some(Self::Yuy2),
+            MFVideoFormat_UYVY => Some(Self::Uyvy),
+            MFVideoFormat_RGB32 | MFVideoFormat_ARGB32 => Some(Self::Bgrx),
+            MFVideoFormat_MJPG => Some(Self::Mjpeg),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Nv12 => "NV12",
+            Self::Yuy2 => "YUY2",
+            Self::Uyvy => "UYVY",
+            Self::Bgrx => "RGB32",
+            Self::Mjpeg => "MJPG",
+        }
+    }
+
+    fn priority(self) -> u8 {
+        match self {
+            Self::Nv12 => 0,
+            Self::Yuy2 => 1,
+            Self::Uyvy => 2,
+            Self::Bgrx => 3,
+            Self::Mjpeg => 4,
+        }
+    }
+
+    fn row_bytes(self, width: u32) -> u32 {
+        match self {
+            Self::Nv12 => width,
+            Self::Yuy2 | Self::Uyvy => width * 2,
+            Self::Bgrx => width * 4,
+            Self::Mjpeg => 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mode {
+    pub width: u32,
+    pub height: u32,
+    pub numerator: u32,
+    pub denominator: u32,
+    pub format: Format,
+    pub stride: i32,
+    pub full_range: bool,
+    pub matrix_601: bool,
+}
+
+impl Mode {
+    pub fn fps(self) -> f64 {
+        f64::from(self.numerator) / f64::from(self.denominator)
+    }
+
+    pub fn period(self) -> Duration {
+        Duration::from_secs_f64(1.0 / self.fps())
+    }
+
+    fn from_type(ty: &IMFMediaType) -> Option<Self> {
+        unsafe {
+            let format = Format::from_guid(ty.GetGUID(&MF_MT_SUBTYPE).ok()?)?;
+            let size = ty.GetUINT64(&MF_MT_FRAME_SIZE).ok()?;
+            let rate = ty.GetUINT64(&MF_MT_FRAME_RATE).ok()?;
+            let (width, height) = ((size >> 32) as u32, size as u32);
+            let (numerator, denominator) = ((rate >> 32) as u32, rate as u32);
+            if width == 0 || height == 0 || numerator == 0 || denominator == 0 {
+                return None;
+            }
+            Some(Self {
+                width,
+                height,
+                numerator,
+                denominator,
+                format,
+                stride: ty
+                    .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                    .map(|stride| stride as i32)
+                    .unwrap_or(format.row_bytes(width) as i32),
+                full_range: ty.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).ok()
+                    == Some(MFNominalRange_0_255.0 as u32),
+                matrix_601: ty
+                    .GetUINT32(&MF_MT_YUV_MATRIX)
+                    .ok()
+                    .map_or(height < 720, |matrix| {
+                        matrix == MFVideoTransferMatrix_BT601.0 as u32
+                    }),
+            })
+        }
+    }
+
+    pub fn pattern(settings: &Settings) -> Self {
+        Self {
+            width: settings.width,
+            height: settings.height,
+            numerator: (settings.fps * 1000.0).round() as u32,
+            denominator: 1000,
+            format: Format::Bgrx,
+            stride: (settings.width * 4) as i32,
+            full_range: true,
+            matrix_601: false,
+        }
+    }
+}
+
+impl std::fmt::Display for Mode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{}×{} @ {:.3} {}",
+            self.width,
+            self.height,
+            self.fps(),
+            self.format.label()
+        )
+    }
+}
+
+pub struct Source {
+    reader: IMFSourceReader,
+    media: IMFMediaSource,
+    pub name: String,
+}
+
+impl Source {
+    pub fn open(settings: &Settings) -> Result<Self> {
+        let matcher = settings.device.as_str();
+        let mut choices = devices()?;
+        let search = matcher.to_lowercase();
+        let index = choices
+            .iter()
+            .position(|d| {
+                d.id.eq_ignore_ascii_case(matcher) || d.name.eq_ignore_ascii_case(matcher)
+            })
+            .or_else(|| {
+                choices.iter().position(|d| {
+                    !matcher.starts_with("mf:") && d.name.to_lowercase().contains(&search)
+                })
+            })
+            .with_context(|| format!("Capture device {matcher:?} was not found"))?;
+        let device = choices.swap_remove(index);
+        unsafe {
+            let media: IMFMediaSource = device
+                .activator
+                .ActivateObject()
+                .with_context(|| format!("Opening {}", device.name))?;
+            let opened = (|| -> Result<IMFSourceReader> {
+                let attrs = attributes(3)?;
+                attrs.SetUINT32(&MF_LOW_LATENCY, 1)?;
+                // An unbound hardware decoder may use the Windows default GPU. Native formats
+                // need no decoder. Keep compressed inputs on the CPU when the GPU is pinned.
+                attrs.SetUINT32(
+                    &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+                    u32::from(settings.render_adapter.is_none()),
+                )?;
+                let reader = MFCreateSourceReaderFromMediaSource(&media, &attrs)?;
+                reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+                reader.SetStreamSelection(VIDEO_STREAM, true)?;
+                Ok(reader)
+            })();
+            match opened {
+                Ok(reader) => Ok(Self {
+                    reader,
+                    media,
+                    name: device.name,
+                }),
+                Err(error) => {
+                    let _ = media.Shutdown();
+                    Err(error).with_context(|| format!("Initializing {}", device.name))
+                }
+            }
+        }
+    }
+
+    fn types(&self) -> Vec<(IMFMediaType, Mode)> {
+        (0..)
+            .map_while(|index| unsafe { self.reader.GetNativeMediaType(VIDEO_STREAM, index).ok() })
+            .filter_map(|ty| Mode::from_type(&ty).map(|mode| (ty, mode)))
+            .collect()
+    }
+
+    pub fn modes(&self) -> Vec<Mode> {
+        let mut modes: Vec<_> = self.types().into_iter().map(|(_, mode)| mode).collect();
+        modes.sort_by_key(|mode| {
+            (
+                mode.width,
+                mode.height,
+                (mode.fps() * 1000.0) as u32,
+                mode.format.priority(),
+            )
+        });
+        modes.dedup_by_key(|mode| {
+            (
+                mode.width,
+                mode.height,
+                mode.numerator,
+                mode.denominator,
+                mode.format,
+            )
+        });
+        modes
+    }
+
+    fn select(&self, settings: &Settings) -> Result<(Mode, Mode)> {
+        let mut candidates: Vec<_> = self
+            .types()
+            .into_iter()
+            .filter(|(_, mode)| {
+                (settings.auto_capture_mode
+                    || (mode.width == settings.width
+                        && mode.height == settings.height
+                        && (mode.fps() - settings.fps).abs() < 0.12))
+                    && settings
+                        .pixel_format
+                        .as_ref()
+                        .is_none_or(|format| mode.format.label().eq_ignore_ascii_case(format))
+            })
+            .collect();
+        candidates.sort_by_key(|(_, mode)| {
+            (
+                mode.width.abs_diff(settings.width) + mode.height.abs_diff(settings.height),
+                ((mode.fps() - settings.fps).abs() * 10.) as u32,
+                mode.format.priority(),
+                ((mode.fps() - settings.fps).abs() * 1000.0) as u32,
+            )
+        });
+        let mut errors = Vec::new();
+        for (ty, native) in candidates {
+            let result = unsafe {
+                if native.format == Format::Mjpeg {
+                    (|| -> windows::core::Result<()> {
+                        let decoded = MFCreateMediaType()?;
+                        decoded.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                        decoded.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+                        decoded.SetUINT64(&MF_MT_FRAME_SIZE, ty.GetUINT64(&MF_MT_FRAME_SIZE)?)?;
+                        decoded.SetUINT64(&MF_MT_FRAME_RATE, ty.GetUINT64(&MF_MT_FRAME_RATE)?)?;
+                        self.reader
+                            .SetCurrentMediaType(VIDEO_STREAM, None, &decoded)
+                    })()
+                } else {
+                    self.reader.SetCurrentMediaType(VIDEO_STREAM, None, &ty)
+                }
+            };
+            match result {
+                Ok(()) => {
+                    let current = unsafe { self.reader.GetCurrentMediaType(VIDEO_STREAM)? };
+                    return Ok((
+                        native,
+                        Mode::from_type(&current).context("Unsupported negotiated video mode")?,
+                    ));
+                }
+                Err(error) => errors.push(format!("{native}: {error}")),
+            }
+        }
+        let details = if errors.is_empty() {
+            "Use --list-modes to see the device's supported formats.".into()
+        } else {
+            errors.join("; ")
+        };
+        bail!(
+            "{} could not open {}×{} @ {:.3}. {details}",
+            self.name,
+            settings.width,
+            settings.height,
+            settings.fps
+        );
+    }
+
+    pub fn probe(&self, settings: &Settings) -> Result<(Mode, Mode)> {
+        self.select(settings)
+    }
+
+    fn read(&self, mode: Mode, sequence: &mut u64) -> Result<Option<Frame>> {
+        let mut flags = 0;
+        let mut timestamp = 0;
+        let mut sample = None;
+        unsafe {
+            self.reader.ReadSample(
+                VIDEO_STREAM,
+                0,
+                None,
+                Some(&mut flags),
+                Some(&mut timestamp),
+                Some(&mut sample),
+            )?;
+        }
+        let received = Instant::now();
+        ensure!(
+            flags & (MF_SOURCE_READERF_ERROR.0 | MF_SOURCE_READERF_ENDOFSTREAM.0) as u32 == 0,
+            "Capture ended (flags 0x{flags:X})"
+        );
+        if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+            let current = unsafe { self.reader.GetCurrentMediaType(VIDEO_STREAM)? };
+            ensure!(
+                Mode::from_type(&current) == Some(mode),
+                "Capture format changed. Reopen this source."
+            );
+        }
+        let Some(sample) = sample else {
+            return Ok(None);
+        };
+        let buffer = unsafe {
+            if sample.GetBufferCount()? == 1 {
+                sample.GetBufferByIndex(0)?
+            } else {
+                sample.ConvertToContiguousBuffer()?
+            }
+        };
+        *sequence += 1;
+        Ok(Some(Frame {
+            signature: None,
+            data: Data::Media(buffer),
+            mode,
+            sequence: *sequence,
+            timestamp,
+            received,
+        }))
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        let _ = unsafe { self.media.Shutdown() };
+    }
+}
+
+enum Data {
+    Media(IMFMediaBuffer),
+    Pattern(Vec<u8>),
+}
+
+pub struct Frame {
+    pub signature: Option<crate::video::Signature>,
+    data: Data,
+    pub mode: Mode,
+    pub sequence: u64,
+    pub timestamp: i64,
+    pub received: Instant,
+}
+
+// The source and renderer both run in the same COM multithreaded apartment.
+// Sampling on the producer finishes before the frame is handed to the renderer.
+unsafe impl Send for Frame {}
+
+pub struct Plane<'a> {
+    pub data: &'a [u8],
+    pub stride: usize,
+    pub offset: usize,
+    pub flipped: bool,
+}
+
+enum Lock<'a> {
+    Flat(&'a IMFMediaBuffer),
+    TwoDimensional(IMF2DBuffer2),
+}
+
+impl Drop for Lock<'_> {
+    fn drop(&mut self) {
+        let _ = unsafe {
+            match self {
+                Self::Flat(buffer) => buffer.Unlock(),
+                Self::TwoDimensional(buffer) => buffer.Unlock2D(),
+            }
+        };
+    }
+}
+
+impl Frame {
+    pub fn with_plane<T>(&self, use_plane: impl FnOnce(Plane<'_>) -> Result<T>) -> Result<T> {
+        if let Data::Pattern(bytes) = &self.data {
+            return use_plane(Plane {
+                data: bytes,
+                stride: self.mode.stride as usize,
+                offset: 0,
+                flipped: false,
+            });
+        }
+        let Data::Media(buffer) = &self.data else {
+            unreachable!()
+        };
+        let mut base = ptr::null_mut();
+        let mut row = ptr::null_mut();
+        let mut length = 0;
+        let mut stride = self.mode.stride;
+        let _lock;
+        unsafe {
+            if let Ok(buffer) = buffer.cast::<IMF2DBuffer2>() {
+                buffer.Lock2DSize(
+                    MF2DBuffer_LockFlags_Read,
+                    &mut row,
+                    &mut stride,
+                    &mut base,
+                    &mut length,
+                )?;
+                _lock = Lock::TwoDimensional(buffer);
+            } else {
+                buffer.Lock(&mut base, None, Some(&mut length))?;
+                _lock = Lock::Flat(buffer);
+            }
+        }
+        let pitch = stride.unsigned_abs() as usize;
+        let rows = self.mode.height as usize;
+        let row_bytes = self.mode.format.row_bytes(self.mode.width) as usize;
+        ensure!(
+            !base.is_null() && row_bytes > 0 && pitch >= row_bytes && rows > 0,
+            "Capture buffer has an invalid layout"
+        );
+        let span = pitch * (rows - 1);
+        let first_row = if row.is_null() {
+            if stride < 0 { span } else { 0 }
+        } else {
+            (row as usize)
+                .checked_sub(base as usize)
+                .context("Capture buffer has an invalid row address")?
+        };
+        let offset = if stride < 0 {
+            first_row
+                .checked_sub(span)
+                .context("Capture buffer has an invalid negative stride")?
+        } else {
+            first_row
+        };
+        let required = if self.mode.format == Format::Nv12 {
+            ensure!(stride > 0, "Inverted NV12 capture is unsupported");
+            pitch * (rows + rows / 2 - 1) + row_bytes
+        } else {
+            span + row_bytes
+        };
+        ensure!(
+            offset
+                .checked_add(required)
+                .is_some_and(|end| end <= length as usize),
+            "Capture buffer is shorter than its video layout"
+        );
+        let data = unsafe { std::slice::from_raw_parts(base, length as usize) };
+        use_plane(Plane {
+            data,
+            stride: pitch,
+            offset,
+            flipped: stride < 0,
+        })
+    }
+}
+
+pub enum Update {
+    Ready(String, Mode, Mode),
+    Fault(String),
+}
+
+// Media Foundation capture sources are free-threaded. Both callers initialize the MTA.
+struct ActiveSource(IMFMediaSource);
+unsafe impl Send for ActiveSource {}
+pub struct Inbox {
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
+    active: Mutex<Option<ActiveSource>>,
+    captured: AtomicU64,
+    unique: AtomicU64,
+    signature_threshold: AtomicU32,
+    pub event: Event,
+    pub stop: AtomicBool,
+    frame: Mutex<Option<Frame>>,
+    update: Mutex<Option<Update>>,
+}
+
+impl Inbox {
+    pub fn start(settings: Settings, pattern: bool) -> Result<Arc<Self>> {
+        Self::replace(settings, pattern, None)
+    }
+    pub fn replace(
+        settings: Settings,
+        pattern: bool,
+        previous: Option<Arc<Self>>,
+    ) -> Result<Arc<Self>> {
+        let inbox = Arc::new(Self {
+            worker: Mutex::default(),
+            active: Mutex::default(),
+            captured: AtomicU64::new(0),
+            unique: AtomicU64::new(0),
+            signature_threshold: AtomicU32::new(f32::NAN.to_bits()),
+            event: Event::new()?,
+            stop: AtomicBool::new(false),
+            frame: Mutex::new(None),
+            update: Mutex::new(None),
+        });
+        let worker = inbox.clone();
+        inbox.track(&settings);
+        let handle = thread::Builder::new()
+            .name("hdmi-capture".into())
+            .spawn(move || {
+                if let Some(old) = previous {
+                    old.stop.store(true, Ordering::Release);
+                    let _com = Com::init().ok();
+                    drop(old.take());
+                    let handle = old.worker.lock().unwrap().take();
+                    if let Some(handle) = handle {
+                        let deadline = Instant::now() + Duration::from_millis(350);
+                        while !handle.is_finished() && Instant::now() < deadline {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        if !handle.is_finished() {
+                            let source = old.active.lock().unwrap().take();
+                            if let Some(source) = source {
+                                let _ = unsafe { source.0.Shutdown() };
+                            }
+                        }
+                        let _ = handle.join();
+                    }
+                    drop(old.take());
+                    eprintln!("Previous capture worker released");
+                }
+                if worker.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Err(error) = worker.capture(&settings, pattern) {
+                    worker.post(Update::Fault(format!("{error:#}")));
+                }
+            })?;
+        *inbox.worker.lock().unwrap() = Some(handle);
+        Ok(inbox)
+    }
+
+    fn post(&self, update: Update) {
+        *self.update.lock().unwrap() = Some(update);
+        self.event.signal();
+    }
+
+    pub fn track(&self, settings: &Settings) {
+        let t = if settings.stats && settings.hud_timing {
+            settings.duplicate_threshold
+        } else {
+            f32::NAN
+        };
+        self.signature_threshold
+            .store(t.to_bits(), Ordering::Relaxed);
+    }
+    pub fn counts(&self) -> (u64, u64) {
+        (
+            self.captured.load(Ordering::Relaxed),
+            self.unique.load(Ordering::Relaxed),
+        )
+    }
+    fn deliver(&self, mut frame: Frame, previous: &mut Option<crate::video::Signature>) {
+        let threshold = f32::from_bits(self.signature_threshold.load(Ordering::Relaxed));
+        if threshold.is_finite()
+            && let Ok(signature) = crate::video::Video::signature(&frame)
+        {
+            if previous.is_none_or(|p| !signature.repeats(p, threshold)) {
+                self.unique.fetch_add(1, Ordering::Relaxed);
+                *previous = Some(signature);
+            }
+            frame.signature = Some(signature);
+        } else {
+            *previous = None;
+        }
+        self.captured.fetch_add(1, Ordering::Relaxed);
+        *self.frame.lock().unwrap() = Some(frame);
+        self.event.signal();
+    }
+
+    pub fn take_update(&self) -> Option<Update> {
+        self.update.lock().unwrap().take()
+    }
+
+    pub fn take(&self) -> Option<Frame> {
+        self.frame.lock().unwrap().take()
+    }
+
+    fn capture(&self, settings: &Settings, pattern: bool) -> Result<()> {
+        if pattern {
+            return self.pattern(settings);
+        }
+        let _com = Com::init()?;
+        let _foundation = Foundation::start()?;
+        let source = Source::open(settings)?;
+        *self.active.lock().unwrap() = Some(ActiveSource(source.media.clone()));
+        let (native, mode) = source.select(settings)?;
+        self.post(Update::Ready(source.name.clone(), native, mode));
+        let mut sequence = 0;
+        let mut previous = None;
+        while !self.stop.load(Ordering::Relaxed) {
+            if let Some(frame) = source
+                .read(mode, &mut sequence)
+                .context("Reading HDMI frames")?
+            {
+                self.deliver(frame, &mut previous);
+            }
+        }
+        Ok(())
+    }
+
+    fn pattern(&self, settings: &Settings) -> Result<()> {
+        let mode = Mode::pattern(settings);
+        let mut deadline = Instant::now();
+        let mut sequence = 0;
+        let mut previous = None;
+        self.post(Update::Ready("Test pattern".into(), mode, mode));
+        let width = mode.width as usize;
+        let height = mode.height as usize;
+        let mut base = vec![0; width * height * 4];
+        let colors = [
+            [33, 14, 21, 255],
+            [50, 29, 37, 255],
+            [75, 41, 61, 255],
+            [89, 64, 76, 255],
+        ];
+        for (y, row) in base.chunks_exact_mut(width * 4).enumerate() {
+            for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+                let section = (x.div_ceil(48) + y.div_ceil(48)) % 2 + (2 * y / height) * 2;
+                pixel.copy_from_slice(&colors[section]);
+            }
+        }
+        while !self.stop.load(Ordering::Relaxed) {
+            thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            let mut bytes = base.clone();
+            for (y, row) in bytes.chunks_exact_mut(width * 4).enumerate() {
+                let bar = (sequence as usize * 19 + y / 2) % width;
+                let end = (bar + width / 8).min(width);
+                for pixel in row[bar * 4..end * 4].chunks_exact_mut(4) {
+                    pixel.copy_from_slice(if y < height / 2 {
+                        &[255, 207, 133, 255]
+                    } else {
+                        &[157, 53, 255, 255]
+                    });
+                }
+            }
+            self.deliver(
+                Frame {
+                    signature: None,
+                    data: Data::Pattern(bytes),
+                    mode,
+                    sequence: sequence + 1,
+                    timestamp: (sequence as f64 * 10_000_000.0 / mode.fps()) as i64,
+                    received: Instant::now(),
+                },
+                &mut previous,
+            );
+            sequence += 1;
+            deadline = (deadline + mode.period()).max(Instant::now());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn capture_and_unique_count_before_preview_replacement() -> Result<()> {
+        let settings = Settings {
+            width: 48,
+            height: 32,
+            stats: true,
+            framegen: false,
+            ..Default::default()
+        };
+        let inbox = Inbox {
+            worker: Mutex::default(),
+            active: Mutex::default(),
+            captured: 0.into(),
+            unique: 0.into(),
+            signature_threshold: 0.into(),
+            stop: false.into(),
+            event: Event::new()?,
+            frame: Mutex::default(),
+            update: Mutex::default(),
+        };
+        inbox.track(&settings);
+        let mode = Mode::pattern(&settings);
+        let mut previous = None;
+        for i in 0..60 {
+            inbox.deliver(
+                Frame {
+                    signature: None,
+                    data: Data::Pattern(vec![(i / 2 * 4) as u8; 48 * 32 * 4]),
+                    mode,
+                    sequence: i + 1,
+                    timestamp: 0,
+                    received: Instant::now(),
+                },
+                &mut previous,
+            );
+        }
+        assert_eq!(inbox.counts(), (60, 30));
+        assert_eq!(inbox.take().unwrap().sequence, 60);
+        Ok(())
+    }
+}

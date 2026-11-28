@@ -1,0 +1,853 @@
+use std::{
+    ffi::c_void,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+};
+
+use anyhow::{Context, Result, bail};
+use windows::{
+    Win32::{
+        Foundation::{HANDLE, HMODULE, HWND},
+        Graphics::{
+            Direct3D::{
+                D3D_DRIVER_TYPE_UNKNOWN, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile},
+                ID3DBlob,
+            },
+            Direct3D11::*,
+            Dxgi::{Common::*, *},
+        },
+        UI::WindowsAndMessaging::GetClientRect,
+    },
+    core::{BOOL, Interface, PCSTR, s},
+};
+
+use crate::{
+    capture::{Format, Frame, Mode, Plane},
+    config::{Quality, Scale},
+};
+
+const SHADER: &str = include_str!("video.hlsl");
+const FSR_SHADER: &str = concat!(
+    include_str!("video.hlsl"),
+    "\n#define A_GPU 1\n#define A_HLSL 1\n",
+    include_str!("../third_party/fsr1/ffx_a.h"),
+    "\n#define FSR_EASU_F 1\n#define FSR_RCAS_F 1\n",
+    include_str!("../third_party/fsr1/ffx_fsr1.h"),
+    "\n",
+    include_str!("fsr.hlsl")
+);
+const COLOR: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+
+struct Texture {
+    raw: ID3D11Texture2D,
+    view: Option<ID3D11ShaderResourceView>,
+    target: Option<ID3D11RenderTargetView>,
+}
+
+impl Texture {
+    unsafe fn create(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        target: bool,
+    ) -> Result<Self> {
+        let mut texture = None;
+        let mut flags = D3D11_BIND_SHADER_RESOURCE.0;
+        if target {
+            flags |= D3D11_BIND_RENDER_TARGET.0;
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: flags as u32,
+            ..Default::default()
+        };
+        unsafe {
+            device.CreateTexture2D(&desc, None, Some(&mut texture))?;
+            let raw = texture.context("Creating video texture")?;
+            let mut view = None;
+            device.CreateShaderResourceView(&raw, None, Some(&mut view))?;
+            let mut rtv = None;
+            if target {
+                device.CreateRenderTargetView(&raw, None, Some(&mut rtv))?;
+            }
+            Ok(Self {
+                raw,
+                view,
+                target: rtv,
+            })
+        }
+    }
+}
+
+pub struct Video {
+    window: HWND,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    swap_chain: IDXGISwapChain2,
+    back_buffer: Option<ID3D11RenderTargetView>,
+    vertices: ID3D11VertexShader,
+    blit: ID3D11PixelShader,
+    fsr: Option<(ID3D11PixelShader, ID3D11PixelShader)>,
+    fsr_target: Option<(Texture, (u32, u32))>,
+    convert: ID3D11PixelShader,
+    flow: Option<(ID3D11PixelShader, ID3D11PixelShader)>,
+    constants: ID3D11Buffer,
+    samplers: [Option<ID3D11SamplerState>; 2],
+    swap_flags: u32,
+    tearing: bool,
+    ready: OwnedHandle,
+    size: (u32, u32),
+    pub adapter: String,
+    pub dedicated_memory: u64,
+    pub vendor: u32,
+    pub luid: [u8; 8],
+    frames: Option<Frames>,
+    enhanced: Option<(Texture, (u32, u32))>,
+    enhancement_input: Option<Texture>,
+}
+
+struct Frames {
+    mode: Mode,
+    source: Vec<Texture>,
+    anchors: [Texture; 2],
+    generated: Texture,
+    motion: Texture,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Image {
+    Anchor(usize),
+    Generated,
+}
+
+#[repr(C)]
+struct Constants {
+    size: [f32; 2],
+    format: u32,
+    options: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Signature([u8; 384]);
+
+impl Signature {
+    pub fn repeats(self, previous: Self, threshold: f32) -> bool {
+        self.difference(previous) <= threshold
+    }
+    fn difference(self, previous: Self) -> f32 {
+        self.0
+            .iter()
+            .zip(previous.0)
+            .map(|(a, b)| u32::from(a.abs_diff(b)))
+            .sum::<u32>() as f32
+            / self.0.len() as f32
+    }
+}
+
+/// Select by metadata before creating a device. A pinned adapter must match exactly.
+fn render_adapter(required: Option<&str>) -> Result<IDXGIAdapter> {
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
+    let preferred = factory.cast::<IDXGIFactory6>().ok();
+    for index in 0.. {
+        let adapter = unsafe {
+            match &preferred {
+                Some(factory) => factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                    index,
+                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                ),
+                None => factory.EnumAdapters1(index),
+            }
+        };
+        let adapter = match adapter {
+            Ok(adapter) => adapter,
+            Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(e) => return Err(e.into()),
+        };
+        let desc = unsafe { adapter.GetDesc1()? };
+        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+            continue;
+        }
+        let length = desc
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..length]);
+        if required.is_none_or(|value| name.eq_ignore_ascii_case(value.trim())) {
+            return Ok(adapter.cast()?);
+        }
+    }
+    match required {
+        Some(name) => bail!("Configured graphics adapter '{name}' is unavailable"),
+        None => bail!("No hardware graphics adapter found"),
+    }
+}
+
+impl Video {
+    pub fn new(window: HWND, required_adapter: Option<&str>) -> Result<Self> {
+        unsafe {
+            let mut device = None;
+            let mut context = None;
+            let selected = render_adapter(required_adapter)?;
+            D3D11CreateDevice(
+                &selected,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .context("Creating a Direct3D 11 device")?;
+            let device = device.context("No Direct3D 11 device")?;
+            let context = context.context("No Direct3D 11 context")?;
+            let dxgi: IDXGIDevice = device.cast()?;
+            let adapter = dxgi.GetAdapter()?;
+            let desc = adapter.GetDesc()?;
+            let mut luid = [0; 8];
+            luid[..4].copy_from_slice(&desc.AdapterLuid.LowPart.to_le_bytes());
+            luid[4..].copy_from_slice(&desc.AdapterLuid.HighPart.to_le_bytes());
+            let name = String::from_utf16_lossy(
+                &desc.Description[..desc
+                    .Description
+                    .iter()
+                    .position(|&ch| ch == 0)
+                    .unwrap_or(desc.Description.len())],
+            );
+            let factory: IDXGIFactory2 = adapter.GetParent()?;
+            let mut allow = BOOL(0);
+            let tearing = factory.cast::<IDXGIFactory5>().is_ok_and(|advanced| {
+                advanced
+                    .CheckFeatureSupport(
+                        DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                        (&mut allow as *mut BOOL).cast(),
+                        size_of::<BOOL>() as u32,
+                    )
+                    .is_ok()
+                    && allow.as_bool()
+            });
+            let mut swap_flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
+            if tearing {
+                swap_flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32;
+            }
+            let size = client_size(window);
+            let swap_desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: size.0.max(1),
+                Height: size.1.max(1),
+                Format: COLOR,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                Flags: swap_flags,
+            };
+            let swap_chain: IDXGISwapChain2 = factory
+                .CreateSwapChainForHwnd(&device, window, &swap_desc, None, None)?
+                .cast()?;
+            factory.MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER)?;
+            swap_chain.SetMaximumFrameLatency(1)?;
+            let handle = swap_chain.GetFrameLatencyWaitableObject();
+            if handle.is_invalid() {
+                bail!("DXGI did not provide a frame-latency handle");
+            }
+            let ready = OwnedHandle::from_raw_handle(handle.0);
+            let back_buffer = Some(back_buffer(&device, &swap_chain)?);
+            let mut vertices = None;
+            device.CreateVertexShader(
+                &compile(SHADER, s!("fullscreenVertex"), s!("vs_5_0"))?,
+                None,
+                Some(&mut vertices),
+            )?;
+            let blit = pixel(&device, s!("display"))?;
+            let convert = pixel(&device, s!("convert"))?;
+            let mut constants = None;
+            device.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: size_of::<Constants>() as u32,
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut constants),
+            )?;
+            let samplers = [
+                sampler(&device, D3D11_FILTER_MIN_MAG_MIP_LINEAR)?,
+                sampler(&device, D3D11_FILTER_MIN_MAG_MIP_POINT)?,
+            ];
+            let vertices = vertices.context("Creating vertex shader")?;
+            let constants = constants.context("Creating shader constants")?;
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(&vertices, None);
+            context.PSSetSamplers(0, Some(&samplers));
+            context.PSSetConstantBuffers(0, Some(&[Some(constants.clone())]));
+            Ok(Self {
+                window,
+                device,
+                context,
+                swap_chain,
+                back_buffer,
+                vertices,
+                blit,
+                fsr: None,
+                fsr_target: None,
+                convert,
+                flow: None,
+                constants,
+                samplers,
+                swap_flags,
+                tearing,
+                ready,
+                size,
+                adapter: name,
+                dedicated_memory: desc.DedicatedVideoMemory as u64,
+                vendor: desc.VendorId,
+                luid,
+                frames: None,
+                enhanced: None,
+                enhancement_input: None,
+            })
+        }
+    }
+
+    pub fn ready_handle(&self) -> HANDLE {
+        HANDLE(self.ready.as_raw_handle())
+    }
+
+    pub fn set_mode(&mut self, mode: Mode) -> Result<()> {
+        unsafe {
+            let make = |width, height, format, target| {
+                Texture::create(&self.device, width, height, format, target)
+            };
+            let source = match mode.format {
+                Format::Nv12 => vec![
+                    make(mode.width, mode.height, DXGI_FORMAT_R8_UNORM, false)?,
+                    make(
+                        mode.width / 2,
+                        mode.height / 2,
+                        DXGI_FORMAT_R8G8_UNORM,
+                        false,
+                    )?,
+                ],
+                Format::Yuy2 | Format::Uyvy => {
+                    vec![make(mode.width / 2, mode.height, COLOR, false)?]
+                }
+                Format::Bgrx => vec![make(
+                    mode.width,
+                    mode.height,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    false,
+                )?],
+                Format::Mjpeg => bail!("MJPEG must be decoded before rendering"),
+            };
+            let rgb = || make(mode.width, mode.height, COLOR, true);
+            self.frames = Some(Frames {
+                mode,
+                source,
+                anchors: [rgb()?, rgb()?],
+                generated: rgb()?,
+                motion: make(
+                    mode.width.div_ceil(16),
+                    mode.height.div_ceil(16),
+                    DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    true,
+                )?,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn signature(frame: &Frame) -> Result<Signature> {
+        frame.with_plane(|plane| {
+            let mut values = [0; 384];
+            let width = frame.mode.width as usize;
+            let height = frame.mode.height as usize;
+            for (i, value) in values.iter_mut().enumerate() {
+                let x = ((i % 24) * 2 + 1) * width / 48;
+                let y = ((i / 24) * 2 + 1) * height / 32;
+                let p = plane.offset + y * plane.stride;
+                *value = match frame.mode.format {
+                    Format::Nv12 => plane.data[p + x],
+                    Format::Yuy2 => plane.data[p + x * 2],
+                    Format::Uyvy => plane.data[p + x * 2 + 1],
+                    Format::Bgrx => {
+                        let rgb = &plane.data[p + x * 4..][..3];
+                        ((u16::from(rgb[2]) * 54
+                            + u16::from(rgb[1]) * 183
+                            + u16::from(rgb[0]) * 19)
+                            >> 8) as u8
+                    }
+                    Format::Mjpeg => unreachable!(),
+                };
+            }
+            Ok(Signature(values))
+        })
+    }
+
+    pub fn upload(&self, frame: &Frame, index: usize) -> Result<()> {
+        let frames = self
+            .frames
+            .as_ref()
+            .context("Capture format is not initialized")?;
+        frame.with_plane(|plane| {
+            unsafe {
+                self.upload_planes(frames, &plane);
+                let format = match frame.mode.format {
+                    Format::Bgrx => 0,
+                    Format::Nv12 => 1,
+                    Format::Yuy2 => 2,
+                    Format::Uyvy => 3,
+                    Format::Mjpeg => unreachable!(),
+                };
+                let options = u32::from(frame.mode.full_range)
+                    | (u32::from(frame.mode.matrix_601) << 1)
+                    | (u32::from(plane.flipped) << 2);
+                self.set_constants(frames.mode, format, options);
+                let views = [
+                    frames.source[0].view.clone(),
+                    frames
+                        .source
+                        .get(1)
+                        .and_then(|texture| texture.view.clone()),
+                ];
+                self.draw(
+                    &self.convert,
+                    &frames.anchors[index].target,
+                    &views,
+                    full_view(frame.mode.width, frame.mode.height),
+                );
+            }
+            Ok(())
+        })
+    }
+
+    unsafe fn upload_planes(&self, frames: &Frames, plane: &Plane<'_>) {
+        let pixel_data = plane.data[plane.offset..].as_ptr();
+        unsafe {
+            self.context.UpdateSubresource(
+                &frames.source[0].raw,
+                0,
+                None,
+                pixel_data.cast(),
+                plane.stride as u32,
+                0,
+            );
+            if frames.mode.format == Format::Nv12 {
+                let chroma = pixel_data.add(plane.stride * frames.mode.height as usize);
+                self.context.UpdateSubresource(
+                    &frames.source[1].raw,
+                    0,
+                    None,
+                    chroma.cast(),
+                    plane.stride as u32,
+                    0,
+                );
+            }
+        }
+    }
+
+    pub fn prepare_flow(&mut self) -> Result<()> {
+        if self.flow.is_none() {
+            self.flow = Some(unsafe {
+                (
+                    pixel(&self.device, s!("estimate"))?,
+                    pixel(&self.device, s!("synthesize"))?,
+                )
+            });
+        }
+        Ok(())
+    }
+
+    pub fn optical_flow(
+        &self,
+        previous: usize,
+        current: usize,
+        quality: Quality,
+        index: u32,
+        multiplier: u32,
+    ) -> Result<()> {
+        let frames = self
+            .frames
+            .as_ref()
+            .context("Capture format is not initialized")?;
+        let (estimate, synthesize) = self
+            .flow
+            .as_ref()
+            .context("Frame generation is not initialized")?;
+        let mode = frames.mode;
+        let a = frames.anchors[previous].view.clone();
+        let b = frames.anchors[current].view.clone();
+        unsafe {
+            if index == 1 {
+                self.set_constants(mode, 0, quality as u32);
+                self.draw(
+                    estimate,
+                    &frames.motion.target,
+                    &[a.clone(), b.clone()],
+                    full_view(mode.width.div_ceil(16), mode.height.div_ceil(16)),
+                );
+            }
+            self.set_constants(mode, (index as f32 / multiplier as f32).to_bits(), 0);
+            self.draw(
+                synthesize,
+                &frames.generated.target,
+                &[a, b, frames.motion.view.clone()],
+                full_view(mode.width, mode.height),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn textures(&self) -> Option<[&ID3D11Texture2D; 3]> {
+        self.frames.as_ref().map(|frames| {
+            [
+                &frames.anchors[0].raw,
+                &frames.anchors[1].raw,
+                &frames.generated.raw,
+            ]
+        })
+    }
+
+    pub fn drawable(&self) -> bool {
+        let (width, height) = client_size(self.window);
+        width > 0 && height > 0
+    }
+
+    pub fn enhancement_texture(&mut self, width: u32, height: u32) -> Result<()> {
+        let mode = self
+            .frames
+            .as_ref()
+            .context("Preparing RTX input texture")?
+            .mode;
+        self.enhancement_input =
+            Some(unsafe { Texture::create(&self.device, mode.width, mode.height, COLOR, false)? });
+        if self
+            .enhanced
+            .as_ref()
+            .is_none_or(|(_, size)| *size != (width, height))
+        {
+            let texture = unsafe { Texture::create(&self.device, width, height, COLOR, false)? };
+            self.enhanced = Some((texture, (width, height)));
+        }
+        Ok(())
+    }
+
+    pub fn rtx_textures(&self) -> Option<[&ID3D11Texture2D; 2]> {
+        Some([
+            &self.enhancement_input.as_ref()?.raw,
+            &self.enhanced.as_ref()?.0.raw,
+        ])
+    }
+
+    pub fn stage_rtx(&self, image: Image) -> Result<()> {
+        let frames = self
+            .frames
+            .as_ref()
+            .context("Staging RTX input without a video frame")?;
+        let input = self
+            .enhancement_input
+            .as_ref()
+            .context("RTX input texture is unavailable")?;
+        let source = match image {
+            Image::Anchor(index) => &frames.anchors[index].raw,
+            Image::Generated => &frames.generated.raw,
+        };
+        // CUDA registers each D3D texture once. Give RTX its own video input GPU resource
+        // so NVIDIA frame generation can keep both anchors and its output registered.
+        unsafe { self.context.CopyResource(&input.raw, source) };
+        Ok(())
+    }
+
+    pub fn clear_enhancement(&mut self) {
+        self.enhanced = None;
+        self.enhancement_input = None;
+    }
+
+    pub fn present(
+        &mut self,
+        image: Option<Image>,
+        enhanced: bool,
+        scale: Scale,
+        fsr_sharpness: u32,
+        vsync: bool,
+    ) -> Result<bool> {
+        let size = client_size(self.window);
+        if size.0 == 0 || size.1 == 0 {
+            return Ok(false);
+        }
+        unsafe {
+            if size != self.size {
+                self.resize(size)?;
+            }
+            let target = self
+                .back_buffer
+                .as_ref()
+                .context("Swap chain backbuffer is unavailable")?;
+            self.context
+                .ClearRenderTargetView(target, &[0.025, 0.018, 0.034, 1.0]);
+            if let (Some(image), Some(frames)) = (image, &self.frames) {
+                let mut texture_size = frames.mode;
+                let texture = match (enhanced, &self.enhanced, image) {
+                    (true, Some((texture, (width, height))), _) => {
+                        texture_size.width = *width;
+                        texture_size.height = *height;
+                        texture
+                    }
+                    (_, _, Image::Anchor(index)) => &frames.anchors[index],
+                    (_, _, Image::Generated) => &frames.generated,
+                };
+                let aspect = frames.mode.width as f32 / frames.mode.height as f32;
+                let (w, h) = (size.0 as f32, size.1 as f32);
+                let (width, height) = ((h * aspect).min(w), (w / aspect).min(h));
+                let output = (width.round().max(1.) as u32, height.round().max(1.) as u32);
+                let upscale = scale == Scale::Fsr1
+                    && (output.0 > texture_size.width || output.1 > texture_size.height);
+                let options = match scale {
+                    Scale::Nearest => 0,
+                    Scale::Linear | Scale::Fsr1 => 1,
+                    Scale::Sharp => 2,
+                };
+                let (shader, source) = if upscale {
+                    if self.fsr.is_none() {
+                        self.fsr = Some((
+                            pixel_from(&self.device, FSR_SHADER, s!("upscaleFsr"))?,
+                            pixel_from(&self.device, FSR_SHADER, s!("sharpenFsr"))?,
+                        ));
+                    }
+                    if self
+                        .fsr_target
+                        .as_ref()
+                        .is_none_or(|(_, size)| *size != output)
+                    {
+                        self.fsr_target = Some((
+                            Texture::create(&self.device, output.0, output.1, COLOR, true)?,
+                            output,
+                        ));
+                    }
+                    let (easu, rcas) = self.fsr.as_ref().unwrap();
+                    let scratch = &self.fsr_target.as_ref().unwrap().0;
+                    self.set_constants(texture_size, output.0, output.1);
+                    self.draw(
+                        easu,
+                        &scratch.target,
+                        std::slice::from_ref(&texture.view),
+                        full_view(output.0, output.1),
+                    );
+                    texture_size.width = output.0;
+                    texture_size.height = output.1;
+                    let filter = if fsr_sharpness == 0 { &self.blit } else { rcas };
+                    (filter, &scratch.view)
+                } else {
+                    self.fsr_target = None;
+                    (&self.blit, &texture.view)
+                };
+                self.set_constants(texture_size, fsr_sharpness, options);
+                self.draw(
+                    shader,
+                    &self.back_buffer,
+                    std::slice::from_ref(source),
+                    D3D11_VIEWPORT {
+                        TopLeftX: (w - width) * 0.5,
+                        TopLeftY: (h - height) * 0.5,
+                        Width: width,
+                        Height: height,
+                        MinDepth: 0.0,
+                        MaxDepth: 1.0,
+                    },
+                );
+            }
+            let flags = if !vsync && self.tearing {
+                DXGI_PRESENT_ALLOW_TEARING
+            } else {
+                DXGI_PRESENT(0)
+            };
+            let result = self.swap_chain.Present(u32::from(vsync), flags);
+            result.ok()?;
+            Ok(result == windows::core::HRESULT(0))
+        }
+    }
+
+    unsafe fn resize(&mut self, size: (u32, u32)) -> Result<()> {
+        unsafe {
+            self.context.ClearState();
+            self.back_buffer = None;
+            self.context.Flush();
+            self.swap_chain.ResizeBuffers(
+                0,
+                size.0,
+                size.1,
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_SWAP_CHAIN_FLAG(self.swap_flags as i32),
+            )?;
+            self.back_buffer = Some(back_buffer(&self.device, &self.swap_chain)?);
+            self.context
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.context.VSSetShader(&self.vertices, None);
+            self.context.PSSetSamplers(0, Some(&self.samplers));
+            self.context
+                .PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
+        }
+        self.size = size;
+        Ok(())
+    }
+
+    unsafe fn set_constants(&self, mode: Mode, format: u32, options: u32) {
+        let data = Constants {
+            size: [mode.width as f32, mode.height as f32],
+            format,
+            options,
+        };
+        unsafe {
+            self.context.UpdateSubresource(
+                &self.constants,
+                0,
+                None,
+                (&data as *const Constants).cast(),
+                0,
+                0,
+            );
+        }
+    }
+
+    unsafe fn draw(
+        &self,
+        shader: &ID3D11PixelShader,
+        target: &Option<ID3D11RenderTargetView>,
+        views: &[Option<ID3D11ShaderResourceView>],
+        viewport: D3D11_VIEWPORT,
+    ) {
+        unsafe {
+            self.context
+                .OMSetRenderTargets(Some(std::slice::from_ref(target)), None);
+            self.context.RSSetViewports(Some(&[viewport]));
+            self.context.PSSetShader(shader, None);
+            self.context.PSSetShaderResources(0, Some(views));
+            self.context.Draw(3, 0);
+            self.context
+                .PSSetShaderResources(0, Some(&[None, None, None]));
+            self.context.OMSetRenderTargets(None, None);
+        }
+    }
+}
+
+fn client_size(window: HWND) -> (u32, u32) {
+    let mut rect = Default::default();
+    let _ = unsafe { GetClientRect(window, &mut rect) };
+    (rect.right.max(0) as u32, rect.bottom.max(0) as u32)
+}
+
+fn full_view(width: u32, height: u32) -> D3D11_VIEWPORT {
+    D3D11_VIEWPORT {
+        Width: width as f32,
+        Height: height as f32,
+        MaxDepth: 1.0,
+        ..Default::default()
+    }
+}
+
+unsafe fn sampler(
+    device: &ID3D11Device,
+    filter: D3D11_FILTER,
+) -> Result<Option<ID3D11SamplerState>> {
+    let mut sampler = None;
+    unsafe {
+        device.CreateSamplerState(
+            &D3D11_SAMPLER_DESC {
+                Filter: filter,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                ComparisonFunc: D3D11_COMPARISON_NEVER,
+                MaxAnisotropy: 1,
+                MaxLOD: f32::MAX,
+                ..Default::default()
+            },
+            Some(&mut sampler),
+        )?
+    };
+    Ok(sampler)
+}
+
+unsafe fn back_buffer(
+    device: &ID3D11Device,
+    swap_chain: &IDXGISwapChain2,
+) -> Result<ID3D11RenderTargetView> {
+    let mut view = None;
+    unsafe {
+        let buffer: ID3D11Texture2D = swap_chain.GetBuffer(0)?;
+        device.CreateRenderTargetView(&buffer, None, Some(&mut view))?;
+    }
+    view.context("Creating swap chain backbuffer")
+}
+
+unsafe fn pixel(device: &ID3D11Device, entry: PCSTR) -> Result<ID3D11PixelShader> {
+    unsafe { pixel_from(device, SHADER, entry) }
+}
+unsafe fn pixel_from(
+    device: &ID3D11Device,
+    source: &str,
+    entry: PCSTR,
+) -> Result<ID3D11PixelShader> {
+    let mut shader = None;
+    unsafe {
+        device.CreatePixelShader(
+            &compile(source, entry, s!("ps_5_0"))?,
+            None,
+            Some(&mut shader),
+        )?
+    };
+    shader.context("Creating pixel shader")
+}
+
+fn compile(source: &str, entry: PCSTR, profile: PCSTR) -> Result<Vec<u8>> {
+    let mut code = None;
+    let mut diagnostics = None;
+    unsafe {
+        let result = D3DCompile(
+            source.as_ptr().cast::<c_void>(),
+            source.len(),
+            s!("video.hlsl"),
+            None,
+            None,
+            entry,
+            profile,
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            0,
+            &mut code,
+            Some(&mut diagnostics),
+        );
+        if let Err(error) = result {
+            if let Some(blob) = diagnostics {
+                bail!(
+                    "{}",
+                    String::from_utf8_lossy(blob_bytes(&blob)).trim_end_matches('\0')
+                );
+            }
+            return Err(error.into());
+        }
+        let code = code.context("Shader compiler returned no bytecode")?;
+        Ok(blob_bytes(&code).to_vec())
+    }
+}
+
+unsafe fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize()) }
+}
