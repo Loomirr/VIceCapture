@@ -33,6 +33,29 @@ impl Scale {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
+pub enum FrameTarget {
+    #[default]
+    #[serde(rename = "fixed")]
+    Fixed,
+    #[value(name = "60")]
+    #[serde(rename = "60")]
+    Fps60,
+    #[value(name = "120")]
+    #[serde(rename = "120")]
+    Fps120,
+}
+
+impl FrameTarget {
+    pub fn fps(self) -> Option<u32> {
+        match self {
+            Self::Fixed => None,
+            Self::Fps60 => Some(60),
+            Self::Fps120 => Some(120),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Cadence {
@@ -194,6 +217,7 @@ pub struct Settings {
     pub rtx_strength: u32,
     pub rtx_height: u32,
     pub rtx_sdk_dir: Option<PathBuf>,
+    pub target_fps: FrameTarget,
     pub fg_multiplier: u32,
     pub duplicate_threshold: f32,
     pub fg_budget_percent: u32,
@@ -245,6 +269,7 @@ impl Default for Settings {
             rtx_strength: 100,
             rtx_height: 1440,
             rtx_sdk_dir: None,
+            target_fps: FrameTarget::Fixed,
             fg_multiplier: 2,
             duplicate_threshold: 0.16,
             fg_budget_percent: 100,
@@ -272,6 +297,9 @@ pub struct Args {
     /// Capture a test pattern instead of opening the capture card.
     #[arg(long, conflicts_with_all = ["list_devices", "list_modes"])]
     pub test_pattern: bool,
+    /// Repeat each test image this many times on the simulated capture feed.
+    #[arg(long, requires = "test_pattern", value_parser = clap::value_parser!(u32).range(1..=8))]
+    pub test_pattern_repeat: Option<u32>,
     /// Check the selected mode. Add --seconds to validate live samples without creating a window.
     #[arg(long)]
     pub probe: bool,
@@ -348,6 +376,9 @@ pub struct Args {
     pub rtx_sdk_dir: Option<PathBuf>,
     #[arg(long, value_parser = clap::value_parser!(u32).range(2..=8))]
     pub fg_multiplier: Option<u32>,
+    /// Select fixed interpolation or a cadence-aware output FPS target.
+    #[arg(long, value_enum, conflicts_with = "fg_multiplier")]
+    pub target_fps: Option<FrameTarget>,
     #[arg(long)]
     pub duplicate_threshold: Option<f32>,
     /// Percentage of each interpolation slot available for inference.
@@ -370,15 +401,38 @@ pub struct Args {
     pub save: bool,
 }
 
+fn default_config_path(exe: &std::path::Path) -> Result<PathBuf> {
+    let dir = exe.parent().context("Missing executable directory")?;
+    let portable = dir.join("settings.local.json");
+    if portable.is_file() {
+        return Ok(portable);
+    }
+    // A source build can use the same configuration as the portable executable.
+    if let Some(target) = dir.parent()
+        && target.file_name().is_some_and(|name| name == "target")
+        && let Some(repo) = target.parent()
+        && repo.join("Cargo.toml").is_file()
+        && repo.join("settings.local.json").is_file()
+    {
+        return Ok(repo.join("settings.local.json"));
+    }
+    Ok(
+        PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is missing")?)
+            .join("ViceCapture")
+            .join("settings.json"),
+    )
+}
+
 impl Args {
+    pub fn pattern_repeat(&self) -> Option<u32> {
+        self.test_pattern
+            .then(|| self.test_pattern_repeat.unwrap_or(1))
+    }
+
     pub fn settings(&self) -> Result<(PathBuf, Settings)> {
         let path = match &self.config {
             Some(path) => path.clone(),
-            None => {
-                PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is missing")?)
-                    .join("ViceCapture")
-                    .join("settings.json")
-            }
+            None => default_config_path(&std::env::current_exe()?)?,
         };
         let mut settings: Settings = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -460,7 +514,12 @@ impl Args {
             settings.rtx_sdk_dir = Some(dir.clone());
         }
         if let Some(multiplier) = self.fg_multiplier {
+            settings.target_fps = FrameTarget::Fixed;
             settings.fg_multiplier = multiplier;
+        }
+        if let Some(target) = self.target_fps {
+            settings.target_fps = target;
+            settings.framegen |= target.fps().is_some();
         }
         if let Some(threshold) = self.duplicate_threshold {
             settings.duplicate_threshold = threshold;

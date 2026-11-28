@@ -1,8 +1,11 @@
+#![windows_subsystem = "windows"]
+
 mod audio;
 mod capture;
 mod chrome;
 mod config;
 mod nvidia;
+mod pacing;
 mod platform;
 mod profiles;
 mod telemetry;
@@ -32,8 +35,12 @@ use windows::Win32::{
 };
 
 fn main() {
+    platform::attach_cli_console();
     if let Err(error) = execute() {
-        eprintln!("Vice Capture: {error:#}");
+        eprintln!("VIce Capture: {error:#}");
+        if std::env::args_os().len() == 1 {
+            platform::show_error(&format!("{error:#}"));
+        }
         std::process::exit(1);
     }
 }
@@ -78,7 +85,7 @@ fn diagnostics(args: &Args, settings: Settings) -> Result<()> {
     if args.probe
         && let Some(seconds) = args.seconds
     {
-        let inbox = Inbox::start(settings, args.test_pattern)?;
+        let inbox = Inbox::start(settings, args.pattern_repeat())?;
         let deadline = Instant::now() + Duration::from_secs(seconds);
         let mut frames = 0;
         let mut last = 0;
@@ -136,7 +143,11 @@ impl Generation {
                     &path,
                     mode,
                     settings.quality,
-                    settings.fg_multiplier,
+                    if settings.target_fps.fps().is_some() {
+                        0
+                    } else {
+                        settings.fg_multiplier
+                    },
                     settings.fg_scene_detection,
                     textures,
                     video.luid,
@@ -154,26 +165,21 @@ impl Generation {
         Ok(Self::OpticalFlow)
     }
 
-    fn generate(
-        &mut self,
-        video: &Video,
-        previous: Anchor,
-        current: Anchor,
-        index: u32,
-        settings: &Settings,
-    ) -> Result<()> {
+    fn generate(&mut self, video: &Video, pair: &Scheduled, settings: &Settings) -> Result<()> {
         match self {
             Self::Nvidia(vfg) => vfg.generate(
-                (previous.index, previous.input.sequence),
-                (current.index, current.input.sequence),
-                index,
+                (pair.previous.index, pair.previous.input.sequence),
+                (pair.anchor.index, pair.anchor.input.sequence),
+                pair.index,
+                pair.slots,
+                settings.target_fps.fps().is_some(),
             ),
             Self::OpticalFlow => video.optical_flow(
-                previous.index,
-                current.index,
+                pair.previous.index,
+                pair.anchor.index,
                 settings.quality,
-                index,
-                settings.fg_multiplier,
+                pair.index,
+                pair.slots,
             ),
             Self::Off => Ok(()),
         }
@@ -191,6 +197,7 @@ struct Scheduled {
     previous: Anchor,
     when: Instant,
     step: Duration,
+    slots: u32,
     index: u32,
 }
 
@@ -215,6 +222,7 @@ struct Playback {
     fg_error: Option<String>,
     previous: Option<Anchor>,
     scheduled: Option<Scheduled>,
+    pacing: pacing::TargetPacing,
     signature: Option<Signature>,
     last_image: Option<Image>,
     last_enhanced: bool,
@@ -239,6 +247,7 @@ impl Playback {
             fg_error: None,
             previous: None,
             scheduled: None,
+            pacing: Default::default(),
             signature: None,
             last_image: None,
             last_enhanced: false,
@@ -252,6 +261,23 @@ impl Playback {
             trial: Default::default(),
             rtx_request: None,
             rtx_loading: None,
+        }
+    }
+
+    fn generation_status(&self, settings: &Settings) -> String {
+        let engine = self.generation.label();
+        match (settings.target_fps.fps(), &self.generation) {
+            (Some(target), Generation::Nvidia(_) | Generation::OpticalFlow) => {
+                if settings.vsync && self.refresh > 0 && self.refresh < target {
+                    format!(
+                        "{engine} · Target {target} FPS · Display limit {} Hz",
+                        self.refresh
+                    )
+                } else {
+                    format!("{engine} · Target {target} FPS")
+                }
+            }
+            _ => engine.to_owned(),
         }
     }
 
@@ -270,18 +296,26 @@ impl Playback {
             before.framegen,
             before.engine,
             before.quality,
-            before.cadence,
-            before.fg_multiplier,
             before.fg_scene_detection,
         ) != (
             next.framegen,
             next.engine,
             next.quality,
-            next.cadence,
-            next.fg_multiplier,
             next.fg_scene_detection,
         ) {
             self.configure_generation(next);
+        } else if (
+            before.cadence,
+            before.target_fps,
+            before.fg_multiplier,
+            before.duplicate_threshold,
+        ) != (
+            next.cadence,
+            next.target_fps,
+            next.fg_multiplier,
+            next.duplicate_threshold,
+        ) {
+            self.reset_pacing();
         }
         if (
             before.rtx,
@@ -314,12 +348,17 @@ impl Playback {
                 }
             }
         }
+        self.reset_pacing();
+        eprintln!("{}", self.generation.label());
+    }
+
+    fn reset_pacing(&mut self) {
         self.signature = None;
+        self.pacing = Default::default();
         if let Some(scheduled) = &mut self.scheduled {
             scheduled.when = Instant::now();
-            scheduled.index = settings.fg_multiplier;
+            scheduled.index = scheduled.slots;
         }
-        eprintln!("{}", self.generation.label());
     }
 
     fn configure_rtx(&mut self, settings: &Settings) {
@@ -509,17 +548,11 @@ impl Playback {
         settings: &Settings,
         metrics: &mut timing::Stats,
     ) -> Result<bool> {
-        let multiplier = settings.fg_multiplier;
+        let multiplier = pair.slots;
         if pair.index < multiplier && !matches!(self.generation, Generation::Off) {
             let cutoff = pair.when + pair.step * settings.fg_budget_percent / 100;
             if Instant::now() < cutoff {
-                match self.generation.generate(
-                    &self.video,
-                    pair.previous,
-                    pair.anchor,
-                    pair.index,
-                    settings,
-                ) {
+                match self.generation.generate(&self.video, &pair, settings) {
                     Ok(()) if Instant::now() < cutoff => {
                         if self.present(
                             Some(Image::Generated),
@@ -568,7 +601,9 @@ impl Playback {
         metrics.missed += gap.saturating_sub(1);
         self.last_sequence = sequence;
         self.last_signal = frame.received;
-        if !matches!(self.generation, Generation::Off) && settings.cadence == Cadence::Deduplicate {
+        if !matches!(self.generation, Generation::Off)
+            && (settings.cadence == Cadence::Deduplicate || settings.target_fps.fps().is_some())
+        {
             let signature = match frame.signature {
                 Some(s) => s,
                 None => Video::signature(frame)?,
@@ -599,7 +634,7 @@ impl Playback {
             let source_delta = frame.timestamp.saturating_sub(previous.input.source_pts);
             let nominal = frame.mode.period();
             let period = if source_delta > 0 {
-                Duration::from_nanos(source_delta as u64 * 100)
+                Duration::from_secs_f64(source_delta as f64 / 10_000_000.0)
             } else {
                 frame
                     .received
@@ -610,10 +645,30 @@ impl Playback {
             } else {
                 Duration::ZERO
             };
-            let step = period / settings.fg_multiplier;
-            let available = period >= nominal.mul_f32(0.7)
-                && period <= nominal.mul_f32(2.75)
-                && step >= min_slot;
+            let (slots, interval_ok) = if let Some(requested) = settings.target_fps.fps() {
+                let target = if settings.vsync && self.refresh > 0 {
+                    requested.min(self.refresh)
+                } else {
+                    requested
+                };
+                let slots = self.pacing.slots(
+                    target,
+                    frame.unique_period.unwrap_or(period),
+                    period,
+                    nominal,
+                );
+                if slots == 0 {
+                    return Ok(false);
+                }
+                (slots, true)
+            } else {
+                (
+                    settings.fg_multiplier,
+                    period >= nominal.mul_f32(0.7) && period <= nominal.mul_f32(2.75),
+                )
+            };
+            let step = period / slots;
+            let available = slots > 1 && interval_ok && step >= min_slot;
             if available {
                 return self.emit(
                     Scheduled {
@@ -621,13 +676,14 @@ impl Playback {
                         previous,
                         when: frame.received,
                         step,
+                        slots,
                         index: 1,
                     },
                     settings,
                     metrics,
                 );
             }
-            metrics.skipped += u64::from(settings.fg_multiplier - 1);
+            metrics.skipped += u64::from(slots - 1);
         }
         self.present(
             Some(Image::Anchor(anchor.index)),
@@ -659,7 +715,7 @@ fn update_panel_status(
         panel.status(
             fault
                 .or(playback.fg_error.as_deref())
-                .unwrap_or(playback.generation.label()),
+                .unwrap_or(&playback.generation_status(settings)),
             &playback.rtx_status,
             &audio,
             &capture,
@@ -680,7 +736,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
     )?);
     playback.display_height = ui.monitor_height();
     println!("Direct3D: {}", playback.video.adapter);
-    let mut inbox = Inbox::start(settings.clone(), args.test_pattern)?;
+    let mut inbox = Inbox::start(settings.clone(), args.pattern_repeat())?;
     let mut monitor = if args.test_pattern || args.no_audio || settings.audio_input == "off" {
         None
     } else {
@@ -853,7 +909,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                                 if source_changed {
                                     inbox = Inbox::replace(
                                         next.clone(),
-                                        args.test_pattern,
+                                        args.pattern_repeat(),
                                         Some(inbox.clone()),
                                     )?;
                                     playback.generation = Generation::Off;
@@ -930,6 +986,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 view.comparing = playback.compare;
                 view.rtx = playback.rtx.is_some() && !playback.compare;
                 view.rtx_loading = settings.rtx && playback.rtx_loading.is_some();
+                view.target = settings.target_fps;
                 view.fg_multiplier = settings.fg_multiplier;
             });
         }
@@ -1100,7 +1157,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
             if settings.stats {
                 let mut rows = vec![];
                 if settings.hud_timing {
-                    rows.extend([input_fps, fps, age, playback.generation.label().into()]);
+                    rows.extend([input_fps, fps, age, playback.generation_status(&settings)]);
                     if settings.rtx {
                         rows.push(if playback.compare {
                             "RTX bypassed · original preview".into()
@@ -1161,7 +1218,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
         if metrics.originals == 0 {
             bail!("No video frames were presented");
         }
-        if args.framegen && metrics.generated == 0 {
+        if args.framegen && settings.target_fps.fps().is_none() && metrics.generated == 0 {
             bail!("No generated frames were presented");
         }
         if args.rtx && metrics.enhanced == 0 {

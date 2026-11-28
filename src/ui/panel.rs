@@ -15,6 +15,7 @@ const TAB: u16 = 100;
 const CLOSE: u16 = 110;
 const APPLY: u16 = 111;
 const ADVANCED: u16 = 112;
+const WORDMARK: u16 = 113;
 const ROW: i32 = 51;
 const FIELD: u16 = 1000;
 const STRIDE: u16 = 24;
@@ -145,6 +146,7 @@ pub struct Panel {
     scan: Option<std::sync::mpsc::Receiver<Devices>>,
     pub hwnd: HWND,
     body: HWND,
+    wordmark: HWND,
     heading: HWND,
     subtitle: HWND,
     tabs: Vec<HWND>,
@@ -194,6 +196,16 @@ impl Panel {
             };
             let hwnd = surface(PANEL_CLASS, owner, WINDOW_STYLE(0))?;
             let result = (|| -> Result<Self> {
+                let wordmark = ctrl(hwnd, w!("STATIC"), "VIce Capture", WORDMARK, 0x0d)?;
+                let icon = LoadImageW(
+                    Some(instance),
+                    PCWSTR(ptr::without_provenance(2)),
+                    IMAGE_ICON,
+                    216,
+                    140,
+                    LR_SHARED,
+                )?;
+                SetWindowLongPtrW(wordmark, GWLP_USERDATA, icon.0 as isize);
                 let heading = label(hwnd, "Settings", false)?;
                 let subtitle = label(hwnd, "", true)?;
                 let close = button(hwnd, "Close", CLOSE)?;
@@ -217,6 +229,7 @@ impl Panel {
                     devices: Devices::default(),
                     scan: None,
                     body,
+                    wordmark,
                     heading,
                     subtitle,
                     tabs,
@@ -424,10 +437,24 @@ impl Panel {
                 });
             }
             self.refresh_tiers();
+            self.refresh_fixed_controls();
             self.apply_fonts();
             self.layout();
         }
         Ok(())
+    }
+    fn refresh_fixed_controls(&self) {
+        use super::fields::{FG_CADENCE, FG_MULTIPLIER, FG_OUTPUT};
+        if self.page == 0 {
+            let fixed = self.values[0][FG_OUTPUT] == "0";
+            for index in [FG_MULTIPLIER, FG_CADENCE] {
+                for &button in &self.rows[index].controls {
+                    unsafe {
+                        let _ = EnableWindow(button, fixed);
+                    }
+                }
+            }
+        }
     }
     fn refresh_tiers(&self) {
         if self.page == RTX {
@@ -509,8 +536,9 @@ impl Panel {
         if w < 100 || h < 100 {
             return;
         }
-        self.place(self.heading, 20, 8, w - 132, 31);
-        self.place(self.subtitle, 21, 40, w - 52, 19);
+        self.place(self.wordmark, 20, 9, 75, 49);
+        self.place(self.heading, 108, 8, w - 217, 31);
+        self.place(self.subtitle, 109, 40, w - 138, 19);
         self.place(self.close, w - 83, 15, 62, 30);
         let tab_w = (w - 40) / TABS.len() as i32;
         for (i, &t) in self.tabs.iter().enumerate() {
@@ -726,6 +754,15 @@ impl Panel {
                     && index < row.controls.len()
                 {
                     self.values[self.page][i] = index.to_string();
+                    if self.page == 0 && i == super::fields::FG_OUTPUT {
+                        if index != 0 {
+                            self.values[0][0] = "1".into();
+                            for (choice, &button) in self.rows[0].controls.iter().enumerate() {
+                                style(button, isize::from(choice == 1));
+                            }
+                        }
+                        self.refresh_fixed_controls();
+                    }
                     if self.page == RTX && i == FAMILY {
                         let tier = self.values[RTX][TIER].parse()?;
                         self.values[RTX][TIER] = available_tier(index, tier).to_string();
@@ -787,7 +824,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_DRAWITEM => {
                 let item = &*(lp.0 as *const DRAWITEMSTRUCT);
-                if item.CtlType == windows::Win32::UI::Controls::ODT_STATIC {
+                if item.CtlID == u32::from(WORDMARK) {
+                    let r = item.rcItem;
+                    chrome::fill(item.hDC, r, BLACK);
+                    let icon = HICON(GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) as *mut _);
+                    let _ = DrawIconEx(
+                        item.hDC,
+                        r.left,
+                        r.top,
+                        icon,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        0,
+                        None,
+                        DI_NORMAL,
+                    );
+                } else if item.CtlType == windows::Win32::UI::Controls::ODT_STATIC {
                     let dc = item.hDC;
                     let old = SelectObject(
                         dc,

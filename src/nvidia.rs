@@ -69,6 +69,7 @@ pub struct Vfg {
     images: [NvImage; 3],
     textures: [ID3D11Texture2D; 3],
     copied: Option<(usize, u64)>,
+    multiplier: u32,
 }
 
 struct Api {
@@ -336,6 +337,7 @@ impl Vfg {
             images: Default::default(),
             textures: textures.map(Clone::clone),
             copied: None,
+            multiplier,
         });
         let _current = effect.cuda.enter()?;
         unsafe {
@@ -405,6 +407,8 @@ impl Vfg {
         previous: (usize, u64),
         current: (usize, u64),
         index: u32,
+        slots: u32,
+        target_mode: bool,
     ) -> Result<()> {
         let _context = self.cuda.enter()?;
         unsafe {
@@ -434,10 +438,30 @@ impl Vfg {
                 )?;
                 self.copied = Some(current);
             }
-            check(
-                (api.set_u32)(self.effect, c"FrameIndex".as_ptr(), index),
-                "Selecting interpolated frame",
-            )?;
+            // Changing the selector does not require reloading the model or remapping textures.
+            let multiplier = if target_mode { 0 } else { slots };
+            if multiplier != self.multiplier {
+                check(
+                    (api.set_u32)(self.effect, c"FrameMultiplier".as_ptr(), multiplier),
+                    "Changing NVIDIA VFG output mode",
+                )?;
+                self.multiplier = multiplier;
+            }
+            if target_mode {
+                check(
+                    (api.set_f32)(
+                        self.effect,
+                        c"Timestep".as_ptr(),
+                        index as f32 / slots as f32,
+                    ),
+                    "Selecting interpolated timestep",
+                )?;
+            } else {
+                check(
+                    (api.set_u32)(self.effect, c"FrameIndex".as_ptr(), index),
+                    "Selecting interpolated frame",
+                )?;
+            }
             check((api.run)(self.effect, 0), "Generating NVIDIA VFG frame")?;
             api.copy_texture(&mut self.images[2], &mut self.mapped[2], self.stream, true)?;
             // Unmapping makes this texture available to D3D. Wait for CUDA here so timing and deadline decisions include inference.

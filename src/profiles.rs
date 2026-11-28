@@ -1,4 +1,4 @@
-use crate::config::{Cadence, Engine, Quality, RtxMode, Scale, Settings};
+use crate::config::{Cadence, Engine, FrameTarget, Quality, RtxMode, Scale, Settings};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -7,6 +7,8 @@ pub struct Effects {
     framegen: bool,
     engine: Engine,
     quality: Quality,
+    #[serde(default)]
+    target_fps: FrameTarget,
     fg_multiplier: u32,
     cadence: Cadence,
     duplicate_threshold: f32,
@@ -27,6 +29,7 @@ impl Effects {
             framegen: settings.framegen,
             engine: settings.engine,
             quality: settings.quality,
+            target_fps: settings.target_fps,
             fg_multiplier: settings.fg_multiplier,
             cadence: settings.cadence,
             duplicate_threshold: settings.duplicate_threshold,
@@ -45,6 +48,7 @@ impl Effects {
         settings.framegen = self.framegen;
         settings.engine = self.engine;
         settings.quality = self.quality;
+        settings.target_fps = self.target_fps;
         settings.fg_multiplier = self.fg_multiplier;
         settings.cadence = self.cadence;
         settings.duplicate_threshold = self.duplicate_threshold;
@@ -78,6 +82,7 @@ pub fn defaults() -> [Profile; 3] {
         framegen: false,
         engine: Engine::Auto,
         quality: Quality::Low,
+        target_fps: FrameTarget::Fixed,
         fg_multiplier: 2,
         cadence: Cadence::Deduplicate,
         duplicate_threshold: 0.16,

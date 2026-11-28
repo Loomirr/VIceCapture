@@ -428,6 +428,7 @@ impl Source {
         *sequence += 1;
         Ok(Some(Frame {
             signature: None,
+            unique_period: None,
             data: Data::Media(buffer),
             mode,
             sequence: *sequence,
@@ -448,8 +449,15 @@ enum Data {
     Pattern(Vec<u8>),
 }
 
+struct CaptureChange {
+    signature: crate::video::Signature,
+    timestamp: i64,
+    interval: Option<Duration>,
+}
+
 pub struct Frame {
     pub signature: Option<crate::video::Signature>,
+    pub unique_period: Option<Duration>,
     data: Data,
     pub mode: Mode,
     pub sequence: u64,
@@ -582,12 +590,12 @@ pub struct Inbox {
 }
 
 impl Inbox {
-    pub fn start(settings: Settings, pattern: bool) -> Result<Arc<Self>> {
+    pub fn start(settings: Settings, pattern: Option<u32>) -> Result<Arc<Self>> {
         Self::replace(settings, pattern, None)
     }
     pub fn replace(
         settings: Settings,
-        pattern: bool,
+        pattern: Option<u32>,
         previous: Option<Arc<Self>>,
     ) -> Result<Arc<Self>> {
         let inbox = Arc::new(Self {
@@ -644,7 +652,9 @@ impl Inbox {
     }
 
     pub fn track(&self, settings: &Settings) {
-        let t = if settings.stats && settings.hud_timing {
+        let t = if (settings.stats && settings.hud_timing)
+            || (settings.framegen && settings.target_fps.fps().is_some())
+        {
             settings.duplicate_threshold
         } else {
             f32::NAN
@@ -658,15 +668,28 @@ impl Inbox {
             self.unique.load(Ordering::Relaxed),
         )
     }
-    fn deliver(&self, mut frame: Frame, previous: &mut Option<crate::video::Signature>) {
+    fn deliver(&self, mut frame: Frame, previous: &mut Option<CaptureChange>) {
         let threshold = f32::from_bits(self.signature_threshold.load(Ordering::Relaxed));
         if threshold.is_finite()
             && let Ok(signature) = crate::video::Video::signature(&frame)
         {
-            if previous.is_none_or(|p| !signature.repeats(p, threshold)) {
+            // Observe before latest-frame replacement so a busy renderer cannot look like a slow game.
+            if previous
+                .as_ref()
+                .is_none_or(|p| !signature.repeats(p.signature, threshold))
+            {
+                let interval = previous.as_ref().and_then(|p| {
+                    let ticks = frame.timestamp.checked_sub(p.timestamp)?;
+                    (ticks > 0).then(|| Duration::from_secs_f64(ticks as f64 / 10_000_000.0))
+                });
                 self.unique.fetch_add(1, Ordering::Relaxed);
-                *previous = Some(signature);
+                *previous = Some(CaptureChange {
+                    signature,
+                    timestamp: frame.timestamp,
+                    interval,
+                });
             }
+            frame.unique_period = previous.as_ref().and_then(|p| p.interval);
             frame.signature = Some(signature);
         } else {
             *previous = None;
@@ -684,9 +707,9 @@ impl Inbox {
         self.frame.lock().unwrap().take()
     }
 
-    fn capture(&self, settings: &Settings, pattern: bool) -> Result<()> {
-        if pattern {
-            return self.pattern(settings);
+    fn capture(&self, settings: &Settings, pattern: Option<u32>) -> Result<()> {
+        if let Some(repeat) = pattern {
+            return self.pattern(settings, repeat);
         }
         let _com = Com::init()?;
         let _foundation = Foundation::start()?;
@@ -707,7 +730,7 @@ impl Inbox {
         Ok(())
     }
 
-    fn pattern(&self, settings: &Settings) -> Result<()> {
+    fn pattern(&self, settings: &Settings, repeat: u32) -> Result<()> {
         let mode = Mode::pattern(settings);
         let mut deadline = Instant::now();
         let mut sequence = 0;
@@ -732,7 +755,7 @@ impl Inbox {
             thread::sleep(deadline.saturating_duration_since(Instant::now()));
             let mut bytes = base.clone();
             for (y, row) in bytes.chunks_exact_mut(width * 4).enumerate() {
-                let bar = (sequence as usize * 19 + y / 2) % width;
+                let bar = ((sequence / u64::from(repeat)) as usize * 19 + y / 2) % width;
                 let end = (bar + width / 8).min(width);
                 for pixel in row[bar * 4..end * 4].chunks_exact_mut(4) {
                     pixel.copy_from_slice(if y < height / 2 {
@@ -745,6 +768,7 @@ impl Inbox {
             self.deliver(
                 Frame {
                     signature: None,
+                    unique_period: None,
                     data: Data::Pattern(bytes),
                     mode,
                     sequence: sequence + 1,
@@ -790,17 +814,26 @@ mod tests {
             inbox.deliver(
                 Frame {
                     signature: None,
+                    unique_period: None,
                     data: Data::Pattern(vec![(i / 2 * 4) as u8; 48 * 32 * 4]),
                     mode,
                     sequence: i + 1,
-                    timestamp: 0,
+                    timestamp: (i * 10_000_000 / 60) as i64,
                     received: Instant::now(),
                 },
                 &mut previous,
             );
         }
         assert_eq!(inbox.counts(), (60, 30));
-        assert_eq!(inbox.take().unwrap().sequence, 60);
+        let newest = inbox.take().unwrap();
+        assert_eq!(newest.sequence, 60);
+        assert!(
+            newest
+                .unique_period
+                .unwrap()
+                .abs_diff(Duration::from_secs_f64(1.0 / 30.0))
+                < Duration::from_micros(1)
+        );
         Ok(())
     }
 }

@@ -23,6 +23,32 @@ impl Com {
         Ok(Self)
     }
 }
+pub fn attach_cli_console() {
+    use windows::Win32::System::Console::*;
+    if std::env::args_os().len() > 1 {
+        unsafe {
+            // Keep the handles supplied by a script that redirects CLI output.
+            if GetStdHandle(STD_OUTPUT_HANDLE).is_err() && GetStdHandle(STD_ERROR_HANDLE).is_err() {
+                let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
+    }
+}
+
+pub fn show_error(message: &str) {
+    use windows::{
+        Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW},
+        core::{HSTRING, w},
+    };
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(message),
+            w!("VIce Capture"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
 
 pub struct Timer(OwnedHandle);
 

@@ -75,6 +75,7 @@ pub struct View {
     pub stats: Vec<String>,
     pub fullscreen: bool,
     pub framegen: bool,
+    pub target: crate::config::FrameTarget,
     pub fg_multiplier: u32,
     pub rtx: bool,
     pub rtx_loading: bool,
@@ -94,6 +95,7 @@ impl View {
             stats: vec!["Waiting for frames".into()],
             fullscreen: false,
             framegen: false,
+            target: settings.target_fps,
             fg_multiplier: settings.fg_multiplier,
             rtx: false,
             rtx_loading: false,
@@ -153,7 +155,7 @@ impl Ui {
             let window = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 MAIN,
-                w!("Vice Capture"),
+                w!("VIce Capture"),
                 WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
@@ -680,6 +682,8 @@ unsafe fn register(instance: HINSTANCE, name: PCWSTR, procedure: Proc) -> Result
         hInstance: instance,
         lpszClassName: name,
         lpfnWndProc: Some(procedure),
+        // Win32 encodes integer resource IDs in the low word of the name pointer.
+        hIcon: unsafe { LoadIconW(Some(instance), PCWSTR(ptr::without_provenance(1)))? },
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
         ..Default::default()
     };
@@ -1031,7 +1035,10 @@ fn draw_toolbar(canvas: &Canvas, view: &View) {
         500,
         false,
     );
-    let framegen = format!("{}× FG", view.fg_multiplier);
+    let framegen = view.target.fps().map_or_else(
+        || format!("{}× FG", view.fg_multiplier),
+        |fps| format!("{fps} FPS"),
+    );
     let buttons = [
         (
             148,

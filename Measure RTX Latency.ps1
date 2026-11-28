@@ -11,7 +11,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$exe = Join-Path $PSScriptRoot 'target\release\vice-capture.exe'
+$exe = Join-Path $PSScriptRoot 'target\release\VIceCapture.exe'
 if (!(Test-Path -LiteralPath $exe)) { throw 'Build the release executable first.' }
 $config = Join-Path $PSScriptRoot 'settings.local.json'
 $bench = Join-Path $PSScriptRoot ('target\rtx-benchmark-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))

@@ -1,6 +1,9 @@
 use crate::config::*;
 use anyhow::{Context, Result, ensure};
 
+pub const FG_OUTPUT: usize = 2;
+pub const FG_MULTIPLIER: usize = 3;
+pub const FG_CADENCE: usize = 5;
 pub const CAPTURE: usize = 5;
 pub const PROFILES: usize = 6;
 pub const TABS: [&str; 7] = [
@@ -153,7 +156,11 @@ pub const PAGES: [&[Field]; 7] = [
             ["Auto" => Engine::Auto, "NVIDIA VFG" => Engine::Nvidia, "Optical flow" => Engine::OpticalFlow]
         ),
         choices!(
-            "Multiplier", "Target output per source frame.", fg_multiplier,
+            "Output mode", "Target FPS follows distinct incoming frames.", target_fps,
+            ["Fixed" => FrameTarget::Fixed, "60 FPS" => FrameTarget::Fps60, "120 FPS" => FrameTarget::Fps120]
+        ),
+        choices!(
+            "Fixed multiplier", "Frames per source image in Fixed mode.", fg_multiplier,
             ["2×" => 2, "3×" => 3, "4×" => 4, "5×" => 5, "6×" => 6, "7×" => 7, "8×" => 8]
         ),
         choices!(
@@ -161,7 +168,7 @@ pub const PAGES: [&[Field]; 7] = [
             ["Low" => Quality::Low, "Medium" => Quality::Medium, "High" => Quality::High]
         ),
         choices!(
-            "Source cadence", "Filter repeats on a doubled HDMI feed.", cadence,
+            "Source cadence", "Fixed mode only. Targets always detect repeats.", cadence,
             ["Native" => Cadence::Native, "Detect repeats" => Cadence::Deduplicate]
         ),
         number!(

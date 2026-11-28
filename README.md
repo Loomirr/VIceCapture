@@ -1,69 +1,66 @@
-# Vice Capture
+<p align="center"><img src="assets/VIceCapture.png" width="340" alt="VIce Capture"></p>
 
-A low-latency Windows capture-card viewer written in Rust. Play a console in a small window with HDMI audio, or go fullscreen with hover controls. Optional GPU upscaling and frame generation work on the incoming video.
+# VIce Capture
 
-## Build and run
+I built VIce Capture to play console games through a capture card on my PC. I wanted HDMI audio, a clean fullscreen picture, and control over how much latency I trade for smoother motion. The HD60 X and RTX 5070 Ti are my test setup. You can pick your own capture card, audio devices, and GPU.
 
-Install the stable Rust MSVC toolchain, Visual Studio C++ build tools, and the Windows SDK. Run these commands from the repository directory.
+## Start playing
+
+On Windows, double-click **VIceCapture.exe**. It opens a small preview with controls underneath. Press **F11** for fullscreen and move the pointer to the bottom edge to bring the controls back. Press **F10** or right-click for Settings.
+
+If you're building from source, use stable Rust with the MSVC toolchain, Visual Studio C++ Build Tools, and the Windows SDK. Run `cargo build --release --locked`, then open `target\release\VIceCapture.exe`.
+
+1. In **Settings → Capture**, choose your video input, the card's audio input, and your speakers or headphones. Start at **1920 × 1080, 60 FPS**. The tab shows the mode the driver actually opened.
+2. In **Frame gen → Output mode**, pick **60 FPS**, **120 FPS**, or **Fixed**. Select **Apply & save**. Press **G** during play to toggle frame generation.
+3. Press **O** for the performance overlay. **Capture** counts samples from the card, **Unique** estimates how many contain a new picture, and **Output** counts frames submitted to Windows. A still scene can show very low unique FPS.
+
+The HD60 X captures up to 1440p60 or 4K30. Its HDMI passthrough can carry 4K60. For another card, use **Allow nearest mode** or run `VIceCapture.exe --list-devices` and `--device "your card" --list-modes`. [Elgato specifications](https://help.elgato.com/hc/en-us/articles/5293216945805-Elgato-Game-Capture-HD60-X-Technical-Specifications)
+
+## Pick a frame rate
+
+A console can send 60 HDMI frames a second while the game draws 30. Target mode checks for repeated pictures before choosing how much to interpolate.
+
+| Distinct game frames | Target 60 | Target 120 |
+| --- | --- | --- |
+| 30 FPS on a 60 Hz feed | One generated frame between originals | Three generated frames between originals |
+| 60 FPS on a 60 Hz feed | Present each original immediately | One generated frame between originals |
+
+With V-Sync on, the display's refresh rate limits the target. A 120 Hz or faster display can show all 120 frames. When a generated frame misses its deadline, the viewer prioritizes the original. You can switch output modes while the NVIDIA model stays loaded. **Fixed** gives you the usual 2×–8× multiplier and your choice of native cadence or repeat detection. **Auto** tries NVIDIA Maxine VFG on a compatible GPU, then the built-in optical-flow shader.
+
+### What it costs on an RTX 5070 Ti
+
+My HD60 X delivered 1080p60 NV12 with 30 distinct pictures per second. I ran each mode twice for ten seconds with NVIDIA VFG Low, RTX upscaling off, and V-Sync off. The second round reversed the test order. The figures below exclude the first two seconds of each run.
+
+| Mode | Submitted FPS | Original frame latency, p95 |
+| --- | ---: | ---: |
+| Fixed 2× | 60.01 | 17.21–17.22 ms |
+| Target 60 | 60.00–60.01 | 17.19–17.20 ms |
+| Target 120 | 120.00–120.01 | 25.56–25.57 ms |
+
+Target 60 matched fixed 2× to within **0.03 ms**. Target 120 submitted twice as many frames and held the newest original roughly **8.4 ms** longer. A controlled pattern with 30 unique frames on a simulated 60 Hz feed reproduced the same tradeoff. The timer starts when the app receives a frame and stops when Windows returns from Present. USB capture, display scanout, and controller input sit outside that measurement.
+
+To try it on your own setup, run the PowerShell 7 benchmark below. Add `-Live` for the real card and keep the same scene moving throughout the test. CSVs include an entry for each presented frame.
 
 ```powershell
-cargo build --release --locked
-& '.\Start Vice Capture.cmd'
+& '.\Measure Frame Generation.ps1'
 ```
 
-The launcher uses `settings.local.json` next to the source. Launching the executable directly uses `%LOCALAPPDATA%\ViceCapture\settings.json` unless you supply `--config`. NVIDIA effects need a compatible Maxine Video Effects runtime, supplied separately. The built-in optical-flow engine and FSR 1 scaler work without it.
+## Picture, audio, and controls
 
-## Choose the input
-
-Open **Settings → Capture** to select a Media Foundation video input, its WASAPI audio input, and your playback device. Set the requested resolution, frame rate, and pixel format. **Allow nearest mode** lets the viewer use the closest size and rate the driver exposes. Apply the changes to reopen the stream. The tab shows the negotiated format. Reopen the Capture tab to refresh the device list after connecting new hardware.
-
-The default is an Elgato HD60 X at 1080p60 SDR, with audio sent to the Windows default output. This card also supports 1440p60 and 4K30 capture. Its HDMI passthrough supports 4K60. Other cards depend on the modes their Windows driver exposes. [Elgato HD60 X specifications](https://help.elgato.com/hc/en-us/articles/5293216945805-Elgato-Game-Capture-HD60-X-Technical-Specifications)
-
-```powershell
-.\target\release\vice-capture.exe --list-devices
-.\target\release\vice-capture.exe --device "Elgato HD60 X" --list-modes
-.\target\release\vice-capture.exe --size 3840x2160 --fps 30 --fullscreen --framegen --cadence native
-```
-
-The renderer prefers the high-performance adapter on systems that support DXGI GPU preference. To require a specific GPU, set `render_adapter` in the JSON configuration to its full adapter name, or pass `--render-adapter "NVIDIA GeForce RTX 5070 Ti"`. If the pinned adapter is unavailable, the viewer reports the error at startup. **Settings → HUD** shows the active adapter.
-
-## Playback controls
-
-| Control | Action |
+| Feature | Where to find it |
 | --- | --- |
-| **F11** or **Enter** | Toggle fullscreen. **Esc** closes Settings or exits fullscreen. |
-| **F10** or right-click | Open Settings. **Apply & save** activates and persists your changes. |
-| **R** / hold **C** | Toggle RTX / temporarily view the same feed with RTX bypassed. Release **C** to restore it. |
-| **G** | Toggle the selected frame-generation engine and multiplier. |
-| **P** / **1**, **2**, **3** | Open Profiles / recall a slot for this session. |
-| **S** | Cycle Nearest, Linear, Sharp, and FSR 1 display scaling. |
-| **O** / **H** | Toggle the performance HUD / fullscreen control bar. |
-| **M** / **↑**, **↓** | Mute / adjust HDMI volume. |
+| RTX Video Super Resolution | Press **R** to toggle. Hold **C** to see the original, then release to restore RTX. Set model, strength, and output height in **RTX video**. **Compare latency** measures RTX off and on using the current feed. |
+| FSR 1 spatial upscaling | Select **Display → Preview filter → FSR 1** and adjust sharpness. It runs on the selected GPU, including GeForce. |
+| Frame generation tuning | Choose the engine, quality, duplicate sensitivity, inference budget, and NVIDIA scene-cut detection in **Frame gen**. |
+| Quick profiles | Press **P** to name and store three effects presets. Press **1–3** to recall one during playback. |
+| Audio and overlay | **M** mutes and **↑ / ↓** adjust volume. Set audio delay under **Display**. **Controls** sets the hover bar's edge and timeout. **HUD** selects timing, CPU, RAM, GPU load, and VRAM. |
 
-The window opens at 860 × 560 with controls below the picture. Customize window size, fullscreen toolbar edge and hide delay in Settings. In **Profiles**, name a slot and select **Store** to save the current effects, or **Use** to apply and save a slot. Profiles contain frame generation, RTX, display scaling, and V-Sync. Capture devices, audio routing, and HUD preferences are configured independently.
+NVIDIA effects require a compatible Maxine Video Effects runtime installed separately. Set `sdk_dir` in the settings file or pass `--sdk-dir`. Use `rtx_sdk_dir` if your VSR runtime lives elsewhere. FSR 1 and the built-in optical-flow engine work without a Maxine installation. [NVIDIA VFG documentation](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html) · [AMD FSR 1 source](https://github.com/GPUOpen-Effects/FidelityFX-FSR/tree/a21ffb8f6c13233ba336352bdff293894c706575) · [FSR license](third_party/fsr1/license.txt)
 
-## Picture and frame generation
+**Settings → HUD** shows the GPU driving the preview. To require a specific adapter, set `render_adapter` to its full name, such as `NVIDIA GeForce RTX 5070 Ti`. The app reads `settings.local.json` beside the EXE, or at the repository root for a standard source build. With no local file it uses `%LOCALAPPDATA%\ViceCapture\settings.json`. An explicit `--config` takes precedence.
 
-- **Frame gen** offers NVIDIA Maxine VFG and a built-in GPU optical-flow shader. **Auto** tries NVIDIA on a compatible adapter and falls back to the shader. Choose a 2×–8× multiplier, quality, duplicate sensitivity, inference budget, and NVIDIA scene-cut detection. A 30 FPS game in a 60 Hz feed benefits from duplicate detection. Use native cadence when the card already captures at the game's frame rate. The viewer favors original frames when interpolation misses its presentation slot.
-- **RTX video** offers upscale, streaming, high-bitrate game, denoise, and deblur models. Set strength, supported model quality, and target height. Use zero for monitor height. Denoise and deblur run at input resolution. Set `sdk_dir`, `--sdk-dir`, or `VICE_CAPTURE_NVIDIA_SDK` to the Maxine runtime. `rtx_sdk_dir` can point to a separate VSR runtime containing `nvVFXVideoSuperRes.dll` and `nvngx_vsr.dll`.
-- **Display → FSR 1** applies AMD's spatial upscaler and sharpening when enlarging the preview. Adjust **FSR 1 sharpness** from 0 to 100. Zero keeps the upscaling pass and disables sharpening. Both stages run on the selected D3D11 GPU, including GeForce. The implementation uses AMD's MIT-licensed EASU and RCAS headers. [Upstream source](https://github.com/GPUOpen-Effects/FidelityFX-FSR/tree/a21ffb8f6c13233ba336352bdff293894c706575) · [License](third_party/fsr1/license.txt)
+## Earlier live measurements
 
-## FPS, latency, and RAM
+On the HD60 X at 1080p60, RTX Streaming Medium upscaling to 1440p raised receipt-to-Present p95 from **0.21 to 2.75 ms** with frame generation off. Both halves submitted 60 FPS. A separate RAM test measured **66 MiB** resident with RTX off and **278 MiB** on. Run `Measure RTX Latency.ps1 -Live` to repeat the comparison.
 
-**Capture FPS** counts samples arriving from the card, including repeated images. **Unique FPS** estimates visually distinct incoming frames from sampled luminance and the duplicate threshold. Static scenes can approach zero. **Output FPS** counts original and generated frames submitted to DXGI. The HUD can also show system CPU, system RAM, app working set, GPU load, and dedicated VRAM.
-
-In **Settings → RTX video → Compare latency**, keep the same scene playing through both halves. The viewer warms up for two seconds and measures for five seconds with RTX bypassed, then repeats with RTX active. It displays the change in original-frame receipt-to-Present p95, output FPS, replacements, and skipped interpolations. Finishing or canceling restores your RTX preference.
-
-A live HD60 X 1080p60 NV12 test on an RTX 5070 Ti with frame generation off and RTX Streaming Medium at 1440p measured **0.21 ms off and 2.75 ms on**. Both halves submitted 60.0 FPS with zero capture replacements. In a separate two-process run, median resident RAM was **66 MiB off and 278 MiB on**. The included PowerShell 7 script repeats the timing and RAM test.
-
-```powershell
-& '.\Measure RTX Latency.ps1' -Live
-```
-
-Omit `-Live` to run a generated test pattern. For per-frame traces, use `--seconds 20 --timing-csv preview.csv`. Software timing starts when the app receives a sample and ends when DXGI Present returns. Measuring controller-to-screen latency requires an external measurement such as filming the input and both displays.
-
-### Comparison with Veyra
-
-On the same HD60 X and RTX 5070 Ti, a previous live 4K30 run with NVIDIA Medium 2× yielded 17.32 ms original receipt-to-Present p95 in Vice Capture, with 393 originals, 392 generated frames, and 59.63 submitted FPS after warm-up. Veyra 2.2.1's existing log showed 24.27 ms (median of its last 15 rolling callback-to-Present p95 readings) at approximately 60 FPS. The apps start timing at different capture boundaries. For repeatable comparisons, match the console scene, capture format, refresh rate, fullscreen state, and effects.
-
-Run `vice-capture.exe --help` for all command-line options.
+At 4K30 with NVIDIA Medium 2×, VIce Capture measured **17.32 ms** original-frame p95 at 59.63 submitted FPS. Veyra 2.2.1's log showed **24.27 ms** at about 60 FPS on the same setup. The two apps start their timers at different points in the capture path, so treat this as a software timing comparison. For controller-to-screen latency, film the input and the display together.
