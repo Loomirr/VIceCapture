@@ -218,6 +218,7 @@ struct RtxLoad {
 struct Playback {
     video: Video,
     mode: Option<Mode>,
+    native_mode: Option<Mode>,
     generation: Generation,
     fg_error: Option<String>,
     previous: Option<Anchor>,
@@ -243,6 +244,7 @@ impl Playback {
         Self {
             video,
             mode: None,
+            native_mode: None,
             generation: Generation::Off,
             fg_error: None,
             previous: None,
@@ -707,9 +709,9 @@ fn update_panel_status(
         let current = crate::profiles::active(settings)
             .map_or("Custom", |i| settings.profiles[i].name.as_str());
         let capture = fault.map(str::to_owned).unwrap_or_else(|| {
-            playback.mode.map_or_else(
+            playback.native_mode.map_or_else(
                 || "Opening capture…".into(),
-                |mode| format!("Active signal · {mode}"),
+                |mode| format!("Active capture · {mode}"),
             )
         });
         panel.status(
@@ -914,6 +916,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                                     )?;
                                     playback.generation = Generation::Off;
                                     playback.mode = None;
+                                    playback.native_mode = None;
                                     playback.previous = None;
                                     playback.signature = None;
                                     playback.scheduled = None;
@@ -995,6 +998,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 Update::Ready(name, native, mode) => {
                     println!("{name}: {native} → {mode}");
                     playback.set_mode(mode, &settings)?;
+                    playback.native_mode = Some(native);
                     signal = format!(
                         "{}p · {:.2} {}",
                         mode.height,
@@ -1182,6 +1186,9 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
             }
         }
         if Instant::now() >= next_overlay {
+            if let Some(panel) = &mut ui.panel {
+                panel.set_catalog(inbox.catalog.get());
+            }
             ui.update_popups(&settings, waiting)?;
             next_overlay = Instant::now() + Duration::from_millis(40);
         }

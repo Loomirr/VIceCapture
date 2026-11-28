@@ -5,6 +5,13 @@ pub const FG_OUTPUT: usize = 2;
 pub const FG_MULTIPLIER: usize = 3;
 pub const FG_CADENCE: usize = 5;
 pub const CAPTURE: usize = 5;
+pub const CAP_MODE: usize = 1;
+pub const CAP_NEAREST: usize = 4;
+pub const CAP_WIDTH: usize = 5;
+pub const CAP_HEIGHT: usize = 6;
+pub const CAP_RATE: usize = 7;
+pub const CAP_FORMAT: usize = 8;
+pub const FORMATS: [&str; 6] = ["", "NV12", "YUY2", "UYVY", "RGB32", "MJPG"];
 pub const PROFILES: usize = 6;
 pub const TABS: [&str; 7] = [
     "Frame gen",
@@ -19,6 +26,7 @@ pub enum Input {
     Choices(&'static [&'static str]),
     Number,
     Device(super::devices::Kind),
+    NativeMode,
     Profile(usize),
     Benchmark,
     Reading(usize),
@@ -354,6 +362,11 @@ pub const PAGES: [&[Field]; 7] = [
                 Ok(())
             },
         },
+        action(
+            "USB capture mode",
+            "Resolution, rate and format from the card.",
+            Input::NativeMode,
+        ),
         Field {
             label: "Audio input",
             hint: "Choose the card’s audio endpoint or turn it off.",
@@ -405,22 +418,17 @@ pub const PAGES: [&[Field]; 7] = [
             hint: "Auto picks a supported input format.",
             input: Input::Choices(&["Auto", "NV12", "YUY2", "UYVY", "RGB32", "MJPG"]),
             read: |s| {
-                ["", "NV12", "YUY2", "UYVY", "RGB32", "MJPG"]
+                FORMATS
                     .iter()
                     .position(|v| v.eq_ignore_ascii_case(s.pixel_format.as_deref().unwrap_or("")))
                     .unwrap_or(0)
                     .to_string()
             },
             write: |s, v| {
-                let opts = [
-                    None,
-                    Some("NV12"),
-                    Some("YUY2"),
-                    Some("UYVY"),
-                    Some("RGB32"),
-                    Some("MJPG"),
-                ];
-                s.pixel_format = opts[v.parse::<usize>()?].map(str::to_owned);
+                let format = FORMATS
+                    .get(v.parse::<usize>()?)
+                    .context("Choose a pixel format")?;
+                s.pixel_format = (!format.is_empty()).then(|| (*format).to_owned());
                 Ok(())
             },
         },

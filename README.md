@@ -10,11 +10,11 @@ On Windows, double-click **VIceCapture.exe**. It opens a small preview with cont
 
 If you're building from source, use stable Rust with the MSVC toolchain, Visual Studio C++ Build Tools, and the Windows SDK. Run `cargo build --release --locked`, then open `target\release\VIceCapture.exe`.
 
-1. In **Settings → Capture**, choose your video input, the card's audio input, and your speakers or headphones. Start at **1920 × 1080, 60 FPS**. The tab shows the mode the driver actually opened.
+1. In **Settings → Capture**, choose your video input and audio devices. Select **USB capture mode** to pick a resolution, frame rate, and pixel format reported by the active card. Choose **Apply & save** to switch the live preview. When changing to a different video device, apply that device first to load its list. You can also enter dimensions and fractional rates by hand. The tab shows the native USB mode negotiated with the driver.
 2. In **Frame gen → Output mode**, pick **60 FPS**, **120 FPS**, or **Fixed**. Select **Apply & save**. Press **G** during play to toggle frame generation.
 3. Press **O** for the performance overlay. **Capture** counts samples from the card, **Unique** estimates how many contain a new picture, and **Output** counts frames submitted to Windows. A still scene can show very low unique FPS.
 
-The HD60 X captures up to 1440p60 or 4K30. Its HDMI passthrough can carry 4K60. For another card, use **Allow nearest mode** or run `VIceCapture.exe --list-devices` and `--device "your card" --list-modes`. [Elgato specifications](https://help.elgato.com/hc/en-us/articles/5293216945805-Elgato-Game-Capture-HD60-X-Technical-Specifications)
+The console can send **4K60 over HDMI** to an HD60 X and its passthrough display. For the PC preview, this card offers **3840 × 2160 at 25 or 30 FPS** and **2560 × 1440 at up to 60 FPS** over USB. For a 4K preview with 60 FPS output, choose **3840 × 2160 · 30 FPS · NV12** and set the frame generation target to **60 FPS**. A card that advertises a VIce Capture-compatible 4K60 USB mode will show it in the picker. To inspect the driver modes from the command line, run `VIceCapture.exe --list-devices` and `--device "your card" --list-modes`. [Elgato specifications](https://help.elgato.com/hc/en-us/articles/5293216945805-Elgato-Game-Capture-HD60-X-Technical-Specifications)
 
 ## Pick a frame rate
 

@@ -1,7 +1,7 @@
 use std::{
     ptr,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread,
@@ -172,6 +172,24 @@ impl Mode {
         f64::from(self.numerator) / f64::from(self.denominator)
     }
 
+    pub fn accepts(self, settings: &Settings) -> bool {
+        (settings.auto_capture_mode
+            || (self.width == settings.width
+                && self.height == settings.height
+                && (self.fps() - settings.fps).abs() < 0.12))
+            && settings
+                .pixel_format
+                .as_ref()
+                .is_none_or(|f| self.format.label().eq_ignore_ascii_case(f))
+    }
+
+    pub fn fps_label(self) -> String {
+        format!("{:.3}", self.fps())
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
+    }
+
     pub fn period(self) -> Duration {
         Duration::from_secs_f64(1.0 / self.fps())
     }
@@ -235,7 +253,46 @@ impl std::fmt::Display for Mode {
     }
 }
 
+pub struct ModeCatalog {
+    pub device_id: String,
+    pub request: String,
+    pub modes: Vec<Mode>,
+}
+
+impl ModeCatalog {
+    pub fn unsupported(&self, request: &Settings) -> Option<String> {
+        if self.modes.is_empty() || self.modes.iter().any(|m| m.accepts(request)) {
+            return None;
+        }
+        let mut rates: Vec<_> = self
+            .modes
+            .iter()
+            .filter(|m| {
+                m.width == request.width
+                    && m.height == request.height
+                    && request
+                        .pixel_format
+                        .as_ref()
+                        .is_none_or(|f| m.format.label().eq_ignore_ascii_case(f))
+            })
+            .map(|m| m.fps_label())
+            .collect();
+        rates.dedup();
+        Some(if rates.is_empty() {
+            "Choose a supported USB capture mode for this input.".into()
+        } else {
+            format!(
+                "{}×{} offers {} FPS.",
+                request.width,
+                request.height,
+                rates.join(" / ")
+            )
+        })
+    }
+}
+
 pub struct Source {
+    device_id: String,
     reader: IMFSourceReader,
     media: IMFMediaSource,
     pub name: String,
@@ -279,6 +336,7 @@ impl Source {
             })();
             match opened {
                 Ok(reader) => Ok(Self {
+                    device_id: device.id,
                     reader,
                     media,
                     name: device.name,
@@ -299,12 +357,18 @@ impl Source {
     }
 
     pub fn modes(&self) -> Vec<Mode> {
-        let mut modes: Vec<_> = self.types().into_iter().map(|(_, mode)| mode).collect();
+        Self::listed_modes(&self.types())
+    }
+
+    fn listed_modes(types: &[(IMFMediaType, Mode)]) -> Vec<Mode> {
+        let mut modes: Vec<_> = types.iter().map(|(_, mode)| *mode).collect();
         modes.sort_by_key(|mode| {
             (
-                mode.width,
-                mode.height,
-                (mode.fps() * 1000.0) as u32,
+                std::cmp::Reverse((
+                    mode.width,
+                    mode.height,
+                    (mode.fps() * 1_000_000.).round() as u64,
+                )),
                 mode.format.priority(),
             )
         });
@@ -320,55 +384,28 @@ impl Source {
         modes
     }
 
-    fn select(&self, settings: &Settings) -> Result<(Mode, Mode)> {
-        let mut candidates: Vec<_> = self
-            .types()
+    fn select(
+        &self,
+        settings: &Settings,
+        types: Vec<(IMFMediaType, Mode)>,
+    ) -> Result<(Mode, Mode)> {
+        let mut candidates: Vec<_> = types
             .into_iter()
-            .filter(|(_, mode)| {
-                (settings.auto_capture_mode
-                    || (mode.width == settings.width
-                        && mode.height == settings.height
-                        && (mode.fps() - settings.fps).abs() < 0.12))
-                    && settings
-                        .pixel_format
-                        .as_ref()
-                        .is_none_or(|format| mode.format.label().eq_ignore_ascii_case(format))
-            })
+            .filter(|(_, mode)| mode.accepts(settings))
             .collect();
         candidates.sort_by_key(|(_, mode)| {
             (
                 mode.width.abs_diff(settings.width) + mode.height.abs_diff(settings.height),
-                ((mode.fps() - settings.fps).abs() * 10.) as u32,
+                ((mode.fps() - settings.fps).abs() * 1_000_000.).round() as u64,
                 mode.format.priority(),
-                ((mode.fps() - settings.fps).abs() * 1000.0) as u32,
             )
         });
+        let reader: IMFSourceReaderEx = self.reader.cast()?;
         let mut errors = Vec::new();
         for (ty, native) in candidates {
-            let result = unsafe {
-                if native.format == Format::Mjpeg {
-                    (|| -> windows::core::Result<()> {
-                        let decoded = MFCreateMediaType()?;
-                        decoded.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-                        decoded.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-                        decoded.SetUINT64(&MF_MT_FRAME_SIZE, ty.GetUINT64(&MF_MT_FRAME_SIZE)?)?;
-                        decoded.SetUINT64(&MF_MT_FRAME_RATE, ty.GetUINT64(&MF_MT_FRAME_RATE)?)?;
-                        self.reader
-                            .SetCurrentMediaType(VIDEO_STREAM, None, &decoded)
-                    })()
-                } else {
-                    self.reader.SetCurrentMediaType(VIDEO_STREAM, None, &ty)
-                }
-            };
-            match result {
-                Ok(()) => {
-                    let current = unsafe { self.reader.GetCurrentMediaType(VIDEO_STREAM)? };
-                    return Ok((
-                        native,
-                        Mode::from_type(&current).context("Unsupported negotiated video mode")?,
-                    ));
-                }
-                Err(error) => errors.push(format!("{native}: {error}")),
+            match self.configure_type(&reader, &ty, native) {
+                Ok(modes) => return Ok(modes),
+                Err(error) => errors.push(format!("{native}: {error:#}")),
             }
         }
         let details = if errors.is_empty() {
@@ -385,8 +422,44 @@ impl Source {
         );
     }
 
+    fn configure_type(
+        &self,
+        reader: &IMFSourceReaderEx,
+        ty: &IMFMediaType,
+        native: Mode,
+    ) -> Result<(Mode, Mode)> {
+        unsafe {
+            reader.SetNativeMediaType(VIDEO_STREAM, ty)?;
+            if native.format == Format::Mjpeg {
+                let decoded = MFCreateMediaType()?;
+                decoded.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                decoded.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+                decoded.SetUINT64(&MF_MT_FRAME_SIZE, ty.GetUINT64(&MF_MT_FRAME_SIZE)?)?;
+                decoded.SetUINT64(&MF_MT_FRAME_RATE, ty.GetUINT64(&MF_MT_FRAME_RATE)?)?;
+                reader.SetCurrentMediaType(VIDEO_STREAM, None, &decoded)?;
+            } else {
+                reader.SetCurrentMediaType(VIDEO_STREAM, None, ty)?;
+            }
+            let device_type = reader
+                .GetNativeMediaType(VIDEO_STREAM, MF_SOURCE_READER_CURRENT_TYPE_INDEX.0 as u32)?;
+            let device =
+                Mode::from_type(&device_type).context("Unsupported negotiated capture format")?;
+            ensure!(
+                device.width == native.width
+                    && device.height == native.height
+                    && device.format == native.format
+                    && (device.fps() - native.fps()).abs() < 0.001,
+                "Driver selected {device}"
+            );
+            let output_type = reader.GetCurrentMediaType(VIDEO_STREAM)?;
+            let output =
+                Mode::from_type(&output_type).context("Unsupported negotiated preview format")?;
+            Ok((device, output))
+        }
+    }
+
     pub fn probe(&self, settings: &Settings) -> Result<(Mode, Mode)> {
-        self.select(settings)
+        self.select(settings, self.types())
     }
 
     fn read(&self, mode: Mode, sequence: &mut u64) -> Result<Option<Frame>> {
@@ -578,6 +651,7 @@ pub enum Update {
 struct ActiveSource(IMFMediaSource);
 unsafe impl Send for ActiveSource {}
 pub struct Inbox {
+    pub catalog: OnceLock<Arc<ModeCatalog>>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
     active: Mutex<Option<ActiveSource>>,
     captured: AtomicU64,
@@ -599,6 +673,7 @@ impl Inbox {
         previous: Option<Arc<Self>>,
     ) -> Result<Arc<Self>> {
         let inbox = Arc::new(Self {
+            catalog: OnceLock::new(),
             worker: Mutex::default(),
             active: Mutex::default(),
             captured: AtomicU64::new(0),
@@ -715,7 +790,15 @@ impl Inbox {
         let _foundation = Foundation::start()?;
         let source = Source::open(settings)?;
         *self.active.lock().unwrap() = Some(ActiveSource(source.media.clone()));
-        let (native, mode) = source.select(settings)?;
+        let types = source.types();
+        // Keep capabilities even if a saved mode cannot open. Settings can recover
+        // using this reader without acquiring the capture device a second time.
+        let _ = self.catalog.set(Arc::new(ModeCatalog {
+            device_id: source.device_id.clone(),
+            request: settings.device.clone(),
+            modes: Source::listed_modes(&types),
+        }));
+        let (native, mode) = source.select(settings, types)?;
         self.post(Update::Ready(source.name.clone(), native, mode));
         let mut sequence = 0;
         let mut previous = None;
@@ -788,6 +871,33 @@ impl Inbox {
 mod tests {
     use super::*;
     #[test]
+    fn validate_4k_rates_against_the_selected_device() {
+        let request = Settings {
+            width: 3840,
+            height: 2160,
+            fps: 60.0,
+            ..Default::default()
+        };
+        let mut mode = Mode::pattern(&request);
+        mode.format = Format::Nv12;
+        mode.numerator = 30_000;
+        let mut card = ModeCatalog {
+            device_id: "test".into(),
+            request: "test".into(),
+            modes: vec![mode],
+        };
+        assert_eq!(
+            card.unsupported(&request).as_deref(),
+            Some("3840×2160 offers 30 FPS.")
+        );
+        mode.numerator = 60_000;
+        card.modes.push(mode);
+        assert!(card.unsupported(&request).is_none());
+        mode.denominator = 1001;
+        assert_eq!(mode.fps_label(), "59.94");
+    }
+
+    #[test]
     fn capture_and_unique_count_before_preview_replacement() -> Result<()> {
         let settings = Settings {
             width: 48,
@@ -797,6 +907,7 @@ mod tests {
             ..Default::default()
         };
         let inbox = Inbox {
+            catalog: OnceLock::new(),
             worker: Mutex::default(),
             active: Mutex::default(),
             captured: 0.into(),

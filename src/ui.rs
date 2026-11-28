@@ -476,7 +476,7 @@ impl Ui {
                 let _ = InvalidateRect(Some(self.window), None, false);
             }
             if let Some(panel) = &mut self.panel {
-                panel.poll_devices()?;
+                panel.poll_devices();
                 let w = (720 * dpi / 96).min((video_bounds.right - video_bounds.left).max(1));
                 let h = (630 * dpi / 96).min((video_bounds.bottom - video_bounds.top).max(1));
                 let left = (bounds.right - w) / 2;

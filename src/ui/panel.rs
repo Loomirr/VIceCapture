@@ -1,8 +1,12 @@
-use super::devices::Devices;
-use super::fields::{CAPTURE, PROFILES};
+use super::devices::{Choices, Devices};
+use super::fields::{
+    CAP_FORMAT, CAP_HEIGHT, CAP_MODE, CAP_NEAREST, CAP_RATE, CAP_WIDTH, CAPTURE, FORMATS, PROFILES,
+};
 use super::fields::{FAMILY, Input, PAGES, RTX, TABS, TIER, available_tier};
 use super::*;
+use crate::capture::ModeCatalog;
 use crate::chrome;
+use std::sync::Arc;
 use windows::Win32::UI::{
     Controls::{
         DRAWITEMSTRUCT, EM_SETLIMITTEXT, ODS_FOCUS, ODS_SELECTED, SetScrollInfo, SetWindowTheme,
@@ -26,6 +30,7 @@ const HEAD: i32 = 106;
 pub enum Event {
     Click(u16),
     Edited,
+    Selection(u16, isize),
     Focus(u16),
     Scroll(i32),
     ScrollTo(i32),
@@ -134,6 +139,26 @@ fn font(hwnd: HWND, value: HFONT) {
         );
     }
 }
+fn fill_device_combo(combo: HWND, choices: Choices, value: &str) -> Vec<String> {
+    let mut keys = Vec::with_capacity(choices.len());
+    unsafe {
+        SendMessageW(combo, CB_RESETCONTENT, None, None);
+        for (key, name) in choices {
+            SendMessageW(
+                combo,
+                CB_ADDSTRING,
+                None,
+                Some(LPARAM(wide(&name).as_ptr() as isize)),
+            );
+            if key == value {
+                SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(keys.len())), None);
+            }
+            keys.push(key);
+        }
+    }
+    keys
+}
+
 struct Row {
     keys: Vec<String>,
     name: HWND,
@@ -142,6 +167,7 @@ struct Row {
 }
 
 pub struct Panel {
+    catalog: Option<Arc<ModeCatalog>>,
     devices: Devices,
     scan: Option<std::sync::mpsc::Receiver<Devices>>,
     pub hwnd: HWND,
@@ -226,6 +252,7 @@ impl Panel {
                     .collect();
                 Ok(Self {
                     hwnd,
+                    catalog: None,
                     devices: Devices::default(),
                     scan: None,
                     body,
@@ -278,7 +305,97 @@ impl Panel {
         self.scroll = 0;
         self.build_page()
     }
-    pub fn poll_devices(&mut self) -> Result<()> {
+    pub fn set_catalog(&mut self, catalog: Option<&Arc<ModeCatalog>>) {
+        if self.catalog.is_none() && catalog.is_none()
+            || self
+                .catalog
+                .as_ref()
+                .zip(catalog)
+                .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            return;
+        }
+        self.catalog = catalog.cloned();
+        self.refresh_mode_list();
+    }
+
+    fn selected_catalog(&self) -> Option<&ModeCatalog> {
+        let device = &self.values[CAPTURE][0];
+        self.catalog.as_deref().filter(|c| {
+            c.request.eq_ignore_ascii_case(device) || c.device_id.eq_ignore_ascii_case(device)
+        })
+    }
+
+    fn refresh_mode_list(&self) {
+        if self.page != CAPTURE {
+            return;
+        }
+        let combo = self.rows[CAP_MODE].controls[0];
+        let catalog = self.selected_catalog();
+        let prompt = match catalog {
+            Some(c) if !c.modes.is_empty() => "Choose a supported mode…",
+            None if self.catalog.is_some() => "Apply video input to list modes",
+            _ => "Custom input settings",
+        };
+        unsafe {
+            SendMessageW(combo, CB_RESETCONTENT, None, None);
+            let append = |s: &str| {
+                SendMessageW(
+                    combo,
+                    CB_ADDSTRING,
+                    None,
+                    Some(LPARAM(wide(s).as_ptr() as isize)),
+                )
+            };
+            append(prompt);
+            if let Some(c) = catalog {
+                for mode in &c.modes {
+                    append(&format!(
+                        "{} × {} · {} FPS · {}",
+                        mode.width,
+                        mode.height,
+                        mode.fps_label(),
+                        mode.format.label()
+                    ));
+                }
+            }
+            let _ = EnableWindow(combo, catalog.is_some_and(|c| !c.modes.is_empty()));
+        }
+        self.sync_mode_selection();
+    }
+
+    fn sync_mode_selection(&self) {
+        if self.page != CAPTURE {
+            return;
+        }
+        let v = &self.values[CAPTURE];
+        let width = v[CAP_WIDTH].parse::<u32>().ok();
+        let height = v[CAP_HEIGHT].parse::<u32>().ok();
+        let fps = v[CAP_RATE].parse::<f64>().ok();
+        let format = v[CAP_FORMAT]
+            .parse::<usize>()
+            .ok()
+            .and_then(|i| FORMATS.get(i));
+        let selected = self.selected_catalog().and_then(|c| {
+            c.modes.iter().position(|m| {
+                v[CAP_NEAREST] == "0"
+                    && width == Some(m.width)
+                    && height == Some(m.height)
+                    && fps.is_some_and(|f| (m.fps() - f).abs() < 0.0001)
+                    && format == Some(&m.format.label())
+            })
+        });
+        unsafe {
+            SendMessageW(
+                self.rows[CAP_MODE].controls[0],
+                CB_SETCURSEL,
+                Some(WPARAM(selected.map_or(0, |i| i + 1))),
+                None,
+            );
+        }
+    }
+
+    pub fn poll_devices(&mut self) {
         if let Some(scan) = &self.scan
             && let Ok(devices) = scan.try_recv()
         {
@@ -286,13 +403,21 @@ impl Panel {
             self.devices = devices;
             if self.page == CAPTURE {
                 self.capture();
-                self.build_page()?;
+                for (i, row) in self.rows.iter_mut().enumerate() {
+                    if let Input::Device(kind) = PAGES[CAPTURE][i].input {
+                        let value = &self.values[CAPTURE][i];
+                        row.keys = fill_device_combo(
+                            row.controls[0],
+                            self.devices.choices(kind, value),
+                            value,
+                        );
+                    }
+                }
                 if let Some(error) = self.devices.errors.first() {
                     self.note(error);
                 }
             }
         }
-        Ok(())
     }
     pub fn show_trial(&self, trial: &crate::trial::Trial) {
         if self.page != RTX {
@@ -372,7 +497,7 @@ impl Panel {
                             controls.push(h);
                         }
                     }
-                    Input::Device(kind) => {
+                    Input::Device(_) | Input::NativeMode => {
                         let combo = ctrl(
                             self.body,
                             w!("COMBOBOX"),
@@ -384,19 +509,9 @@ impl Panel {
                                 | CBS_HASSTRINGS as u32,
                         )?;
                         let _ = SetWindowTheme(combo, w!("DarkMode_CFD"), PCWSTR::null());
-                        for (index, (key, name)) in
-                            self.devices.choices(kind, value).into_iter().enumerate()
-                        {
-                            SendMessageW(
-                                combo,
-                                CB_ADDSTRING,
-                                None,
-                                Some(LPARAM(wide(&name).as_ptr() as isize)),
-                            );
-                            if &key == value {
-                                SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(index)), None);
-                            }
-                            keys.push(key);
+                        if let Input::Device(kind) = f.input {
+                            keys =
+                                fill_device_combo(combo, self.devices.choices(kind, value), value);
                         }
                         controls.push(combo);
                     }
@@ -436,6 +551,7 @@ impl Panel {
                     controls,
                 });
             }
+            self.refresh_mode_list();
             self.refresh_tiers();
             self.refresh_fixed_controls();
             self.apply_fonts();
@@ -602,7 +718,7 @@ impl Panel {
                     x,
                     top + 8,
                     end - x - if n > 1 { 3 } else { 0 },
-                    if matches!(field, Input::Device(_)) {
+                    if matches!(field, Input::Device(_) | Input::NativeMode) {
                         260
                     } else if matches!(field, Input::Number) {
                         24
@@ -617,20 +733,26 @@ impl Panel {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
-    fn capture(&mut self) {
+    fn capture(&mut self) -> bool {
+        let mut edited = false;
         for (i, row) in self.rows.iter().enumerate() {
             let h = row.controls[0];
-            match PAGES[self.page][i].input {
-                Input::Number | Input::Profile(_) => self.values[self.page][i] = caption(h),
+            let value = match PAGES[self.page][i].input {
+                Input::Number | Input::Profile(_) => Some(caption(h)),
                 Input::Device(_) => {
                     let idx = unsafe { SendMessageW(h, CB_GETCURSEL, None, None) }.0 as usize;
-                    if let Some(key) = row.keys.get(idx) {
-                        self.values[self.page][i] = key.clone();
-                    }
+                    row.keys.get(idx).cloned()
                 }
-                _ => {}
+                _ => None,
+            };
+            if let Some(value) = value
+                && self.values[self.page][i] != value
+            {
+                self.values[self.page][i] = value;
+                edited = true;
             }
         }
+        edited
     }
     fn dirty(&self) {
         self.note(if self.values != self.baseline {
@@ -676,7 +798,44 @@ impl Panel {
             Event::Focus(id) if id >= FIELD => self.reveal_row(((id - FIELD) / STRIDE) as usize),
             Event::Focus(_) => {}
             Event::Edited => {
+                if self.capture() {
+                    self.sync_mode_selection();
+                    self.dirty();
+                }
+            }
+            Event::Selection(id, index) => {
+                let old_device = self.values[CAPTURE][0].clone();
                 self.capture();
+                if self.page == CAPTURE && id == FIELD + CAP_MODE as u16 * STRIDE {
+                    if index > 0
+                        && let Some(mode) = self
+                            .selected_catalog()
+                            .and_then(|c| c.modes.get(index as usize - 1))
+                            .copied()
+                    {
+                        let draft = &mut self.values[CAPTURE];
+                        draft[CAP_WIDTH] = mode.width.to_string();
+                        draft[CAP_HEIGHT] = mode.height.to_string();
+                        draft[CAP_RATE] = mode.fps().to_string();
+                        draft[CAP_FORMAT] = FORMATS
+                            .iter()
+                            .position(|f| *f == mode.format.label())
+                            .unwrap()
+                            .to_string();
+                        draft[CAP_NEAREST] = "0".into();
+                        for i in [CAP_WIDTH, CAP_HEIGHT, CAP_RATE] {
+                            set_text(self.rows[i].controls[0], &draft[i]);
+                        }
+                        for i in [CAP_FORMAT, CAP_NEAREST] {
+                            for (j, &button) in self.rows[i].controls.iter().enumerate() {
+                                style(button, isize::from(draft[i] == j.to_string()));
+                            }
+                        }
+                        self.sync_mode_selection();
+                    }
+                } else if old_device != self.values[CAPTURE][0] {
+                    self.refresh_mode_list();
+                }
                 self.dirty();
             }
             Event::Click(CLOSE) => shared.commands.borrow_mut().push(Command::Settings),
@@ -725,6 +884,23 @@ impl Panel {
                         next.profiles[slot].effects = crate::profiles::Effects::capture(&next);
                     }
                 }
+                if let Some(catalog) = self.selected_catalog()
+                    && (s.device != next.device
+                        || s.width != next.width
+                        || s.height != next.height
+                        || s.fps != next.fps
+                        || s.pixel_format != next.pixel_format
+                        || s.auto_capture_mode != next.auto_capture_mode)
+                    && let Some(reason) = catalog.unsupported(&next)
+                {
+                    if self.page != CAPTURE {
+                        self.page = CAPTURE;
+                        self.build_page()?;
+                    }
+                    self.reveal_row(CAP_MODE);
+                    self.note(&reason);
+                    return Ok(None);
+                }
                 return Ok(Some(next));
             }
             Event::Click(id) if (TAB..TAB + TABS.len() as u16).contains(&id) => {
@@ -771,6 +947,7 @@ impl Panel {
                     for (j, &h) in row.controls.iter().enumerate() {
                         style(h, isize::from(j == index));
                     }
+                    self.sync_mode_selection();
                     self.dirty();
                 }
             }
@@ -865,7 +1042,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let code = (wp.0 >> 16) as u32;
                 match code {
                     BN_CLICKED => queue(Event::Click(id)),
-                    EN_CHANGE | CBN_SELCHANGE => queue(Event::Edited),
+                    EN_CHANGE => queue(Event::Edited),
+                    CBN_SELCHANGE => {
+                        let selected =
+                            SendMessageW(HWND(lp.0 as *mut _), CB_GETCURSEL, None, None).0;
+                        queue(Event::Selection(id, selected));
+                    }
                     BN_SETFOCUS | EN_SETFOCUS => queue(Event::Focus(id)),
                     _ => {}
                 }
