@@ -8,6 +8,8 @@ I built VIce Capture to play console games through a capture card on my PC. I wa
 
 On Windows, double-click **VIceCapture.exe**. It opens a small preview with controls underneath. Press **F11** for fullscreen and move the pointer to the bottom edge to bring the controls back. Press **F10** or right-click for Settings.
 
+Drag the **Settings** header to move the panel anywhere inside the app, including in fullscreen. Its position is saved when you release the mouse. **Center** restores the default placement, and **Esc** cancels a drag in progress.
+
 The windowed preview defaults to **Fit whole frame**, with a small margin above the controls. The entire capture stays visible as you resize the window. For a centered crop that reaches the window edges, choose **Settings → Display → Windowed framing → Fill window**. Fullscreen fits the whole feed. Cinematic bars included in the HDMI picture may still be visible.
 
 Hold **C** for a live split comparison. The left half shows the original capture at its native motion cadence, and the right half shows your active effects. Release **C** to return to the full processed picture. In **Settings → Compare**, put the original on the left, right, top, or bottom, move the divider from **5% to 95%**, and choose whether frame generation, DLSS 5, RTX video enhancement, and the preview filter appear on the effects side. These choices apply only while comparing. The default divider is **50%**.

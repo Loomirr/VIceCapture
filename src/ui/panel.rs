@@ -20,6 +20,8 @@ const CLOSE: u16 = 110;
 const APPLY: u16 = 111;
 const ADVANCED: u16 = 112;
 const WORDMARK: u16 = 113;
+const CENTER: u16 = 114;
+const TITLE_HEIGHT: i32 = 64;
 const ROW: i32 = 51;
 const FIELD: u16 = 1000;
 const STRIDE: u16 = 24;
@@ -177,6 +179,7 @@ pub struct Panel {
     subtitle: HWND,
     tabs: Vec<HWND>,
     close: HWND,
+    center: HWND,
     apply: HWND,
     advanced: HWND,
     note: HWND,
@@ -202,8 +205,8 @@ impl Panel {
     pub(super) fn new(owner: HWND, shared: &Shared, s: &Settings) -> Result<Self> {
         unsafe {
             let instance = HINSTANCE(GetModuleHandleW(None)?.0);
-            register(instance, PANEL_CLASS, proc)?;
-            register(instance, BODY_CLASS, proc)?;
+            register(instance, PANEL_CLASS, proc::<true>)?;
+            register(instance, BODY_CLASS, proc::<false>)?;
             let surface = |class, parent, flags| {
                 CreateWindowExW(
                     WS_EX_CONTROLPARENT,
@@ -235,6 +238,7 @@ impl Panel {
                 let heading = label(hwnd, "Settings", false)?;
                 let subtitle = label(hwnd, "", true)?;
                 let close = button(hwnd, "Close", CLOSE)?;
+                let center = button(hwnd, "Center", CENTER)?;
                 let mut tabs = Vec::new();
                 for (i, title) in TABS.iter().enumerate() {
                     tabs.push(button(hwnd, title, TAB + i as u16)?);
@@ -261,6 +265,7 @@ impl Panel {
                     subtitle,
                     tabs,
                     close,
+                    center,
                     apply,
                     advanced,
                     note,
@@ -618,7 +623,7 @@ impl Panel {
         for &h in self
             .tabs
             .iter()
-            .chain([&self.close, &self.advanced, &self.apply])
+            .chain([&self.center, &self.close, &self.advanced, &self.apply])
         {
             font(h, self.fonts.strong);
         }
@@ -650,7 +655,9 @@ impl Panel {
         if self.bounds == bounds && self.dpi == dpi {
             return Ok(());
         }
-        self.bounds = bounds;
+        let resize = self.dpi != dpi
+            || self.bounds.right - self.bounds.left != bounds.right - bounds.left
+            || self.bounds.bottom - self.bounds.top != bounds.bottom - bounds.top;
         if self.dpi != dpi {
             self.dpi = dpi;
             let previous = std::mem::replace(&mut self.fonts, Fonts::new(dpi));
@@ -665,11 +672,22 @@ impl Panel {
                 bounds.top,
                 bounds.right - bounds.left,
                 bounds.bottom - bounds.top,
-                SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE | if resize { SWP_NOCOPYBITS } else { SWP_NOSIZE },
             )?;
         }
-        self.layout();
+        self.bounds = bounds;
+        if resize {
+            self.layout();
+        }
         Ok(())
+    }
+    pub fn overlaps(&self, screen: RECT) -> bool {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(self.hwnd, &mut r) }.is_ok()
+            && screen.right > r.left
+            && screen.left < r.right
+            && screen.bottom > r.top
+            && screen.top < r.bottom
     }
     fn layout(&mut self) {
         let w = (self.bounds.right - self.bounds.left) * 96 / self.dpi;
@@ -678,8 +696,9 @@ impl Panel {
             return;
         }
         self.place(self.wordmark, 20, 9, 75, 49);
-        self.place(self.heading, 108, 8, w - 217, 31);
-        self.place(self.subtitle, 109, 40, w - 138, 19);
+        self.place(self.heading, 108, 8, w - 268, 31);
+        self.place(self.subtitle, 109, 45, w - 138, 18);
+        self.place(self.center, w - 152, 15, 62, 30);
         self.place(self.close, w - 83, 15, 62, 30);
         let tab_w = (w - 40) / TABS.len() as i32;
         for (i, &t) in self.tabs.iter().enumerate() {
@@ -889,6 +908,14 @@ impl Panel {
                 self.dirty();
             }
             Event::Click(CLOSE) => shared.commands.borrow_mut().push(Command::Settings),
+            Event::Click(CENTER) => {
+                if shared.panel_position.take().is_some() {
+                    shared
+                        .commands
+                        .borrow_mut()
+                        .push(Command::PlaceSettings(None));
+                }
+            }
             Event::Click(ADVANCED) => shared.commands.borrow_mut().push(Command::EditConfig),
             Event::Click(id)
                 if id == APPLY
@@ -1006,9 +1033,140 @@ impl Panel {
         Ok(None)
     }
 }
-unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+#[derive(Clone, Copy)]
+pub(super) struct Drag {
+    grab: POINT,
+    origin: POINT,
+    saved: Option<[f64; 2]>,
+}
+
+fn owner_origin(hwnd: HWND) -> Option<(HWND, POINT)> {
+    let mut origin = POINT::default();
+    unsafe {
+        let parent = GetParent(hwnd).ok()?;
+        (ClientToScreen(hwnd, &mut origin).as_bool()
+            && ScreenToClient(parent, &mut origin).as_bool())
+        .then_some((parent, origin))
+    }
+}
+
+impl Drag {
+    fn track(self, hwnd: HWND, point: POINT, shared: &Shared) {
+        let Some((parent, origin)) = owner_origin(hwnd) else {
+            return;
+        };
+        let mut owner = RECT::default();
+        let mut panel = RECT::default();
+        unsafe {
+            if GetClientRect(parent, &mut owner).is_err()
+                || GetClientRect(hwnd, &mut panel).is_err()
+            {
+                return;
+            }
+        }
+        let travel = [
+            (owner.right - panel.right).max(0),
+            (owner.bottom - panel.bottom).max(0),
+        ];
+        let x = (origin.x + point.x - self.grab.x).clamp(0, travel[0]);
+        let y = (origin.y + point.y - self.grab.y).clamp(0, travel[1]);
+        let next = if (x, y) == (self.origin.x, self.origin.y) {
+            self.saved
+        } else {
+            let mut position = self.saved.unwrap_or([0.5; 2]);
+            for (axis, pixel) in [x, y].into_iter().enumerate() {
+                if travel[axis] > 0 {
+                    position[axis] = f64::from(pixel) / f64::from(travel[axis]);
+                }
+            }
+            Some(position)
+        };
+        if shared.panel_position.replace(next) != next {
+            shared.layout_changed.set(true);
+        }
+    }
+}
+
+unsafe fn title_mouse(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    shared: &Shared,
+) -> Option<LRESULT> {
+    unsafe {
+        let point = POINT {
+            x: lp.0 as i16 as i32,
+            y: (lp.0 >> 16) as i16 as i32,
+        };
+        let in_title =
+            |y| (0..TITLE_HEIGHT * GetDpiForWindow(hwnd).max(96) as i32 / 96).contains(&y);
+        match msg {
+            WM_SETCURSOR if wp.0 == hwnd.0 as usize => {
+                let mut cursor = POINT::default();
+                if (shared.panel_drag.get().is_some()
+                    || (GetCursorPos(&mut cursor).is_ok()
+                        && ScreenToClient(hwnd, &mut cursor).as_bool()
+                        && in_title(cursor.y)))
+                    && let Ok(shape) = LoadCursorW(None, IDC_SIZEALL)
+                {
+                    SetCursor(Some(shape));
+                    return Some(LRESULT(1));
+                }
+            }
+            WM_LBUTTONDOWN if in_title(point.y) => {
+                let (_, origin) = owner_origin(hwnd)?;
+                SetCapture(hwnd);
+                shared.panel_drag.set(Some(Drag {
+                    grab: point,
+                    origin,
+                    saved: shared.panel_position.get(),
+                }));
+                return Some(LRESULT(0));
+            }
+            WM_MOUSEMOVE | WM_LBUTTONUP => {
+                if let Some(drag) = shared.panel_drag.get() {
+                    drag.track(hwnd, point, shared);
+                    if msg == WM_LBUTTONUP {
+                        shared.panel_drag.set(None);
+                        let _ = ReleaseCapture();
+                        let position = shared.panel_position.get();
+                        if position != drag.saved {
+                            shared
+                                .commands
+                                .borrow_mut()
+                                .push(Command::PlaceSettings(position));
+                        }
+                    }
+                    return Some(LRESULT(0));
+                }
+            }
+            WM_CANCELMODE | WM_CAPTURECHANGED | WM_DESTROY => {
+                if let Some(drag) = shared.panel_drag.take() {
+                    shared.panel_position.set(drag.saved);
+                    shared.layout_changed.set(true);
+                    if msg == WM_CANCELMODE {
+                        let _ = ReleaseCapture();
+                    }
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+unsafe extern "system" fn proc<const IS_PANEL: bool>(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
     unsafe {
         let shared = window_data(hwnd, msg, lp);
+        if IS_PANEL && let Some(result) = shared.and_then(|s| title_mouse(hwnd, msg, wp, lp, s)) {
+            return result;
+        }
         let queue = |event| {
             if let Some(s) = shared {
                 s.commands.borrow_mut().push(Command::Panel(event));
@@ -1021,7 +1179,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let mut r = RECT::default();
                 let _ = GetClientRect(hwnd, &mut r);
                 chrome::fill(dc, ps.rcPaint, BLACK);
-                if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VSCROLL.0 == 0 {
+                if IS_PANEL {
                     // A one-pixel frame keeps the sheet distinct over both light and dark video.
                     SetDCBrushColor(dc, STROKE);
                     FrameRect(dc, &r, HBRUSH(GetStockObject(DC_BRUSH).0));
@@ -1183,6 +1341,121 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn settings_title_drag_stays_in_owner_and_preserves_controls() -> Result<()> {
+        let settings = Settings {
+            window_width: 1440,
+            window_height: 940,
+            ..Default::default()
+        };
+        let mut ui = Ui::create(&settings, None)?;
+        ui.panel = Some(Panel::new(ui.window, &ui.shared, &settings)?);
+        ui.update_popups(&settings, false)?;
+        let panel = ui.panel.as_ref().unwrap();
+        let hwnd = panel.hwnd;
+        let centered = panel.bounds;
+        let xy = |x: i32, y: i32| LPARAM((((y as u16 as u32) << 16) | x as u16 as u32) as isize);
+        let send = |msg, x, y| unsafe { SendMessageW(hwnd, msg, None, Some(xy(x, y))) };
+        unsafe {
+            // The display labels let mouse hits through to the draggable header. Buttons keep their own hits.
+            for (child, hit) in [
+                (panel.heading, HTTRANSPARENT as isize),
+                (panel.wordmark, HTTRANSPARENT as isize),
+                (panel.subtitle, HTTRANSPARENT as isize),
+                (panel.center, HTCLIENT as isize),
+                (panel.close, HTCLIENT as isize),
+            ] {
+                let mut r = RECT::default();
+                GetWindowRect(child, &mut r)?;
+                assert_eq!(
+                    SendMessageW(child, WM_NCHITTEST, None, Some(xy(r.left + 2, r.top + 2))).0,
+                    hit,
+                    "hit target for {}",
+                    caption(child)
+                );
+            }
+        }
+        let body = panel.body;
+        unsafe {
+            SendMessageW(body, WM_LBUTTONDOWN, None, Some(xy(5, 5)));
+        }
+        assert!(ui.shared.panel_drag.get().is_none());
+        send(WM_LBUTTONDOWN, 40, 20);
+        send(WM_MOUSEMOVE, 4000, 4000);
+        ui.update_popups(&settings, false)?;
+        let mut client = RECT::default();
+        unsafe {
+            GetClientRect(ui.window, &mut client)?;
+        }
+        let moved = ui.panel.as_ref().unwrap().bounds;
+        assert_eq!((moved.right, moved.bottom), (client.right, client.bottom));
+        send(WM_LBUTTONUP, 40, 20);
+        assert!(
+            ui.commands()
+                .iter()
+                .any(|cmd| matches!(cmd, Command::PlaceSettings(Some([1.0, 1.0]))))
+        );
+
+        send(WM_LBUTTONDOWN, 40, 20);
+        send(WM_MOUSEMOVE, -4000, -4000);
+        ui.update_popups(&settings, false)?;
+        let corner = ui.panel.as_ref().unwrap().bounds;
+        assert_eq!((corner.left, corner.top), (0, 0));
+        send(WM_CANCELMODE, 0, 0);
+        ui.update_popups(&settings, false)?;
+        assert_eq!(ui.panel.as_ref().unwrap().bounds, moved);
+        assert!(
+            !ui.commands()
+                .iter()
+                .any(|cmd| matches!(cmd, Command::PlaceSettings(_)))
+        );
+
+        // Exercise the fullscreen layout without showing or activating a window.
+        ui.placement = Some(WINDOWPLACEMENT::default());
+        unsafe {
+            SetWindowPos(
+                ui.window,
+                None,
+                0,
+                0,
+                820,
+                500,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )?;
+        }
+        ui.update_popups(&settings, false)?;
+        unsafe {
+            GetClientRect(ui.window, &mut client)?;
+        }
+        let resized = ui.panel.as_ref().unwrap().bounds;
+        assert_eq!(
+            (resized.right, resized.bottom),
+            (client.right, client.bottom)
+        );
+        assert!(resized.left >= 0 && resized.top >= 0);
+        ui.placement = None;
+        unsafe {
+            SetWindowPos(
+                ui.window,
+                None,
+                0,
+                0,
+                1440,
+                940,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )?;
+        }
+        ui.panel_event(Event::Click(CENTER), &settings)?;
+        ui.update_popups(&settings, false)?;
+        assert_eq!(ui.panel.as_ref().unwrap().bounds, centered);
+        assert!(
+            ui.commands()
+                .iter()
+                .any(|cmd| matches!(cmd, Command::PlaceSettings(None)))
+        );
+        Ok(())
+    }
+
     #[test]
     fn controls_fit_and_scroll_at_fractional_display_scales() -> Result<()> {
         let settings = Settings::default();

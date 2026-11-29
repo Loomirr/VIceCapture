@@ -302,13 +302,13 @@ pub(super) unsafe extern "system" fn proc(
                         } else {
                             shared.hud_drag.set(Some(drag));
                         }
-                        shared.hud_changed.set(true);
+                        shared.layout_changed.set(true);
                     }
                     return LRESULT(0);
                 }
                 WM_CANCELMODE | WM_CAPTURECHANGED => {
                     if shared.hud_drag.take().is_some() {
-                        shared.hud_changed.set(true);
+                        shared.layout_changed.set(true);
                         if message == WM_CANCELMODE {
                             let _ = ReleaseCapture();
                         }

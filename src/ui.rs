@@ -67,6 +67,7 @@ pub enum Command {
     Controls,
     Stats,
     PlaceHud([f64; 2], u32),
+    PlaceSettings(Option<[f64; 2]>),
     Settings,
     Panel(PanelEvent),
     Redraw,
@@ -136,7 +137,9 @@ struct Shared {
     dragging: Cell<bool>,
     hud_layout: Cell<Option<(hud::Layout, u32)>>,
     hud_drag: Cell<Option<hud::Drag>>,
-    hud_changed: Cell<bool>,
+    layout_changed: Cell<bool>,
+    panel_position: Cell<Option<[f64; 2]>>,
+    panel_drag: Cell<Option<panel::Drag>>,
     footer: Cell<footer::Layout>,
 }
 
@@ -148,7 +151,9 @@ impl Shared {
             dragging: Cell::default(),
             hud_layout: Cell::default(),
             hud_drag: Cell::default(),
-            hud_changed: Cell::default(),
+            layout_changed: Cell::default(),
+            panel_position: Cell::new(settings.settings_position),
+            panel_drag: Cell::default(),
             footer: Cell::default(),
         }
     }
@@ -373,6 +378,14 @@ impl Ui {
                 }
                 if message.message == WM_KEYDOWN
                     && message.wParam.0 == 0x1b
+                    && self.shared.panel_drag.get().is_some()
+                    && let Some(panel) = &self.panel
+                {
+                    SendMessageW(panel.hwnd, WM_CANCELMODE, None, None);
+                    continue;
+                }
+                if message.message == WM_KEYDOWN
+                    && message.wParam.0 == 0x1b
                     && self.shared.hud_drag.get().is_some()
                 {
                     SendMessageW(self.hud, WM_CANCELMODE, None, None);
@@ -526,8 +539,8 @@ impl Ui {
         }
     }
 
-    pub fn hud_changed(&self) -> bool {
-        self.shared.hud_changed.replace(false)
+    pub fn layout_changed(&self) -> bool {
+        self.shared.layout_changed.replace(false)
     }
 
     pub fn update_popups(&mut self, settings: &Settings, waiting: bool) -> Result<()> {
@@ -604,8 +617,16 @@ impl Ui {
                     video_bounds.bottom
                 };
                 let h = (630 * dpi / 96).min((panel_bottom - video_bounds.top).max(1));
-                let left = (bounds.right - w) / 2;
-                let top = (video_bounds.top + panel_bottom - h) / 2;
+                let (left, top) = match self.shared.panel_position.get() {
+                    Some([x, y]) => (
+                        (f64::from((bounds.right - w).max(0)) * x.clamp(0.0, 1.0)).round() as i32,
+                        (f64::from((bounds.bottom - h).max(0)) * y.clamp(0.0, 1.0)).round() as i32,
+                    ),
+                    None => (
+                        (bounds.right - w) / 2,
+                        (video_bounds.top + panel_bottom - h) / 2,
+                    ),
+                };
                 panel.position(
                     RECT {
                         left,
@@ -677,6 +698,7 @@ impl Ui {
             let show = fullscreen
                 && available
                 && owner_active
+                && self.panel.as_ref().is_none_or(|panel| !panel.overlaps(bar))
                 && match settings.overlay {
                     Overlay::Always => true,
                     Overlay::Auto => {
@@ -754,14 +776,7 @@ impl Ui {
                     && settings.stats
                     && !docked
                     && (self.shared.hud_drag.get().is_some()
-                        || self.panel.as_ref().is_none_or(|panel| {
-                            let mut p = RECT::default();
-                            let _ = GetWindowRect(panel.hwnd, &mut p);
-                            hud.right <= p.left
-                                || hud.left >= p.right
-                                || hud.bottom <= p.top
-                                || hud.top >= p.bottom
-                        })),
+                        || self.panel.as_ref().is_none_or(|panel| !panel.overlaps(hud))),
             )?;
         }
         Ok(())

@@ -231,6 +231,7 @@ pub struct Settings {
     pub volume: u32,
     pub fullscreen: bool,
     pub window_fill: bool,
+    pub settings_position: Option<[f64; 2]>,
     pub compare_side: OriginalSide,
     pub compare_divider: u32,
     pub compare_fg: bool,
@@ -305,6 +306,7 @@ impl Default for Settings {
             volume: 70,
             fullscreen: false,
             window_fill: false,
+            settings_position: None,
             compare_side: OriginalSide::Left,
             compare_divider: 50,
             compare_fg: true,
@@ -685,7 +687,13 @@ fn read(path: &std::path::Path) -> Result<Settings> {
     }
 }
 
-// A drag saves only HUD placement. Other hotkeys and CLI overrides are session settings.
+// Update only placement so moving the panel cannot persist unrelated session overrides.
+pub fn save_settings_position(path: &std::path::Path, position: Option<[f64; 2]>) -> Result<()> {
+    let mut saved = read(path)?;
+    saved.settings_position = position;
+    save(path, &saved)
+}
+
 pub fn save_hud(path: &std::path::Path, settings: &Settings) -> Result<()> {
     let mut saved = read(path)?;
     saved.stats_corner = settings.stats_corner;
@@ -704,4 +712,31 @@ pub fn save(path: &std::path::Path, settings: &Settings) -> Result<()> {
     let mut data = serde_json::to_vec_pretty(settings)?;
     data.push(b'\n');
     std::fs::write(path, data).with_context(|| format!("Writing {}", path.display()))
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn moving_and_centering_preserve_an_existing_config() -> Result<()> {
+        let file =
+            std::env::temp_dir().join(format!("vice-panel-placement-{}.json", std::process::id()));
+        std::fs::write(&file, br#"{"volume":37,"window_fill":true}"#)?;
+        let prior = read(&file)?;
+        assert_eq!(prior.settings_position, None);
+        for position in [Some([0.75, 0.25]), None] {
+            save_settings_position(&file, position)?;
+            let loaded = read(&file)?;
+            assert_eq!(loaded.settings_position, position);
+            let mut expected = prior.clone();
+            expected.settings_position = position;
+            assert_eq!(
+                serde_json::to_value(loaded)?,
+                serde_json::to_value(expected)?
+            );
+        }
+        std::fs::remove_file(file)?;
+        Ok(())
+    }
 }
