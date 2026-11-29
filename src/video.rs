@@ -26,6 +26,8 @@ use crate::{
     config::{Quality, Scale},
 };
 
+mod compare;
+pub use compare::Comparison;
 pub mod neural;
 
 const SHADER: &str = include_str!("video.hlsl");
@@ -117,6 +119,9 @@ pub struct Video {
     frames: Option<Frames>,
     enhanced: Option<(Texture, (u32, u32))>,
     enhancement_input: Option<Texture>,
+    comparison: Option<compare::References>,
+    split_shader: Option<ID3D11PixelShader>,
+    last_upload: Option<(usize, u32, u32)>,
 }
 
 struct Frames {
@@ -328,6 +333,9 @@ impl Video {
                 frames: None,
                 enhanced: None,
                 enhancement_input: None,
+                comparison: None,
+                split_shader: None,
+                last_upload: None,
             })
         }
     }
@@ -337,6 +345,8 @@ impl Video {
     }
 
     pub fn set_mode(&mut self, mode: Mode) -> Result<()> {
+        self.comparison = None;
+        self.last_upload = None;
         unsafe {
             let make = |width, height, format, target| {
                 Texture::create(&self.device, width, height, format, target)
@@ -407,41 +417,48 @@ impl Video {
         })
     }
 
-    pub fn upload(&self, frame: &Frame, index: usize) -> Result<()> {
+    pub fn upload(&mut self, frame: &Frame, index: usize) -> Result<()> {
         let frames = self
             .frames
             .as_ref()
             .context("Capture format is not initialized")?;
-        frame.with_plane(|plane| {
-            unsafe {
-                self.upload_planes(frames, &plane);
-                let format = match frame.mode.format {
-                    Format::Bgrx => 0,
-                    Format::Nv12 => 1,
-                    Format::Yuy2 => 2,
-                    Format::Uyvy => 3,
-                    Format::Mjpeg => unreachable!(),
-                };
-                let options = u32::from(frame.mode.full_range)
-                    | (u32::from(frame.mode.matrix_601) << 1)
-                    | (u32::from(plane.flipped) << 2);
-                self.set_constants(frames.mode, format, options);
-                let views = [
-                    frames.source[0].view.clone(),
-                    frames
-                        .source
-                        .get(1)
-                        .and_then(|texture| texture.view.clone()),
-                ];
-                self.draw(
-                    &self.convert,
-                    &frames.anchors[index].target,
-                    &views,
-                    full_view(frame.mode.width, frame.mode.height),
-                );
+        let (format, options) = frame.with_plane(|plane| unsafe {
+            self.upload_planes(frames, &plane);
+            let format = match frame.mode.format {
+                Format::Bgrx => 0,
+                Format::Nv12 => 1,
+                Format::Yuy2 => 2,
+                Format::Uyvy => 3,
+                Format::Mjpeg => unreachable!(),
+            };
+            let options = u32::from(frame.mode.full_range)
+                | (u32::from(frame.mode.matrix_601) << 1)
+                | (u32::from(plane.flipped) << 2);
+            self.draw_capture(frames, &frames.anchors[index], format, options);
+            if let Some(split) = &self.comparison {
+                self.context
+                    .CopyResource(&split.raw[index].raw, &frames.anchors[index].raw);
             }
-            Ok(())
-        })
+            Ok((format, options))
+        })?;
+        self.last_upload = Some((index, format, options));
+        Ok(())
+    }
+
+    fn draw_capture(&self, frames: &Frames, target: &Texture, format: u32, options: u32) {
+        unsafe {
+            self.set_constants(frames.mode, format, options);
+            let views = [
+                frames.source[0].view.clone(),
+                frames.source.get(1).and_then(|t| t.view.clone()),
+            ];
+            self.draw(
+                &self.convert,
+                &target.target,
+                &views,
+                full_view(frames.mode.width, frames.mode.height),
+            );
+        }
     }
 
     unsafe fn upload_planes(&self, frames: &Frames, plane: &Plane<'_>) {
@@ -655,6 +672,30 @@ impl Video {
         scale: Scale,
         fsr_sharpness: u32,
         vsync: bool,
+        compare: Option<Comparison>,
+    ) -> Result<bool> {
+        if !self.render(image, enhanced, scale, fsr_sharpness, compare)? {
+            return Ok(false);
+        }
+        unsafe {
+            let flags = if !vsync && self.tearing {
+                DXGI_PRESENT_ALLOW_TEARING
+            } else {
+                DXGI_PRESENT(0)
+            };
+            let result = self.swap_chain.Present(u32::from(vsync), flags);
+            result.ok()?;
+            Ok(result == windows::core::HRESULT(0))
+        }
+    }
+
+    fn render(
+        &mut self,
+        image: Option<Image>,
+        enhanced: bool,
+        scale: Scale,
+        fsr_sharpness: u32,
+        compare: Option<Comparison>,
     ) -> Result<bool> {
         let size = client_size(self.window);
         if size.0 == 0 || size.1 == 0 {
@@ -727,28 +768,31 @@ impl Video {
                     (&self.blit, &texture.view)
                 };
                 self.set_constants(texture_size, fsr_sharpness, options);
+                let viewport = D3D11_VIEWPORT {
+                    TopLeftX: (w - width) * 0.5,
+                    TopLeftY: (h - height) * 0.5,
+                    Width: width,
+                    Height: height,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                };
                 self.draw(
                     shader,
                     &self.back_buffer,
                     std::slice::from_ref(source),
-                    D3D11_VIEWPORT {
-                        TopLeftX: (w - width) * 0.5,
-                        TopLeftY: (h - height) * 0.5,
-                        Width: width,
-                        Height: height,
-                        MinDepth: 0.0,
-                        MaxDepth: 1.0,
-                    },
+                    viewport,
                 );
+                if let Some(split) = compare
+                    && let Some((latest, _, _)) = self.last_upload
+                {
+                    let reference = match image {
+                        Image::Anchor(i) => i,
+                        Image::Generated => 1 - latest,
+                    };
+                    self.draw_reference(split, reference, &self.back_buffer, viewport);
+                }
             }
-            let flags = if !vsync && self.tearing {
-                DXGI_PRESENT_ALLOW_TEARING
-            } else {
-                DXGI_PRESENT(0)
-            };
-            let result = self.swap_chain.Present(u32::from(vsync), flags);
-            result.ok()?;
-            Ok(result == windows::core::HRESULT(0))
+            Ok(true)
         }
     }
 
@@ -917,4 +961,35 @@ fn compile(source: &str, entry: PCSTR, profile: PCSTR) -> Result<Vec<u8>> {
 
 unsafe fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
     unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize()) }
+}
+
+#[cfg(test)]
+fn readback(video: &Video, tex: &ID3D11Texture2D) -> Result<Vec<u8>> {
+    unsafe {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        tex.GetDesc(&mut desc);
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        desc.BindFlags = 0;
+        let mut staging = None;
+        video
+            .device
+            .CreateTexture2D(&desc, None, Some(&mut staging))?;
+        let staging = staging.context("Readback texture")?;
+        video.context.CopyResource(&staging, tex);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        video
+            .context
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        let mut bytes = Vec::with_capacity((desc.Width * desc.Height * 4) as usize);
+        for y in 0..desc.Height {
+            let row = mapped
+                .pData
+                .cast::<u8>()
+                .add(y as usize * mapped.RowPitch as usize);
+            bytes.extend_from_slice(std::slice::from_raw_parts(row, (desc.Width * 4) as usize));
+        }
+        video.context.Unmap(&staging, 0);
+        Ok(bytes)
+    }
 }

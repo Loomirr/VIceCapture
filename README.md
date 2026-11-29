@@ -10,6 +10,8 @@ On Windows, double-click **VIceCapture.exe**. It opens a small preview with cont
 
 The windowed preview defaults to **Fit whole frame**, with a small margin above the controls. The entire capture stays visible as you resize the window. For a centered crop that reaches the window edges, choose **Settings → Display → Windowed framing → Fill window**. Fullscreen fits the whole feed. Cinematic bars included in the HDMI picture may still be visible.
 
+Hold **C** for a live split comparison. The left half shows the original capture at its native motion cadence, and the right half shows your active effects. Release **C** to return to the full processed picture. In **Settings → Compare**, put the original on the left, right, top, or bottom, move the divider from **5% to 95%**, and choose whether frame generation, DLSS 5, RTX video enhancement, and the preview filter appear on the effects side. These choices apply only while comparing. The default divider is **50%**.
+
 The windowed control bar shows keyboard shortcuts on the left. To put FPS, latency, and system usage on the right side of the bar, choose **Settings → HUD → Windowed performance → Right dock**, enable **Performance overlay**, and select **Apply & save**. Press **O** to show or hide performance. Fullscreen uses your saved floating HUD position. Smaller windows put the shortcuts and readings below the controls. You can hide the shortcut legend under **Settings → Controls → Keyboard shortcuts**.
 
 If you're building from source, use stable Rust with the MSVC toolchain, Visual Studio C++ Build Tools, and the Windows SDK. Run `cargo build --release --locked`, then open `target\release\VIceCapture.exe`.
@@ -57,7 +59,7 @@ To try it on your own setup, run the PowerShell 7 benchmark below. Add `-Live` f
 
 In **Settings → Frame gen → Engine**, choose **NVIDIA DLSS FG**, **AMD FSR 3.1 FG**, or **Intel XeSS-FG**, then **Apply & save**. Each runs on the GPU selected for the preview. All three support one intermediate frame per distinct input pair in this build. A 30 FPS game can reach 60 FPS, and a 60 FPS game can reach 120 FPS. Quick profiles remember the engine.
 
-HDMI gives us the finished picture. VIce Capture estimates motion from successive captures and supplies a flat depth plane. Fine HUD text, disocclusions, and fast pans are good places to look for artifacts. **Generation quality** changes the motion estimator’s search range. **Scene-cut detection** can skip interpolation across a cut. DLSS and FSR feed the existing preview filters and RTX Video Super Resolution. XeSS-FG uses Intel’s own presentation and timing, with linear scaling and RTX video enhancement off.
+HDMI gives us the finished picture. VIce Capture estimates motion from successive captures and supplies a flat depth plane. Fine HUD text, disocclusions, and fast pans are good places to look for artifacts. **Generation quality** changes the motion estimator’s search range. **Scene-cut detection** can skip interpolation across a cut. DLSS and FSR feed the existing preview filters and RTX Video Super Resolution. XeSS-FG uses Intel’s own presentation and timing, with linear scaling and RTX video enhancement off. Its split view composites the original as an opaque layer over the interpolated scene. Rebuild an older optional effects pack to enable XeSS comparison. [Intel’s UI composition guide](https://github.com/intel/xess/blob/main/doc/xess_fg_developer_guide_english.md#ui-composition-modes)
 
 To build the optional effects pack on Windows x64, install Git with Git LFS, Python 3.9+, and the Visual Studio C++ desktop tools with CMake and a Windows SDK. Run the following commands in the repository root. The installer fetches pinned SDK revisions from the vendors and places the native bridge and runtimes in `runtime/framegen`. For a portable setup, keep that folder beside the EXE. Once fetched, `python effects/build.py --offline` rebuilds the bridge locally. [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS) · [AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) · [Intel XeSS SDK](https://github.com/intel/xess)
 
@@ -106,7 +108,7 @@ These are isolated model timings. A separate hidden test sends synthetic capture
 
 | Feature | Where to find it |
 | --- | --- |
-| RTX Video Super Resolution | Press **R** to toggle. Hold **C** to see the original, then release to restore RTX. Set model, strength, and output height in **Picture**. **Compare latency** measures RTX off and on using the current feed. |
+| RTX Video Super Resolution | Press **R** to toggle. Hold **C** to compare the original capture and processed output. Set model, strength, and output height in **Picture**. **Compare latency** measures RTX off and on using the current feed. |
 | FSR 1 spatial upscaling | Select **Display → Preview filter → FSR 1** and adjust sharpness. It runs on the selected GPU, including GeForce. |
 | Frame generation tuning | Choose the engine, quality, duplicate sensitivity, inference budget, and NVIDIA scene-cut detection in **Frame gen**. |
 | Quick profiles | Press **P** to name and store three effects presets. Press **1–3** to recall one during playback. |

@@ -162,36 +162,6 @@ mod tests {
         assert_eq!(working_size(2560, 1080, 1080), (1920, 810));
     }
 
-    fn readback(video: &Video, tex: &ID3D11Texture2D) -> Result<Vec<u8>> {
-        unsafe {
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            tex.GetDesc(&mut desc);
-            desc.Usage = D3D11_USAGE_STAGING;
-            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-            desc.BindFlags = 0;
-            let mut staging = None;
-            video
-                .device
-                .CreateTexture2D(&desc, None, Some(&mut staging))?;
-            let staging = staging.context("Readback texture")?;
-            video.context.CopyResource(&staging, tex);
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            video
-                .context
-                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            let mut bytes = Vec::with_capacity((desc.Width * desc.Height * 4) as usize);
-            for y in 0..desc.Height {
-                let row = mapped
-                    .pData
-                    .cast::<u8>()
-                    .add(y as usize * mapped.RowPitch as usize);
-                bytes.extend_from_slice(std::slice::from_raw_parts(row, (desc.Width * 4) as usize));
-            }
-            video.context.Unmap(&staging, 0);
-            Ok(bytes)
-        }
-    }
-
     // This integration check creates a hidden HWND for DXGI and never presents.
     #[test]
     #[ignore = "requires a local NVIDIA neural runtime, effects pack and explicitly selected GPU"]

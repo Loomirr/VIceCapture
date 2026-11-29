@@ -92,4 +92,4 @@ if __name__ == "__main__":
     build = target / "build"
     run(cmake, "-S", root/"effects", "-B", build, "-A", "x64", "-DSDK_ROOT="+str(sdk))
     run(cmake, "--build", build, "--config", "Release")
-    shutil.copy2(build/"Release/VIceEffects2.dll",runtime/"VIceEffects2.dll")
+    shutil.copy2(build/"Release/VIceEffects3.dll",runtime/"VIceEffects3.dll")

@@ -13,6 +13,30 @@ pub enum Scale {
     Fsr1,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+#[repr(u32)]
+pub enum OriginalSide {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl OriginalSide {
+    pub fn horizontal_axis(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Original left",
+            Self::Right => "Original right",
+            Self::Top => "Original top",
+            Self::Bottom => "Original bottom",
+        }
+    }
+}
+
 impl Scale {
     pub fn label(self) -> &'static str {
         match self {
@@ -207,6 +231,12 @@ pub struct Settings {
     pub volume: u32,
     pub fullscreen: bool,
     pub window_fill: bool,
+    pub compare_side: OriginalSide,
+    pub compare_divider: u32,
+    pub compare_fg: bool,
+    pub compare_neural: bool,
+    pub compare_rtx: bool,
+    pub compare_filter: bool,
     pub neural: bool,
     pub neural_strength: u32,
     pub neural_height: u32,
@@ -275,6 +305,12 @@ impl Default for Settings {
             volume: 70,
             fullscreen: false,
             window_fill: false,
+            compare_side: OriginalSide::Left,
+            compare_divider: 50,
+            compare_fg: true,
+            compare_neural: true,
+            compare_rtx: true,
+            compare_filter: true,
             neural: false,
             neural_strength: default_neural_strength(),
             neural_height: default_neural_height(),
@@ -585,6 +621,10 @@ impl Args {
         ensure!(
             settings.neural_strength <= 100 && matches!(settings.neural_height, 720 | 1080),
             "Choose a DLSS 5 strength of 0–100 and a working height of 720 or 1080"
+        );
+        ensure!(
+            (5..=95).contains(&settings.compare_divider),
+            "Comparison divider must be between 5% and 95%"
         );
         ensure!(settings.volume <= 100, "Volume must be between 0 and 100");
         ensure!(

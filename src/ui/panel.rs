@@ -466,6 +466,9 @@ impl Panel {
             3 => "Fullscreen toolbar",
             CAPTURE => capture,
             PROFILES => profile,
+            super::fields::COMPARE => {
+                "Hold C during playback to compare the original capture with your effects."
+            }
             _ => adapter,
         };
         if caption(self.subtitle) != message {

@@ -16,7 +16,8 @@ pub const CAP_RATE: usize = 7;
 pub const CAP_FORMAT: usize = 8;
 pub const FORMATS: [&str; 6] = ["", "NV12", "YUY2", "UYVY", "RGB32", "MJPG"];
 pub const PROFILES: usize = 6;
-pub const TABS: [&str; 7] = [
+pub const COMPARE: usize = 7;
+pub const TABS: [&str; 8] = [
     "Frame gen",
     "Picture",
     "Display",
@@ -24,6 +25,7 @@ pub const TABS: [&str; 7] = [
     "HUD",
     "Capture",
     "Profiles",
+    "Compare",
 ];
 pub enum Input {
     Choices(&'static [&'static str]),
@@ -162,7 +164,7 @@ macro_rules! profile {
         }
     };
 }
-pub const PAGES: [&[Field]; 7] = [
+pub const PAGES: [&[Field]; 8] = [
     &[
         toggle!(
             "Frame generation",
@@ -477,11 +479,65 @@ pub const PAGES: [&[Field]; 7] = [
         profile!(1, "Profile 2"),
         profile!(2, "Profile 3"),
     ],
+    &[
+        choices!("Original side", "The other side shows the enabled effects below.", compare_side,
+          ["Left" => OriginalSide::Left, "Right" => OriginalSide::Right, "Top" => OriginalSide::Top, "Bottom" => OriginalSide::Bottom]),
+        number!(
+            "Divider position",
+            "Percent from the left or top · 5–95%",
+            compare_divider,
+            |v| (5..=95).contains(&v),
+            "Enter a position from 5 to 95%"
+        ),
+        toggle!(
+            "Frame generation",
+            "Show interpolated motion when frame gen is active.",
+            compare_fg
+        ),
+        toggle!(
+            "DLSS 5",
+            "Include the active neural rendering blend.",
+            compare_neural
+        ),
+        toggle!(
+            "RTX Video Super Resolution",
+            "Include the active RTX video enhancement.",
+            compare_rtx
+        ),
+        toggle!(
+            "Preview filter",
+            "Include your selected filter and FSR 1 sharpening.",
+            compare_filter
+        ),
+    ],
 ];
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::ValueEnum;
+    #[test]
+    fn comparison_defaults_and_saved_choices() -> Result<()> {
+        let mut settings: Settings = serde_json::from_str("{}")?;
+        assert_eq!(settings.compare_side, OriginalSide::Left);
+        assert_eq!(settings.compare_divider, 50);
+        let fields = PAGES[COMPARE];
+        assert!(fields[2..].iter().all(|f| (f.read)(&settings) == "1"));
+        for (f, value) in fields.iter().zip(["3", "35", "0", "1", "0", "0"]) {
+            (f.write)(&mut settings, value)?;
+        }
+        let restored: Settings = serde_json::from_str(&serde_json::to_string(&settings)?)?;
+        assert_eq!(restored.compare_side, OriginalSide::Bottom);
+        assert_eq!(restored.compare_divider, 35);
+        assert!(
+            !restored.compare_fg
+                && restored.compare_neural
+                && !restored.compare_rtx
+                && !restored.compare_filter
+        );
+        assert!((fields[1].write)(&mut settings, "100").is_err());
+        Ok(())
+    }
+
     #[test]
     fn engine_selector_round_trips_all_saved_engines() -> Result<()> {
         let field = &PAGES[0][1];

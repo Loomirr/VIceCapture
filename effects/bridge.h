@@ -44,6 +44,7 @@ struct Provider {
 struct Bridge {
     UINT width{}, height{};
     HWND parent{};
+    D3D12_BOX referenceBox{};
     fs::path directory, cache, neuralDirectory;
     ComPtr<ID3D11Device5> d11;
     ComPtr<ID3D11DeviceContext4> c11;
@@ -65,7 +66,8 @@ struct Bridge {
     void drain();
     void transition(ID3D12Resource *, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES);
     int frame(ID3D11Texture2D *src, ID3D11Texture2D *mv, ID3D11Texture2D *dst, bool reset,
-              float deltaMs, bool interpolate, bool vsync);
+              float deltaMs, bool interpolate, bool vsync, ID3D11Texture2D *reference = nullptr,
+              const unsigned *rect = nullptr);
     ~Bridge();
 };
 std::unique_ptr<Provider> makeNeural(Bridge &);

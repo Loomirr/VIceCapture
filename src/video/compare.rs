@@ -1,0 +1,445 @@
+use super::*;
+use crate::config::OriginalSide;
+use windows::Win32::UI::WindowsAndMessaging::GetParent;
+
+#[derive(Clone, Copy)]
+pub struct Comparison {
+    pub side: OriginalSide,
+    pub percent: u32,
+}
+
+pub(super) struct References {
+    pub(super) raw: [Texture; 2],
+    sdk_mask: Option<Texture>,
+}
+
+impl Video {
+    pub fn begin_comparison(&mut self) -> Result<()> {
+        let Some(frames) = &self.frames else {
+            return Ok(());
+        };
+        if self.split_shader.is_none() {
+            self.split_shader = Some(unsafe { pixel(&self.device, s!("originalWipe"))? });
+        }
+        let texture = || unsafe {
+            Texture::create(
+                &self.device,
+                frames.mode.width,
+                frames.mode.height,
+                COLOR,
+                true,
+            )
+        };
+        let raw = [texture()?, texture()?];
+        // The upload planes still contain the latest real picture, even on a paused console.
+        if let Some((index, format, options)) = self.last_upload {
+            self.draw_capture(frames, &raw[index], format, options);
+        }
+        self.comparison = Some(References {
+            raw,
+            sdk_mask: None,
+        });
+        Ok(())
+    }
+
+    pub fn end_comparison(&mut self) {
+        self.comparison = None;
+    }
+
+    pub fn restore_capture(&self) {
+        if let (Some(frames), Some((index, format, options))) = (&self.frames, self.last_upload) {
+            self.draw_capture(frames, &frames.anchors[index], format, options);
+        }
+    }
+
+    fn split_pixel(&self, split: Comparison, width: u32, height: u32) -> u32 {
+        let axis = |size: (u32, u32)| {
+            if split.side.horizontal_axis() {
+                size.0
+            } else {
+                size.1
+            }
+        };
+        let length = axis((width, height)).max(2);
+        // Fill window can crop our presentation child symmetrically inside its parent.
+        let child = axis(client_size(self.window)).max(1);
+        let visible = unsafe { GetParent(self.window) }
+            .ok()
+            .map(|p| axis(client_size(p)))
+            .unwrap_or(child)
+            .min(child);
+        let fraction =
+            0.5 + (f64::from(split.percent) / 100. - 0.5) * f64::from(visible) / f64::from(child);
+        ((f64::from(length) * fraction).round() as u32).clamp(1, length - 1)
+    }
+
+    pub(super) fn draw_reference(
+        &self,
+        split: Comparison,
+        index: usize,
+        target: &Option<ID3D11RenderTargetView>,
+        viewport: D3D11_VIEWPORT,
+    ) -> u32 {
+        let width = viewport.Width.round().max(1.) as u32;
+        let height = viewport.Height.round().max(1.) as u32;
+        let cut = self.split_pixel(split, width, height);
+        let frames = self.frames.as_ref().unwrap();
+        let reference = &self.comparison.as_ref().unwrap().raw[index];
+        unsafe {
+            self.set_constants(
+                Mode {
+                    width,
+                    height,
+                    ..frames.mode
+                },
+                cut,
+                split.side as u32,
+            );
+            self.draw(
+                self.split_shader.as_ref().unwrap(),
+                target,
+                std::slice::from_ref(&reference.view),
+                viewport,
+            );
+        }
+        cut
+    }
+
+    pub fn sdk_reference(
+        &mut self,
+        split: Comparison,
+        index: usize,
+    ) -> Result<(ID3D11Texture2D, [u32; 4])> {
+        let frames = self.frames.as_ref().context("Missing comparison frames")?;
+        let (w, h) = (frames.mode.width, frames.mode.height);
+        let references = self
+            .comparison
+            .as_mut()
+            .context("Missing original capture")?;
+        if references.sdk_mask.is_none() {
+            references.sdk_mask =
+                Some(unsafe { Texture::create(&self.device, w, h, COLOR, true)? });
+        }
+        let mask = references.sdk_mask.as_ref().unwrap();
+        let target = mask.target.clone();
+        let tex = mask.raw.clone();
+        unsafe {
+            self.context
+                .ClearRenderTargetView(target.as_ref().unwrap(), &[0.; 4]);
+        }
+        let cut = self
+            .draw_reference(split, index, &target, full_view(w, h))
+            .min(if split.side.horizontal_axis() { w } else { h });
+        let region = match split.side {
+            OriginalSide::Left => [0, 0, cut, h],
+            OriginalSide::Right => [cut, 0, w, h],
+            OriginalSide::Top => [0, 0, w, cut],
+            OriginalSide::Bottom => [0, cut, w, h],
+        };
+        Ok((tex, region))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Playback,
+        config::{Engine, Settings},
+        timing::Stats,
+    };
+    use std::time::{Duration, Instant};
+    use windows::{Win32::UI::WindowsAndMessaging::*, core::w};
+
+    fn hidden_video(test: impl FnOnce(Video) -> Result<()>) -> Result<()> {
+        let adapter = std::env::var("VICE_CAPTURE_TEST_ADAPTER")?;
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1280,
+                720,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = Video::new(hwnd, Some(&adapter)).and_then(test);
+        unsafe { DestroyWindow(hwnd)? };
+        result
+    }
+
+    fn pattern(mode: Mode, step: u8) -> Frame {
+        let mut data = Vec::with_capacity((mode.width * mode.height * 4) as usize);
+        for y in 0..mode.height {
+            for x in 0..mode.width {
+                data.extend_from_slice(&[(x / 8) as u8, (y / 4) as u8, step, 255]);
+            }
+        }
+        Frame::from_pattern(mode, data, u64::from(step))
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly selected hardware adapter"]
+    fn hidden_split_pixels_and_capture_cadence() -> Result<()> {
+        hidden_video(|mut video| {
+            let settings = Settings {
+                width: 640,
+                height: 360,
+                ..Settings::default()
+            };
+            let mode = Mode::pattern(&settings);
+            video.set_mode(mode)?;
+            video.upload(&pattern(mode, 40), 0)?;
+            // Simulate a model that overwrites its input anchor before C is pressed.
+            let paint = |v: &Video, index: usize| unsafe {
+                v.context.ClearRenderTargetView(
+                    v.frames.as_ref().unwrap().anchors[index]
+                        .target
+                        .as_ref()
+                        .unwrap(),
+                    &[0., 1., 0., 1.],
+                )
+            };
+            paint(&video, 0);
+            video.begin_comparison()?;
+            video.upload(&pattern(mode, 80), 1)?;
+            paint(&video, 1);
+            unsafe {
+                video.context.ClearRenderTargetView(
+                    video
+                        .frames
+                        .as_ref()
+                        .unwrap()
+                        .generated
+                        .target
+                        .as_ref()
+                        .unwrap(),
+                    &[0., 0., 1., 1.],
+                );
+            }
+            video.enhancement_texture(960, 540)?;
+            let rgba = [240u8, 8, 16, 255].repeat(960 * 540);
+            unsafe {
+                video.context.UpdateSubresource(
+                    video.rtx_textures().unwrap()[1],
+                    0,
+                    None,
+                    rgba.as_ptr().cast(),
+                    960 * 4,
+                    0,
+                );
+            }
+            for (side, percent) in [
+                (OriginalSide::Left, 50),
+                (OriginalSide::Right, 30),
+                (OriginalSide::Top, 70),
+                (OriginalSide::Bottom, 50),
+            ] {
+                let split = Comparison { side, percent };
+                let (mask, region) = video.sdk_reference(split, 1)?;
+                let pixels = readback(&video, &mask)?;
+                for (x, y) in [(80, 45), (560, 45), (80, 315), (560, 315)] {
+                    let offset = ((y * mode.width + x) * 4) as usize;
+                    let inside = x >= region[0] && x < region[2] && y >= region[1] && y < region[3];
+                    assert_eq!(pixels[offset + 3], if inside { 255 } else { 0 });
+                    if inside {
+                        assert_eq!(pixels[offset], 80);
+                    }
+                }
+                for (image, rtx, scale, step, fx) in [
+                    (Image::Generated, false, Scale::Linear, 40, [0, 0, 255]),
+                    (Image::Anchor(1), false, Scale::Sharp, 80, [0, 255, 0]),
+                    (Image::Generated, true, Scale::Fsr1, 40, [240, 8, 16]),
+                ] {
+                    video.render(Some(image), rtx, scale, 75, Some(split))?;
+                    let back = unsafe { video.swap_chain.GetBuffer::<ID3D11Texture2D>(0)? };
+                    let bytes = readback(&video, &back)?;
+                    for (x, y) in [(160, 90), (1120, 90), (160, 630), (1120, 630)] {
+                        let start = (y * 1280 + x) * 4;
+                        let raw = match side {
+                            OriginalSide::Left => x < 640,
+                            OriginalSide::Right => x >= 384,
+                            OriginalSide::Top => y < 504,
+                            OriginalSide::Bottom => y >= 360,
+                        };
+                        let expected = if raw {
+                            [step, (y / 8) as u8, (x / 16) as u8]
+                        } else {
+                            fx
+                        };
+                        for (a, b) in bytes[start..start + 3].iter().zip(expected) {
+                            assert!(
+                                a.abs_diff(b) <= 1,
+                                "wrong pixel at {x},{y} on {side:?}: {:?} expected {expected:?}",
+                                &bytes[start..start + 3]
+                            );
+                        }
+                    }
+                }
+            }
+            video.end_comparison();
+            assert!(video.comparison.is_none());
+            video.render(Some(Image::Anchor(1)), false, Scale::Linear, 0, None)?;
+            let back = unsafe { video.swap_chain.GetBuffer::<ID3D11Texture2D>(0)? };
+            assert_eq!(&readback(&video, &back)?[..3], &[0, 255, 0]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires the local NVIDIA VFG, RTX Video and DLSS 5 runtimes"]
+    fn hidden_split_nvidia_stack_and_effect_switches() -> Result<()> {
+        hidden_video(|video| {
+            let mut playback = Playback::new(video);
+            let mut settings = Settings {
+                width: 1280,
+                height: 720,
+                fps: 30.,
+                vsync: false,
+                framegen: true,
+                engine: Engine::Nvidia,
+                neural: true,
+                rtx: true,
+                rtx_height: 1080,
+                ..Settings::default()
+            };
+            let mode = Mode::pattern(&settings);
+            playback.set_mode(mode, &settings)?;
+            assert!(
+                matches!(playback.generation, crate::Generation::Nvidia(_)),
+                "{:?}",
+                playback.fg_error
+            );
+            assert!(playback.neural.is_some(), "{}", playback.neural_status);
+            let timeout = Instant::now() + Duration::from_secs(20);
+            while playback.rtx_loading.is_some() && Instant::now() < timeout {
+                playback.finish_rtx_load();
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            assert!(playback.rtx.is_some(), "{}", playback.rtx_status);
+            let mut metrics = Stats::new(false);
+            let f = pattern(mode, 45);
+            playback.accept(&f, &settings, &mut metrics)?;
+            playback.set_compare(true, &settings)?;
+            let mut f = pattern(mode, 90);
+            f.timestamp = 333333;
+            // Give synthetic inference a generous deadline, independent of desktop load.
+            f.received = Instant::now() + Duration::from_millis(300);
+            playback.accept(&f, &settings, &mut metrics)?;
+            assert!(
+                metrics.generated > 0,
+                "NVIDIA VFG did not submit a generated comparison frame"
+            );
+            assert!(
+                playback.rtx_status.starts_with("RTX 1080p"),
+                "{}",
+                playback.rtx_status
+            );
+            playback.set_compare(false, &settings)?;
+            settings.compare_neural = false;
+            settings.compare_fg = false;
+            settings.compare_rtx = false;
+            settings.compare_filter = false;
+            playback.set_compare(true, &settings)?;
+            let f = pattern(mode, 125);
+            let generated = metrics.generated;
+            playback.accept(&f, &settings, &mut metrics)?;
+            assert!(playback.scheduled.is_none());
+            assert_eq!(metrics.generated, generated);
+            let pixels = |p: &Playback| {
+                let image = &p.video.frames.as_ref().unwrap().anchors[p.previous.unwrap().index];
+                readback(&p.video, &image.raw)
+            };
+            let original = pixels(&playback)?;
+            assert_eq!(&original[..4], &[125, 0, 0, 255]);
+            assert!(!playback.rtx_visible(&settings));
+            playback.set_compare(false, &settings)?;
+            let restored = pixels(&playback)?;
+            assert!(original != restored, "restoring DLSS 5 on a still capture");
+            assert!(playback.rtx_visible(&settings) && playback.interpolating(&settings));
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires the optional DLSS and FSR 3.1 frame generation pack"]
+    fn hidden_split_offscreen_framegen_engines() -> Result<()> {
+        for engine in [Engine::OpticalFlow, Engine::Dlss, Engine::Fsr31] {
+            hidden_video(|video| {
+                let settings = Settings {
+                    width: 1280,
+                    height: 720,
+                    fps: 30.,
+                    vsync: false,
+                    framegen: true,
+                    engine,
+                    ..Settings::default()
+                };
+                let mode = Mode::pattern(&settings);
+                let mut playback = Playback::new(video);
+                playback.set_mode(mode, &settings)?;
+                assert!(playback.fg_error.is_none(), "{:?}", playback.fg_error);
+                let mut metrics = Stats::new(false);
+                playback.accept(&pattern(mode, 25), &settings, &mut metrics)?;
+                playback.set_compare(true, &settings)?;
+                let mut f = pattern(mode, 75);
+                f.timestamp = 333333;
+                f.received = Instant::now() + Duration::from_millis(400);
+                playback.accept(&f, &settings, &mut metrics)?;
+                assert!(metrics.generated > 0, "{engine:?}: {:?}", playback.fg_error);
+                playback.set_compare(false, &settings)
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the local XeSS-FG pack and an explicitly selected hardware adapter"]
+    fn hidden_xess_split_present_and_release() -> Result<()> {
+        hidden_video(|video| {
+            let mut playback = Playback::new(video);
+            let settings = Settings {
+                width: 1280,
+                height: 720,
+                fps: 30.,
+                vsync: false,
+                framegen: true,
+                engine: Engine::Xess,
+                ..Settings::default()
+            };
+            let mode = Mode::pattern(&settings);
+            playback.set_mode(mode, &settings)?;
+            assert!(playback.owns_presentation(), "{:?}", playback.fg_error);
+            let mut metrics = Stats::new(false);
+            let start = Instant::now();
+            let mut before_split = 0;
+            for i in 1..=6 {
+                if i == 3 {
+                    before_split = metrics.generated;
+                }
+                if i == 3 || i == 6 {
+                    playback.set_compare(i == 3, &settings)?;
+                }
+                let mut f = pattern(mode, i * 20);
+                f.timestamp = i64::from(i) * 333333;
+                f.received = start + Duration::from_millis(33 * u64::from(i));
+                playback.accept(&f, &settings, &mut metrics)?;
+                assert!(playback.owns_presentation(), "{:?}", playback.fg_error);
+                if i == 5 {
+                    assert!(
+                        metrics.generated > before_split,
+                        "XeSS did not generate while comparing"
+                    );
+                }
+            }
+            assert!(!playback.compare);
+            Ok(())
+        })
+    }
+}

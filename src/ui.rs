@@ -89,6 +89,7 @@ pub struct View {
     pub rtx: bool,
     pub rtx_loading: bool,
     pub comparing: bool,
+    pub compare_side: crate::config::OriginalSide,
     pub profile: Option<usize>,
     pub muted: bool,
     pub volume: u32,
@@ -119,6 +120,7 @@ impl View {
             rtx: false,
             rtx_loading: false,
             comparing: false,
+            compare_side: settings.compare_side,
             profile: crate::profiles::active(settings),
             muted: false,
             volume: settings.volume,
@@ -1189,8 +1191,18 @@ fn draw_toolbar(canvas: &Canvas, view: &View) {
     );
     canvas.text(
         canvas.rect(22, 29, 146, 50),
-        &view.signal,
-        if view.warning { PINK } else { MUTED },
+        if view.comparing {
+            view.compare_side.label()
+        } else {
+            &view.signal
+        },
+        if view.comparing {
+            BLUE
+        } else if view.warning {
+            PINK
+        } else {
+            MUTED
+        },
         12,
         500,
         false,
@@ -1210,13 +1222,7 @@ fn draw_toolbar(canvas: &Canvas, view: &View) {
         (
             308,
             363,
-            if view.comparing {
-                "Original"
-            } else if view.rtx_loading {
-                "RTX …"
-            } else {
-                "RTX"
-            },
+            if view.rtx_loading { "RTX …" } else { "RTX" },
             view.rtx,
             true,
         ),

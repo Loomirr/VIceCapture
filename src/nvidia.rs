@@ -404,6 +404,10 @@ impl Vfg {
         Ok(effect)
     }
 
+    pub fn reset_inputs(&mut self) {
+        self.copied = None;
+    }
+
     pub fn generate(
         &mut self,
         previous: (usize, u64),

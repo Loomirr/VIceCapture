@@ -37,7 +37,7 @@ struct Xe final : Provider {
     HWND child{};
     RECT bounds{};
     uint32_t id{};
-    bool enabled{}, warmup{};
+    bool enabled{}, warmup{}, composing{};
     Xe(Bridge &b) : ll(b.directory / L"libxell.dll"), fg(b.directory / L"libxess_fg.dll") {}
     void resize(Bridge &b) {
         RECT r{};
@@ -83,7 +83,7 @@ struct Xe final : Provider {
         desc.Scaling = DXGI_SCALING_STRETCH;
         xefg_swapchain_d3d12_init_params_t p{};
         p.maxInterpolatedFrames = 1;
-        p.uiMode = XEFG_SWAPCHAIN_UI_MODE_NONE;
+        p.uiMode = XEFG_SWAPCHAIN_UI_MODE_AUTO;
         p.initFlags = XEFG_SWAPCHAIN_INIT_FLAG_HIGH_RES_MV;
         intelCheck(xefgSwapChainD3D12InitFromSwapChainDesc(context, child, &desc, nullptr,
                                                            b.queue.Get(), factory.Get(), &p),
@@ -110,6 +110,14 @@ struct Xe final : Provider {
     void record(Bridge &b, bool reset, float ms) override {
         resize(b);
         ++id;
+        const bool split = b.referenceBox.back != 0;
+        if (split != composing) {
+            intelCheck(xefgSwapChainSetUiCompositionState(context,
+                split ? XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED : XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_DISABLED),
+                "Set XeSS comparison composition");
+            composing = split;
+            reset = true;
+        }
         warmup = b.interpolate && !enabled;
         if (enabled != b.interpolate) {
             intelCheck(xefgSwapChainSetEnabled(context, b.interpolate), "Enable XeSS-FG");
@@ -145,11 +153,28 @@ struct Xe final : Provider {
         };
         tag(XEFG_SWAPCHAIN_RES_DEPTH, b.depth.gpu.Get());
         tag(XEFG_SWAPCHAIN_RES_MOTION_VECTOR, b.motion.gpu.Get());
+        if (composing) {
+            // The source half is an opaque UI layer at capture cadence. Interpolation sees
+            // the whole processed scene, with no discontinuity at the comparison boundary.
+            tag(XEFG_SWAPCHAIN_RES_HUDLESS_COLOR, b.color.gpu.Get());
+            tag(XEFG_SWAPCHAIN_RES_UI, b.output.gpu.Get());
+        }
         ComPtr<ID3D12Resource> back;
         check(swap->GetBuffer(swap->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back)),
               "XeSS back buffer");
         b.transition(back.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
         b.list->CopyResource(back.Get(), b.color.gpu.Get());
+        if (composing) {
+            D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+            dst.pResource = back.Get();
+            src.pResource = b.output.gpu.Get();
+            dst.Type = src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            b.transition(src.pResource,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            b.list->CopyTextureRegion(&dst, b.referenceBox.left, b.referenceBox.top, 0, &src,
+                                      &b.referenceBox);
+            b.transition(src.pResource, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                         D3D12_RESOURCE_STATE_COMMON);
+        }
         b.transition(back.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
         intelCheck(xefgSwapChainSetPresentId(context, id), "Set XeSS present ID");
     }

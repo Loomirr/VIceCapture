@@ -77,6 +77,16 @@ float4 neuralBlend(Vertex vertex) : SV_Target {
     return float4(saturate(original + (enhanced - input) * (options / 100.0)), 1);
 }
 
+// Both sides use the same full-picture UV. Keep the divider inside the raw side.
+float4 originalWipe(Vertex vertex) : SV_Target {
+    bool vertical = options < 2;
+    uint axis = vertical ? uint(vertex.uv.x * size.x) : uint(vertex.uv.y * size.y);
+    bool first = (options & 1) == 0;
+    if ((axis < inputFormat) != first) discard;
+    if (axis == (first ? inputFormat - 1 : inputFormat)) return float4(0.61,0.84,1,1);
+    return float4(image0.SampleLevel(smoothSampler,vertex.uv,0).rgb,1);
+}
+
 float lumaAt(float3 rgb) {
     return dot(rgb, float3(0.2126, 0.7152, 0.0722));
 }

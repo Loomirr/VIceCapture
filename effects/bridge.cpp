@@ -126,7 +126,15 @@ void Bridge::transition(ID3D12Resource *res, D3D12_RESOURCE_STATES from, D3D12_R
     list->ResourceBarrier(1, &b);
 }
 int Bridge::frame(ID3D11Texture2D *src, ID3D11Texture2D *mv, ID3D11Texture2D *dst, bool reset,
-                  float deltaMs, bool interpolate, bool vsync) {
+                  float deltaMs, bool interpolate, bool vsync, ID3D11Texture2D *reference, const unsigned *rect) {
+    referenceBox = {};
+    if (reference) {
+        if (!intel || !rect || rect[0] >= rect[2] || rect[1] >= rect[3] || rect[2] > width ||
+            rect[3] > height)
+            throw std::runtime_error("Invalid XeSS comparison region");
+        referenceBox = {rect[0], rect[1], 0, rect[2], rect[3], 1};
+        c11->CopyResource(output.video.Get(), reference);
+    }
     c11->CopyResource(color.video.Get(), src);
     c11->CopyResource(motion.video.Get(), mv);
     auto value = ++ticket;
@@ -185,6 +193,16 @@ extern "C" __declspec(dllexport) int vice_frame_v1(Bridge *b, ID3D11Texture2D *s
         return b->frame(src, mv, dst, reset, deltaMs, interpolate, vsync);
     } catch (const std::exception &e) {
         std::snprintf(err, cap, "%s", e.what());
+        return -1;
+    }
+}
+extern "C" __declspec(dllexport) int vice_xess_compare_v1(Bridge *b, ID3D11Texture2D *color,
+    ID3D11Texture2D *motion, ID3D11Texture2D *reference, const unsigned *rect,
+    bool reset, float ms, bool interpolate, bool vsync, char *error, unsigned capacity) noexcept {
+    try {
+        return b->frame(color, motion, nullptr, reset, ms, interpolate, vsync, reference, rect);
+    } catch (const std::exception &e) {
+        std::snprintf(error, capacity, "%s", e.what());
         return -1;
     }
 }

@@ -24,7 +24,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use capture::{Frame, Inbox, Mode, Update};
 use clap::Parser;
-use config::{Args, Cadence, Engine, Overlay, Quality, Settings};
+use config::{Args, Cadence, Engine, Overlay, Quality, Scale, Settings};
 use platform::{Com, Timer};
 use timing::Input;
 use ui::{Command, Ui};
@@ -254,6 +254,8 @@ struct Playback {
     neural: Option<video::neural::NeuralPicture>,
     neural_status: String,
     compare: bool,
+    redraw_xess_compare: bool,
+    neural_input: Option<(Signature, Instant)>,
     trial: trial::Trial,
     rtx_request: Option<RtxConfig>,
     rtx_loading: Option<RtxLoad>,
@@ -284,13 +286,34 @@ impl Playback {
             neural: None,
             neural_status: String::new(),
             compare: false,
+            redraw_xess_compare: false,
+            neural_input: None,
             trial: Default::default(),
             rtx_request: None,
             rtx_loading: None,
         }
     }
 
+    fn interpolating(&self, settings: &Settings) -> bool {
+        !matches!(self.generation, Generation::Off) && (!self.compare || settings.compare_fg)
+    }
+
+    fn rtx_visible(&self, settings: &Settings) -> bool {
+        self.rtx.is_some() && (!self.compare || settings.compare_rtx)
+    }
+
+    fn preview_filter(&self, settings: &Settings) -> Scale {
+        if self.compare && !settings.compare_filter {
+            Scale::Linear
+        } else {
+            settings.scale
+        }
+    }
+
     fn generation_status(&self, settings: &Settings) -> String {
+        if self.compare && !settings.compare_fg {
+            return "Frame generation off in split view".into();
+        }
         match &self.generation {
             Generation::Nvidia(vfg) if vfg.quality != settings.quality => {
                 format!("VFG {:?} · auto from {:?}", vfg.quality, settings.quality)
@@ -308,6 +331,9 @@ impl Playback {
         self.scheduled = None;
         self.last_image = None;
         self.video.set_mode(mode)?;
+        if self.compare {
+            self.video.begin_comparison()?;
+        }
         self.mode = Some(mode);
         self.configure_generation(settings);
         self.configure_neural(settings);
@@ -317,6 +343,7 @@ impl Playback {
 
     fn configure_neural(&mut self, settings: &Settings) {
         self.neural = None;
+        self.neural_input = None;
         self.neural_status.clear();
         self.previous = None;
         self.scheduled = None;
@@ -580,6 +607,68 @@ impl Playback {
         true
     }
 
+    fn comparison(&self, settings: &Settings) -> Option<video::Comparison> {
+        self.compare.then_some(video::Comparison {
+            side: settings.compare_side,
+            percent: settings.compare_divider,
+        })
+    }
+
+    fn set_compare(&mut self, held: bool, settings: &Settings) -> Result<()> {
+        if held == self.compare {
+            return Ok(());
+        }
+        if held {
+            if self.mode.is_none() {
+                return Ok(());
+            }
+            if let Generation::Vendor(v) = &self.generation
+                && v.engine == Engine::Xess
+                && !v.can_compare()
+            {
+                bail!("Update the optional effects pack for XeSS split view");
+            }
+            self.video.begin_comparison()?;
+        }
+        self.compare = held;
+        self.redraw_xess_compare = self.owns_presentation();
+        // Start the wipe on a known original. Keep the model and its pacing budget warm
+        // when both sides use the existing processing history.
+        self.scheduled = None;
+        let change_anchors = !settings.compare_neural && self.neural.is_some();
+        if change_anchors || !settings.compare_fg {
+            self.reset_pacing();
+            if let Generation::Nvidia(v) = &mut self.generation {
+                v.reset_inputs();
+            }
+        }
+        let latest = self.previous.map(|anchor| Image::Anchor(anchor.index));
+        self.last_enhanced &= self.last_image == latest && !change_anchors && settings.compare_rtx;
+        self.last_image = latest;
+        // Rebuild the most recent still immediately when changing the pre-FG branch.
+        if change_anchors && let Some(anchor) = self.previous {
+            self.video.restore_capture();
+            if !held
+                && let Some((sig, time)) = self.neural_input
+                && let Some(picture) = &mut self.neural
+                && let Err(error) = picture.apply(
+                    &self.video,
+                    anchor.index,
+                    settings.neural_strength,
+                    sig,
+                    time,
+                )
+            {
+                self.neural = None;
+                self.neural_status = format!("DLSS 5 interrupted · {error:#}");
+            }
+        }
+        if !held {
+            self.video.end_comparison();
+        }
+        Ok(())
+    }
+
     fn present(
         &mut self,
         image: Option<Image>,
@@ -589,7 +678,7 @@ impl Playback {
     ) -> Result<bool> {
         let mut rtx_time = None;
         let mut enhanced = false;
-        if !self.compare
+        if (!self.compare || settings.compare_rtx)
             && !self.trial.bypass()
             && let (Some(effect), Some(image)) = (&mut self.rtx, image)
         {
@@ -614,9 +703,10 @@ impl Playback {
         let submitted = self.video.present(
             image,
             enhanced,
-            settings.scale,
+            self.preview_filter(settings),
             settings.fsr_sharpness,
             settings.vsync,
+            self.comparison(settings),
         )?;
         if submitted {
             self.last_image = image;
@@ -738,15 +828,30 @@ impl Playback {
         settings: &Settings,
         metrics: &mut timing::Stats,
         options: experimental::Dispatch,
+        redraw: bool,
     ) -> Result<bool> {
+        self.redraw_xess_compare = false;
+        let mask = self
+            .comparison(settings)
+            .map(|split| self.video.sdk_reference(split, anchor.index))
+            .transpose()?;
         let Generation::Vendor(v) = &mut self.generation else {
             unreachable!()
         };
-        match v.present(&self.video, previous, anchor, settings.quality, options) {
+        match v.present(
+            &self.video,
+            previous,
+            anchor,
+            settings.quality,
+            options,
+            mask.as_ref(),
+        ) {
             Ok(count) => {
                 if count > 0 {
-                    metrics.submit(anchor.input, false, None);
-                    metrics.sdk_outputs(count - 1);
+                    if !redraw {
+                        metrics.submit(anchor.input, false, None);
+                        metrics.sdk_outputs(count - 1);
+                    }
                     self.last_image = Some(Image::Anchor(anchor.index));
                 }
                 Ok(count > 0)
@@ -759,7 +864,7 @@ impl Playback {
                 self.video.clear_guidance();
                 self.present(
                     Some(Image::Anchor(anchor.index)),
-                    Some(anchor.input),
+                    (!redraw).then_some(anchor.input),
                     settings,
                     metrics,
                 )
@@ -792,8 +897,8 @@ impl Playback {
         let dedup = settings.cadence == Cadence::Deduplicate || settings.target_fps.fps().is_some();
         let mut cut = false;
         let mut sampled = frame.signature;
-        if !matches!(self.generation, Generation::Off)
-            && (dedup || (settings.engine.experimental() && settings.fg_scene_detection))
+        let interpolate = self.interpolating(settings);
+        if interpolate && (dedup || (settings.engine.experimental() && settings.fg_scene_detection))
         {
             let signature = match sampled {
                 Some(s) => s,
@@ -829,6 +934,10 @@ impl Playback {
             let result = sampled
                 .map_or_else(|| Video::signature(frame), Ok)
                 .and_then(|sig| {
+                    self.neural_input = Some((sig, frame.received));
+                    if self.compare && !settings.compare_neural {
+                        return Ok(());
+                    }
                     picture.apply(
                         &self.video,
                         anchor.index,
@@ -847,7 +956,7 @@ impl Playback {
         }
         self.previous = Some(anchor);
         if let Some(previous) = previous
-            && !matches!(self.generation, Generation::Off)
+            && interpolate
         {
             let source_delta = frame.timestamp.saturating_sub(previous.input.source_pts);
             let nominal = frame.mode.period();
@@ -906,6 +1015,7 @@ impl Playback {
                         interpolate: available && !cut,
                         vsync: settings.vsync,
                     },
+                    false,
                 );
             }
             if available && !cut {
@@ -939,6 +1049,7 @@ impl Playback {
                     interpolate: false,
                     vsync: settings.vsync,
                 },
+                false,
             );
         }
         self.present(
@@ -1038,14 +1149,20 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
             ) {
                 playback.cancel_trial(&settings, "Test canceled · playback settings changed");
             }
+            if playback.compare && matches!(command, Command::Settings | Command::Profiles) {
+                playback.set_compare(false, &settings)?;
+                redraw = true;
+            }
             match command {
                 Command::Compare(held) => {
-                    let compare = held
-                        && ui.panel.is_none()
-                        && playback.rtx.is_some()
-                        && !playback.trial.active();
+                    let compare = held && ui.panel.is_none() && !playback.trial.active();
                     if compare != playback.compare {
-                        playback.compare = compare;
+                        if let Err(error) = playback.set_compare(compare, &settings) {
+                            eprintln!("Comparison unavailable · {error:#}");
+                            ui.view(|v| v.signal = format!("{error}"));
+                        } else {
+                            ui.view(|v| v.signal = signal.clone());
+                        }
                         redraw = true;
                         ui.reveal();
                     }
@@ -1080,7 +1197,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                             .trial
                             .stop("Test unavailable · waiting for capture");
                     } else {
-                        playback.compare = false;
+                        playback.set_compare(false, &settings)?;
                         playback.trial.start();
                         if playback.rtx.is_none()
                             && (playback.rtx_loading.is_none() || playback.rtx_request.is_none())
@@ -1267,14 +1384,15 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 audio.set(settings.volume, muted, settings.audio_delay_ms);
             }
             ui.view(|view| {
-                view.framegen = !matches!(playback.generation, Generation::Off);
+                view.framegen = playback.interpolating(&settings);
                 view.xess_presentation = playback.owns_presentation();
-                view.scale = settings.scale;
+                view.scale = playback.preview_filter(&settings);
                 view.volume = settings.volume;
                 view.muted = muted;
                 view.profile = crate::profiles::active(&settings);
                 view.comparing = playback.compare;
-                view.rtx = playback.rtx.is_some() && !playback.compare;
+                view.compare_side = settings.compare_side;
+                view.rtx = playback.rtx_visible(&settings);
                 view.rtx_loading = settings.rtx && playback.rtx_loading.is_some();
                 view.target = settings.target_fps;
                 view.fg_multiplier = if settings.engine.experimental() {
@@ -1302,9 +1420,9 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                         view.source = name;
                         view.signal = signal.clone();
                         view.warning = false;
-                        view.framegen = !matches!(playback.generation, Generation::Off);
+                        view.framegen = playback.interpolating(&settings);
                         view.xess_presentation = playback.owns_presentation();
-                        view.rtx = playback.rtx.is_some();
+                        view.rtx = playback.rtx_visible(&settings);
                         view.rtx_loading = settings.rtx && playback.rtx_loading.is_some();
                     });
                 }
@@ -1321,7 +1439,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
         if playback.finish_rtx_load() {
             redraw = true;
             ui.view(|view| {
-                view.rtx = playback.rtx.is_some();
+                view.rtx = playback.rtx_visible(&settings);
                 view.rtx_loading = settings.rtx && playback.rtx_loading.is_some();
             });
         }
@@ -1395,6 +1513,26 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     }
                 }
             }
+            if !used
+                && redraw
+                && playback.redraw_xess_compare
+                && playback.owns_presentation()
+                && let (Some(anchor), Some(mode)) = (playback.previous, playback.mode)
+            {
+                used = playback.present_xess(
+                    None,
+                    anchor,
+                    &settings,
+                    &mut metrics,
+                    experimental::Dispatch {
+                        reset: true,
+                        delta: mode.period(),
+                        interpolate: false,
+                        vsync: settings.vsync,
+                    },
+                    true,
+                )?;
+            }
             if !used && redraw && playback.scheduled.is_none() && !playback.owns_presentation() {
                 used = playback.present(playback.last_image, None, &settings, &mut metrics)?;
             }
@@ -1434,7 +1572,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     playback.configure_rtx(&settings);
                 }
                 ui.view(|v| {
-                    v.rtx = playback.rtx.is_some();
+                    v.rtx = playback.rtx_visible(&settings);
                     v.rtx_loading = false;
                 });
                 redraw = true;
@@ -1442,7 +1580,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
         }
         if let Some((rates, lag)) = metrics.update(inbox.counts()) {
             ui.view(|v| {
-                v.framegen = !matches!(playback.generation, Generation::Off);
+                v.framegen = playback.interpolating(&settings);
                 v.xess_presentation = playback.owns_presentation();
             });
             update_panel_status(
@@ -1497,15 +1635,14 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     {
                         rows.push(format!("GPU budget · up to {limit}×"));
                     }
-                    if settings.neural {
+                    if playback.compare {
+                        rows.push(format!("Split · {}", settings.compare_side.label()));
+                    }
+                    if settings.neural && (!playback.compare || settings.compare_neural) {
                         rows.push(playback.neural_status.clone());
                     }
-                    if settings.rtx {
-                        rows.push(if playback.compare {
-                            "RTX bypassed · original preview".into()
-                        } else {
-                            playback.rtx_status.clone()
-                        });
+                    if settings.rtx && (!playback.compare || settings.compare_rtx) {
+                        rows.push(playback.rtx_status.clone());
                     }
                 }
                 if needs_sample {

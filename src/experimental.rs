@@ -33,12 +33,26 @@ type CreateV2 = unsafe extern "C" fn(
 ) -> Ptr;
 type Frame =
     unsafe extern "C" fn(Ptr, Ptr, Ptr, Ptr, bool, f32, bool, bool, *mut c_char, u32) -> i32;
+type CompareFrame = unsafe extern "C" fn(
+    Ptr,
+    Ptr,
+    Ptr,
+    Ptr,
+    *const u32,
+    bool,
+    f32,
+    bool,
+    bool,
+    *mut c_char,
+    u32,
+) -> i32;
 type Destroy = unsafe extern "C" fn(Ptr);
 
 pub struct ContextHandle {
     handle: Ptr,
     frame: Frame,
     destroy: Destroy,
+    compare_frame: Option<CompareFrame>,
     _library: Library,
 }
 pub struct Vendor {
@@ -63,10 +77,15 @@ impl ContextHandle {
             .take(3)
             .find(|p| p.file_name().is_some_and(|n| n == "target"))
             .and_then(Path::parent);
-        let folder = std::iter::once(base)
+        let (folder, dll) = std::iter::once(base)
             .chain(workspace)
             .map(|p| p.join("runtime/framegen"))
-            .find(|p| p.join("VIceEffects2.dll").is_file() || p.join("VIceEffects.dll").is_file())
+            .find_map(|dir| {
+                ["VIceEffects3.dll", "VIceEffects2.dll", "VIceEffects.dll"]
+                    .into_iter()
+                    .find(|name| dir.join(name).is_file())
+                    .map(|name| (dir, name))
+            })
             .context("Install the optional effects pack with python effects/build.py")?;
         let explicit = settings
             .neural_runtime_dir
@@ -96,21 +115,21 @@ impl ContextHandle {
         )
         .join("VIce Capture")
         .join("NGX");
-        let modern = folder.join("VIceEffects2.dll").is_file();
+        let modern = dll != "VIceEffects.dll";
         if id == 4 && !modern {
             bail!("Rebuild the optional effects pack for DLSS 5");
         }
         unsafe {
             let library = Library::load_with_flags(
-                folder.join(if modern {
-                    "VIceEffects2.dll"
-                } else {
-                    "VIceEffects.dll"
-                }),
+                folder.join(dll),
                 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
             )
             .context("Load the VIce Capture effects bridge")?;
             let frame = *library.get(b"vice_frame_v1\0")?;
+            let compare_frame = library
+                .get::<CompareFrame>(b"vice_xess_compare_v1\0")
+                .ok()
+                .map(|sym| *sym);
             let destroy = *library.get(b"vice_destroy_v1\0")?;
             let mut err = [0; 512];
             let dir = wide(&folder);
@@ -151,6 +170,7 @@ impl ContextHandle {
                 handle,
                 frame,
                 destroy,
+                compare_frame,
                 _library: library,
             })
         }
@@ -209,6 +229,9 @@ impl Vendor {
     pub fn reset(&mut self) {
         self.last = None;
     }
+    pub fn can_compare(&self) -> bool {
+        self.context.compare_frame.is_some()
+    }
     fn dispatch(
         &mut self,
         video: &Video,
@@ -216,12 +239,39 @@ impl Vendor {
         current: Anchor,
         quality: Quality,
         options: Dispatch,
+        reference: Option<&(ID3D11Texture2D, [u32; 4])>,
     ) -> Result<u32> {
         let motion = video.guidance(previous, current.index, quality)?;
         let tex = video.textures().context("Missing video frames")?;
-        let count = self
-            .context
-            .process(tex[current.index], motion, tex[2], options)?;
+        let count = if let Some((raw, region)) = reference {
+            let compose = self
+                .context
+                .compare_frame
+                .context("Update the effects pack for XeSS comparison")?;
+            let mut err = [0; 512];
+            let result = unsafe {
+                compose(
+                    self.context.handle,
+                    tex[current.index].as_raw(),
+                    motion.as_raw(),
+                    raw.as_raw(),
+                    region.as_ptr(),
+                    options.reset,
+                    options.delta.as_secs_f32() * 1000.,
+                    options.interpolate,
+                    options.vsync,
+                    err.as_mut_ptr(),
+                    err.len() as u32,
+                )
+            };
+            if result < 0 {
+                bail!("{}", message(&err));
+            }
+            result as u32
+        } else {
+            self.context
+                .process(tex[current.index], motion, tex[2], options)?
+        };
         self.last = Some(current.input.sequence);
         Ok(count)
     }
@@ -233,10 +283,17 @@ impl Vendor {
             vsync: false,
         };
         if self.last != Some(pair.previous.input.sequence) {
-            self.dispatch(video, pair.previous.index, pair.previous, quality, opts)?;
+            self.dispatch(
+                video,
+                pair.previous.index,
+                pair.previous,
+                quality,
+                opts,
+                None,
+            )?;
         }
         opts.reset = false;
-        self.dispatch(video, pair.previous.index, pair.anchor, quality, opts)?;
+        self.dispatch(video, pair.previous.index, pair.anchor, quality, opts, None)?;
         Ok(())
     }
     pub fn present(
@@ -246,6 +303,7 @@ impl Vendor {
         anchor: Anchor,
         quality: Quality,
         mut options: Dispatch,
+        reference: Option<&(ID3D11Texture2D, [u32; 4])>,
     ) -> Result<u32> {
         options.reset |= previous.is_none_or(|p| self.last != Some(p.input.sequence));
         self.dispatch(
@@ -254,6 +312,7 @@ impl Vendor {
             anchor,
             quality,
             options,
+            reference,
         )
     }
 }

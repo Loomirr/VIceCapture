@@ -7,4 +7,4 @@ target_include_directories(VIceEffects PRIVATE "${SDK_ROOT}/ngx/include" "${SDK_
 set_property(TARGET VIceEffects PROPERTY MSVC_RUNTIME_LIBRARY MultiThreaded)
 target_link_libraries(VIceEffects PRIVATE d3d11 d3d12 dxgi dxguid user32 shell32 advapi32 version wintrust crypt32 "${SDK_ROOT}/ngx/lib/nvsdk_ngx_s.lib")
 
-set_target_properties(VIceEffects PROPERTIES OUTPUT_NAME VIceEffects2)
+set_target_properties(VIceEffects PROPERTIES OUTPUT_NAME VIceEffects3)
