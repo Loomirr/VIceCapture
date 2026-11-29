@@ -1,5 +1,6 @@
 mod devices;
 mod fields;
+mod hud;
 mod panel;
 use crate::chrome;
 pub use panel::Event as PanelEvent;
@@ -63,6 +64,7 @@ pub enum Command {
     Scale,
     Controls,
     Stats,
+    PlaceHud([f64; 2], u32),
     Settings,
     Panel(PanelEvent),
     Redraw,
@@ -126,6 +128,22 @@ struct Shared {
     view: RefCell<View>,
     commands: RefCell<Vec<Command>>,
     dragging: Cell<bool>,
+    hud_layout: Cell<Option<(hud::Layout, u32)>>,
+    hud_drag: Cell<Option<hud::Drag>>,
+    hud_changed: Cell<bool>,
+}
+
+impl Shared {
+    fn new(settings: &Settings) -> Self {
+        Self {
+            view: RefCell::new(View::new(settings)),
+            commands: RefCell::default(),
+            dragging: Cell::default(),
+            hud_layout: Cell::default(),
+            hud_drag: Cell::default(),
+            hud_changed: Cell::default(),
+        }
+    }
 }
 
 pub struct Ui {
@@ -153,18 +171,14 @@ pub struct Ui {
 impl Ui {
     pub fn new(settings: &Settings, activate: bool) -> Result<Self> {
         let graphics = chrome::Graphics::start()?;
-        let shared = Box::new(Shared {
-            view: RefCell::new(View::new(settings)),
-            commands: RefCell::new(Vec::new()),
-            dragging: Cell::new(false),
-        });
+        let shared = Box::new(Shared::new(settings));
         let data = ptr::from_ref(shared.as_ref()).cast::<c_void>();
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let instance = HINSTANCE(GetModuleHandleW(None)?.0);
             register(instance, MAIN, main_proc)?;
             register(instance, CONTROLS, toolbar_proc)?;
-            register(instance, HUD, hud_proc)?;
+            register(instance, HUD, hud::proc)?;
             register(instance, VIDEO, video_proc)?;
             let window = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
@@ -208,9 +222,9 @@ impl Ui {
                     Some(data),
                 )
             };
-            let popup = |class, flags| {
+            let popup = |class| {
                 CreateWindowExW(
-                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | flags,
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                     class,
                     w!(""),
                     WS_POPUP,
@@ -226,8 +240,8 @@ impl Ui {
             };
             let windows = (|| -> Result<_> {
                 Ok((
-                    popup(CONTROLS, WINDOW_EX_STYLE(0))?,
-                    popup(HUD, WS_EX_TRANSPARENT)?,
+                    popup(CONTROLS)?,
+                    popup(HUD)?,
                     child(VIDEO, true)?,
                     child(CONTROLS, false)?,
                 ))
@@ -312,6 +326,13 @@ impl Ui {
             while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
                 if message.message == WM_QUIT {
                     return false;
+                }
+                if message.message == WM_KEYDOWN
+                    && message.wParam.0 == 0x1b
+                    && self.shared.hud_drag.get().is_some()
+                {
+                    SendMessageW(self.hud, WM_CANCELMODE, None, None);
+                    continue;
                 }
                 if let Some(panel) = &self.panel
                     && (message.hwnd == panel.hwnd || IsChild(panel.hwnd, message.hwnd).as_bool())
@@ -461,6 +482,10 @@ impl Ui {
         }
     }
 
+    pub fn hud_changed(&self) -> bool {
+        self.shared.hud_changed.replace(false)
+    }
+
     pub fn update_popups(&mut self, settings: &Settings, waiting: bool) -> Result<()> {
         unsafe {
             self.hide_delay = Duration::from_millis(settings.overlay_timeout_ms);
@@ -525,6 +550,7 @@ impl Ui {
             };
             position(
                 self.dock,
+                HWND_TOP,
                 dock_bounds,
                 &mut self.dock_rect,
                 &mut self.dock_visible,
@@ -573,59 +599,77 @@ impl Ui {
                 };
             position(
                 self.toolbar,
+                HWND_TOP,
                 bar,
                 &mut self.bar_rect,
                 &mut self.bar_visible,
                 show,
             )?;
-            let top_corner = matches!(settings.stats_corner, Corner::TopLeft | Corner::TopRight);
-            let same_edge = top_corner == (settings.overlay_position == BarPosition::Top);
-            let bar_offset = if show && same_edge {
-                height + 8 * dpi / 96
-            } else {
-                0
+            let layout = hud::Layout {
+                area: RECT {
+                    left: origin.x + video_bounds.left + margin,
+                    top: origin.y + video_bounds.top + margin,
+                    right: origin.x + video_bounds.right - margin,
+                    bottom: origin.y + video_bounds.bottom - margin,
+                },
+                dpi,
+                height: self.shared.view.borrow().hud_height(),
             };
-            let height_units = self.shared.view.borrow().hud_height();
-            let free_w = (video_bounds.right - video_bounds.left - 2 * margin).max(1);
-            let free_h = (video_bounds.bottom - video_bounds.top - 2 * margin - bar_offset).max(1);
-            let factor = (f64::from(dpi) * f64::from(settings.hud_scale_percent) / 9600.0)
-                .min(f64::from(free_w) / f64::from(HUD_WIDTH))
-                .min(f64::from(free_h) / f64::from(height_units));
-            let hw = (f64::from(HUD_WIDTH) * factor).round().max(1.) as i32;
-            let hh = (f64::from(height_units) * factor).round().max(1.) as i32;
-            let x = origin.x
-                + match settings.stats_corner {
-                    Corner::TopLeft | Corner::BottomLeft => video_bounds.left + margin,
-                    _ => video_bounds.right - margin - hw,
-                };
-            let y = origin.y
-                + if top_corner {
-                    video_bounds.top + margin + bar_offset
-                } else {
-                    video_bounds.bottom - margin - bar_offset - hh
-                };
-            let hud = RECT {
-                left: x,
-                top: y,
-                right: x + hw,
-                bottom: y + hh,
-            };
+            if self.shared.hud_drag.get().is_some()
+                && (!owner_active
+                    || !available
+                    || !settings.stats
+                    || self
+                        .shared
+                        .hud_layout
+                        .get()
+                        .is_some_and(|(last, _)| last.area != layout.area || last.dpi != dpi))
+            {
+                SendMessageW(self.hud, WM_CANCELMODE, None, None);
+            }
+            self.shared
+                .hud_layout
+                .set(Some((layout, settings.hud_scale_percent)));
+            let drag = self.shared.hud_drag.get();
+            let preview = drag.and_then(|d| d.preview);
+            let (corner, custom, scale) = preview.map_or(
+                (
+                    settings.stats_corner,
+                    settings.hud_position,
+                    settings.hud_scale_percent,
+                ),
+                |(pos, scale)| (Corner::Custom, pos, scale),
+            );
+            let mut placement = drag.map_or(layout, |d| d.layout);
+            if show && corner != Corner::Custom {
+                let offset = height + 8 * dpi / 96;
+                let top = matches!(corner, Corner::TopLeft | Corner::TopRight);
+                if top && settings.overlay_position == BarPosition::Top {
+                    placement.area.top += offset;
+                }
+                if !top && settings.overlay_position == BarPosition::Bottom {
+                    placement.area.bottom -= offset;
+                }
+            }
+            let hud = placement.rect(corner, custom, scale);
             position(
                 self.hud,
+                if show { self.toolbar } else { HWND_TOP },
                 hud,
                 &mut self.hud_rect,
                 &mut self.hud_visible,
                 available
                     && owner_active
                     && settings.stats
-                    && self.panel.as_ref().is_none_or(|panel| {
-                        let mut p = RECT::default();
-                        let _ = GetWindowRect(panel.hwnd, &mut p);
-                        hud.right <= p.left
-                            || hud.left >= p.right
-                            || hud.bottom <= p.top
-                            || hud.top >= p.bottom
-                    }),
+                    && (self.shared.hud_drag.get().is_some()
+                        || self.panel.as_ref().is_none_or(|panel| {
+                            let mut p = RECT::default();
+                            let _ = GetWindowRect(panel.hwnd, &mut p);
+                            hud.right <= p.left
+                                || hud.left >= p.right
+                                || hud.bottom <= p.top
+                                || hud.top >= p.bottom
+                        })),
             )?;
         }
         Ok(())
@@ -671,6 +715,7 @@ impl Drop for Ui {
 
 unsafe fn position(
     window: HWND,
+    after: HWND,
     rect: RECT,
     previous: &mut RECT,
     visible: &mut bool,
@@ -682,7 +727,7 @@ unsafe fn position(
             let height = rect.bottom - rect.top;
             SetWindowPos(
                 window,
-                Some(HWND_TOP),
+                Some(after),
                 rect.left,
                 rect.top,
                 width,
@@ -905,28 +950,6 @@ unsafe extern "system" fn toolbar_proc(
                 }
                 WM_CAPTURECHANGED => {
                     shared.dragging.set(false);
-                }
-                _ => {}
-            }
-        }
-        DefWindowProcW(window, message, wparam, lparam)
-    }
-}
-
-unsafe extern "system" fn hud_proc(
-    window: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    unsafe {
-        if let Some(shared) = window_data(window, message, lparam) {
-            match message {
-                WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
-                WM_ERASEBKGND => return LRESULT(1),
-                WM_PAINT => {
-                    paint_window(window, |canvas| draw_hud(canvas, &shared.view.borrow()));
-                    return LRESULT(0);
                 }
                 _ => {}
             }
@@ -1225,5 +1248,13 @@ fn draw_hud(canvas: &Canvas, view: &View) {
             600,
             false,
         );
+    }
+    let bottom = canvas.base_height;
+    for n in 0..3 {
+        for i in 0..=n {
+            let x = HUD_WIDTH - 5 - 4 * i;
+            let y = bottom - 5 - 4 * (n - i);
+            chrome::fill(canvas.surface, canvas.rect(x, y, x + 2, y + 2), MUTED);
+        }
     }
 }

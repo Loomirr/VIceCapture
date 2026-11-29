@@ -1079,6 +1079,21 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     ui.reveal();
                 }
                 Command::Stats => settings.stats = !settings.stats,
+                Command::PlaceHud(position, scale) => {
+                    settings.stats_corner = config::Corner::Custom;
+                    settings.hud_position = position;
+                    settings.hud_scale_percent = scale;
+                    if let Some(panel) = &mut ui.panel {
+                        panel.hud_placed(&settings)?;
+                    }
+                    if let Err(error) = config::save_hud(config_path, &settings) {
+                        eprintln!("Saving HUD placement: {error:#}");
+                        if let Some(panel) = &ui.panel {
+                            panel.note(&format!("HUD save failed · {error}"));
+                        }
+                    }
+                    continue;
+                }
                 Command::Settings => {
                     ui.toggle_settings(&settings)?;
                 }
@@ -1410,7 +1425,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 ui.set_stats(rows, settings.hud_timing.then_some(rates));
             }
         }
-        if Instant::now() >= next_overlay {
+        if ui.hud_changed() || Instant::now() >= next_overlay {
             if let Some(panel) = &mut ui.panel {
                 panel.set_catalog(inbox.catalog.get());
             }

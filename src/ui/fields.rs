@@ -4,6 +4,9 @@ use anyhow::{Context, Result, ensure};
 pub const FG_OUTPUT: usize = 2;
 pub const FG_MULTIPLIER: usize = 3;
 pub const FG_CADENCE: usize = 5;
+pub const HUD_PAGE: usize = 4;
+pub const HUD_POSITION: usize = 1;
+pub const HUD_SIZE: usize = 6;
 pub const CAPTURE: usize = 5;
 pub const CAP_MODE: usize = 1;
 pub const CAP_NEAREST: usize = 4;
@@ -342,10 +345,10 @@ pub const PAGES: [&[Field]; 7] = [
             "Press O during playback to toggle the HUD.",
             stats
         ),
-        choices!(
-            "HUD corner", "Anchor within the preview.", stats_corner,
-            ["Top left" => Corner::TopLeft, "Top right" => Corner::TopRight, "Bottom left" => Corner::BottomLeft, "Bottom right" => Corner::BottomRight]
-        ),
+        dropdown(choices!(
+            "HUD position", "Drag the overlay to place it anywhere.", stats_corner,
+            ["Top left" => Corner::TopLeft, "Top right" => Corner::TopRight, "Bottom left" => Corner::BottomLeft, "Bottom right" => Corner::BottomRight, "Custom" => Corner::Custom]
+        )),
         toggle!(
             "Frame timing",
             "Capture, estimated unique and output rates.",
@@ -364,7 +367,7 @@ pub const PAGES: [&[Field]; 7] = [
         ),
         number!(
             "HUD size",
-            "Text and panel scale · 75–150%",
+            "Drag an edge or corner · 75–150%",
             hud_scale_percent,
             |v| (75..=150).contains(&v),
             "Enter a HUD size from 75 to 150%"

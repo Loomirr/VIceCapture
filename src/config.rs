@@ -88,6 +88,7 @@ pub enum Corner {
     TopRight,
     BottomLeft,
     BottomRight,
+    Custom,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
@@ -217,6 +218,7 @@ pub struct Settings {
     pub overlay: Overlay,
     pub stats: bool,
     pub stats_corner: Corner,
+    pub hud_position: [f64; 2],
     pub hud_timing: bool,
     pub hud_cpu: bool,
     pub hud_memory: bool,
@@ -270,6 +272,7 @@ impl Default for Settings {
             overlay: Overlay::Auto,
             stats: false,
             stats_corner: Corner::TopLeft,
+            hud_position: [0.5, 0.5],
             hud_timing: true,
             hud_cpu: true,
             hud_memory: true,
@@ -445,12 +448,7 @@ impl Args {
             Some(path) => path.clone(),
             None => default_config_path(&std::env::current_exe()?)?,
         };
-        let mut settings: Settings = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("Reading {}", path.display()))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Settings::default(),
-            Err(error) => return Err(error).with_context(|| format!("Reading {}", path.display())),
-        };
+        let mut settings = read(&path)?;
         if let Some(size) = &self.size {
             let (width, height) = size
                 .split_once('x')
@@ -600,9 +598,35 @@ impl Args {
             (75..=150).contains(&settings.hud_scale_percent),
             "HUD size must be 75–150%"
         );
+        ensure!(
+            settings
+                .hud_position
+                .iter()
+                .all(|v| (0.0..=1.0).contains(v)),
+            "HUD coordinates must be between 0 and 1"
+        );
         crate::profiles::validate(&settings.profiles)?;
         Ok((path, settings))
     }
+}
+
+fn read(path: &std::path::Path) -> Result<Settings> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).with_context(|| format!("Reading {}", path.display()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(error) => Err(error).with_context(|| format!("Reading {}", path.display())),
+    }
+}
+
+// A drag saves only HUD placement. Other hotkeys and CLI overrides are session settings.
+pub fn save_hud(path: &std::path::Path, settings: &Settings) -> Result<()> {
+    let mut saved = read(path)?;
+    saved.stats_corner = settings.stats_corner;
+    saved.hud_position = settings.hud_position;
+    saved.hud_scale_percent = settings.hud_scale_percent;
+    save(path, &saved)
 }
 
 pub fn save(path: &std::path::Path, settings: &Settings) -> Result<()> {

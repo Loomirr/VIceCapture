@@ -787,6 +787,21 @@ impl Panel {
             ""
         })
     }
+    pub fn hud_placed(&mut self, settings: &Settings) -> Result<()> {
+        use super::fields::{HUD_PAGE, HUD_POSITION, HUD_SIZE};
+        self.capture();
+        for i in [HUD_POSITION, HUD_SIZE] {
+            let value = (PAGES[HUD_PAGE][i].read)(settings);
+            self.baseline[HUD_PAGE][i] = value.clone();
+            self.values[HUD_PAGE][i] = value;
+        }
+        if self.page == HUD_PAGE {
+            self.build_page()?;
+        }
+        self.dirty();
+        Ok(())
+    }
+
     pub fn saved(&mut self, s: &Settings) -> Result<()> {
         self.baseline = PAGES
             .iter()
@@ -1163,11 +1178,7 @@ mod tests {
     #[test]
     fn controls_fit_and_scroll_at_fractional_display_scales() -> Result<()> {
         let settings = Settings::default();
-        let shared = Shared {
-            view: RefCell::new(View::new(&settings)),
-            commands: RefCell::default(),
-            dragging: Cell::new(false),
-        };
+        let shared = Shared::new(&settings);
         let _graphics = chrome::Graphics::start()?;
         unsafe {
             let owner = CreateWindowExW(
