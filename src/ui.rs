@@ -168,6 +168,7 @@ pub struct Ui {
     pub source_size: Option<(u32, u32)>,
     video_clip: HWND,
     picture_rect: RECT,
+    test_output_size: Option<(u32, u32)>,
     pub panel: Option<panel::Panel>,
     _graphics: chrome::Graphics,
     toolbar: HWND,
@@ -198,8 +199,11 @@ impl Ui {
         )
     }
 
-    pub fn background_test(settings: &Settings) -> Result<Self> {
-        Self::create(settings, None)
+    pub fn background_test(settings: &Settings, output: Option<(u32, u32)>) -> Result<Self> {
+        let mut ui = Self::create(settings, None)?;
+        ui.test_output_size = output;
+        ui.update_popups(settings, true)?;
+        Ok(ui)
     }
 
     fn create(settings: &Settings, show: Option<SHOW_WINDOW_CMD>) -> Result<Self> {
@@ -300,6 +304,7 @@ impl Ui {
                 video_clip,
                 source_size: None,
                 picture_rect: RECT::default(),
+                test_output_size: None,
                 panel: None,
                 _graphics: graphics,
                 toolbar,
@@ -612,11 +617,19 @@ impl Ui {
                 self.shared.commands.borrow_mut().push(Command::Redraw);
                 let _ = InvalidateRect(Some(self.window), None, false);
             }
-            let picture = picture_rect(
-                video_bounds,
-                self.source_size,
-                !fullscreen && settings.window_fill,
-            );
+            let picture = match self.test_output_size {
+                Some((w, h)) => RECT {
+                    left: 0,
+                    top: 0,
+                    right: w as i32,
+                    bottom: h as i32,
+                },
+                None => picture_rect(
+                    video_bounds,
+                    self.source_size,
+                    !fullscreen && settings.window_fill,
+                ),
+            };
             if self.picture_rect != picture {
                 SetWindowPos(
                     self.video_window,

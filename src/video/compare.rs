@@ -256,6 +256,7 @@ mod tests {
                     (Image::Generated, false, Scale::Linear, 40, [0, 0, 255]),
                     (Image::Anchor(1), false, Scale::Sharp, 80, [0, 255, 0]),
                     (Image::Generated, true, Scale::Fsr1, 40, [240, 8, 16]),
+                    (Image::Generated, true, Scale::Nis, 40, [240, 8, 16]),
                 ] {
                     video.render(
                         Some(image),
@@ -304,6 +305,174 @@ mod tests {
             )?;
             let back = unsafe { video.swap_chain.GetBuffer::<ID3D11Texture2D>(0)? };
             assert_eq!(&readback(&video, &back)?[..3], &[0, 255, 0]);
+            Ok(())
+        })
+    }
+
+    // Keep the GPU-only measurement out of the live renderer. The timestamp pair
+    // brackets final-picture rendering, including the output blit, without Present.
+    #[test]
+    #[ignore = "requires an explicitly selected hardware adapter"]
+    fn hidden_spatial_filter_gpu_time() -> Result<()> {
+        fn query_value<T: Default>(video: &Video, query: &ID3D11Query) -> Result<T> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut result = T::default();
+            unsafe {
+                loop {
+                    let hr = (video.context.vtable().GetData)(
+                        video.context.as_raw(),
+                        query.as_raw(),
+                        (&raw mut result).cast(),
+                        size_of::<T>() as u32,
+                        D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+                    );
+                    hr.ok()?;
+                    if hr == windows::Win32::Foundation::S_OK {
+                        return Ok(result);
+                    }
+                    anyhow::ensure!(Instant::now() < deadline, "GPU timestamp timed out");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+        hidden_video(|mut video| {
+            unsafe {
+                SetWindowPos(
+                    video.window,
+                    None,
+                    0,
+                    0,
+                    3840,
+                    2160,
+                    SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+                )?;
+            }
+            let mode = Mode::pattern(&Settings {
+                width: 2560,
+                height: 1440,
+                ..Default::default()
+            });
+            video.set_mode(mode)?;
+            video.upload(&pattern(mode, 60), 0)?;
+            let query = |kind| -> Result<ID3D11Query> {
+                let mut q = None;
+                unsafe {
+                    video.device.CreateQuery(
+                        &D3D11_QUERY_DESC {
+                            Query: kind,
+                            MiscFlags: 0,
+                        },
+                        Some(&mut q),
+                    )?;
+                }
+                q.context("Creating GPU timestamp query")
+            };
+            let (frequency, start, stop) = (
+                query(D3D11_QUERY_TIMESTAMP_DISJOINT)?,
+                query(D3D11_QUERY_TIMESTAMP)?,
+                query(D3D11_QUERY_TIMESTAMP)?,
+            );
+            const FRAMES: usize = 16;
+            for scale in [Scale::Fsr1, Scale::Nis, Scale::Nis, Scale::Fsr1] {
+                let draw = |v: &mut Video| {
+                    v.render(Some(Image::Anchor(0)), Picture::Capture, scale, 50, None)
+                };
+                draw(&mut video)?;
+                unsafe {
+                    video.context.Begin(&frequency);
+                    video.context.End(&start);
+                }
+                for _ in 0..FRAMES {
+                    assert!(draw(&mut video)?);
+                }
+                unsafe {
+                    video.context.End(&stop);
+                    video.context.End(&frequency);
+                    video.context.Flush();
+                }
+                let clock: D3D11_QUERY_DATA_TIMESTAMP_DISJOINT = query_value(&video, &frequency)?;
+                anyhow::ensure!(
+                    !clock.Disjoint.as_bool() && clock.Frequency > 0,
+                    "GPU clock changed during filter timing"
+                );
+                let begin: u64 = query_value(&video, &start)?;
+                let end: u64 = query_value(&video, &stop)?;
+                anyhow::ensure!(end > begin, "Invalid GPU timestamps");
+                println!(
+                    "{} · 1440p → 4K · {:.3} ms GPU per frame",
+                    scale.label(),
+                    (end - begin) as f64 * 1000.0 / clock.Frequency as f64 / FRAMES as f64
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly selected hardware adapter"]
+    fn hidden_nis_scales_and_sharpens_edges_across_preview_sizes() -> Result<()> {
+        hidden_video(|mut video| {
+            let mode = Mode::pattern(&Settings {
+                width: 640,
+                height: 360,
+                ..Default::default()
+            });
+            video.set_mode(mode)?;
+            let mut pixels = Vec::new();
+            for y in 0..mode.height {
+                for x in 0..mode.width {
+                    let gray = if x < 32 {
+                        96
+                    } else {
+                        // Soft grating edges exercise NVSharpen. The SDK suppresses ringing on hard steps.
+                        let phase = (x as f32 + 0.25 * y as f32) * std::f32::consts::TAU / 9.0;
+                        (128.0 + 65.0 * phase.sin()).round() as u8
+                    };
+                    pixels.extend_from_slice(&[gray, gray, gray, 255]);
+                }
+            }
+            video.upload(&Frame::from_pattern(mode, pixels, 1), 0)?;
+            for (w, h) in [(960, 540), (640, 360), (480, 270), (1600, 900), (819, 463)] {
+                unsafe {
+                    SetWindowPos(
+                        video.window,
+                        None,
+                        0,
+                        0,
+                        w,
+                        h,
+                        SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+                    )?;
+                }
+                let mut render = |scale, strength| -> Result<Vec<u8>> {
+                    video.render(
+                        Some(Image::Anchor(0)),
+                        Picture::Capture,
+                        scale,
+                        strength,
+                        None,
+                    )?;
+                    let back = unsafe { video.swap_chain.GetBuffer::<ID3D11Texture2D>(0)? };
+                    readback(&video, &back)
+                };
+                let linear = render(Scale::Linear, 0)?;
+                let low = render(Scale::Nis, 0)?;
+                let high = render(Scale::Nis, 100)?;
+                let changes = high
+                    .chunks_exact(4)
+                    .zip(low.chunks_exact(4))
+                    .filter(|(a, b)| a[0].abs_diff(b[0]) >= 2)
+                    .count();
+                assert!(
+                    changes > (w * h / 100) as usize,
+                    "sharpness changed only {changes} edge pixels at {w}×{h}"
+                );
+                let flat = ((h / 2 * w + 4) * 4) as usize;
+                assert!(high[flat].abs_diff(96) <= 1 && high[flat + 3] == 255);
+                if w > 640 {
+                    assert!(low != linear, "upscaling must run at zero sharpness");
+                }
+            }
             Ok(())
         })
     }

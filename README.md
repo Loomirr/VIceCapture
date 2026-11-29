@@ -117,16 +117,37 @@ These are isolated model timings. A separate hidden test sends synthetic capture
 | Feature | Where to find it |
 | --- | --- |
 | RTX Video Super Resolution | Press **R** to toggle. Hold **C** to compare the original capture and processed output. Set model, strength, and output height in **Picture**. **Compare latency** measures RTX off and on using the current feed. |
-| FSR 1 spatial upscaling | Select **Display → Preview filter → FSR 1** and adjust sharpness. It runs on the selected GPU, including GeForce. |
+| Spatial upscaling | In **Display → Preview filter**, choose **AMD FSR 1** or **NVIDIA Image Scaling (NIS)**. Each has its own 0–100% sharpness slider and number box, saved with your quick profiles. Press **S** to cycle filters or hold **C** to compare the processed image with the original. |
 | Frame generation tuning | Choose the engine, quality, duplicate sensitivity, inference budget, and NVIDIA scene-cut detection in **Frame gen**. |
 | Quick profiles | Press **P** to create a named preset from your current picture and frame generation settings. Use, update, rename, delete, or reorder saved profiles here. **1–9** recall the first nine in list order. |
 | Audio and overlay | Drag the volume slider or click its number and type a level. **M** mutes. **↑ / ↓** use the step you set under **Controls**. Set audio delay under **Display**. **HUD** selects timing, CPU, RAM, GPU load, and VRAM. |
 
-Percentage settings have a slider and a number box. For an exact RTX strength, DLSS 5 blend, FSR 1 sharpness, or compare position, type the value and choose **Apply & save**.
+Percentage settings have a slider and a number box. For an exact RTX strength, DLSS 5 blend, filter sharpness, or compare position, type the value and choose **Apply & save**.
+
+NIS runs on the final picture, including generated frames. It uses NVIDIA’s spatial upscaler up to 2× per dimension and the display’s linear filter for any remaining enlargement. At native size it uses NVIDIA’s sharpening pass. With a smaller window, it shrinks the picture first. NIS defaults to 50% sharpness and works independently of RTX Video Super Resolution. XeSS-FG uses its own presentation path. [NVIDIA Image Scaling SDK 1.0.3](https://github.com/NVIDIAGameWorks/NVIDIAImageScaling/tree/35e13ba316c98eeecf16f37eae70ce88019911f6) · [NIS license](third_party/nis/licence.txt)
 
 NVIDIA VFG and RTX Video Super Resolution require a compatible Maxine Video Effects runtime installed separately. Set `sdk_dir` in the settings file or pass `--sdk-dir`. Use `rtx_sdk_dir` if your VSR runtime lives elsewhere. FSR 1 and the built-in optical-flow engine work without a Maxine installation. [NVIDIA VFG documentation](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html) · [AMD FSR 1 source](https://github.com/GPUOpen-Effects/FidelityFX-FSR/tree/a21ffb8f6c13233ba336352bdff293894c706575) · [FSR license](third_party/fsr1/license.txt)
 
 **Settings → HUD** shows the GPU driving the preview. To require a specific adapter, set `render_adapter` to its full name, such as `NVIDIA GeForce RTX 5070 Ti`. The app reads `settings.local.json` beside the EXE, or at the repository root for a standard source build. With no local file it uses `%LOCALAPPDATA%\ViceCapture\settings.json`. An explicit `--config` takes precedence.
+
+## NIS and FSR 1 at 3× on the RTX 5070 Ti
+
+The hidden benchmark fed a moving 30 FPS pattern to NVIDIA VFG and rendered a 3840×2160 preview. Both filters used 50% sharpness. V-Sync and VFG frame-rate priority were on. Each row combines two 18-second runs with the first four seconds removed. The live player shared the GPU. Latency measures original-frame receipt to the return from Present.
+
+| Capture and effects | Preview filter | Output FPS | Latency p95 |
+| --- | --- | ---: | ---: |
+| 1440p30 with frame generation | FSR 1 | 88.1 | 23.0 ms |
+| 1440p30 with frame generation | NIS | 87.1 | 22.8 ms |
+| 4K30 with DLSS 5 at 1080p and RTX Streaming Medium at 1440p | FSR 1 | 85.8 | 29.1 ms |
+| 4K30 with DLSS 5 at 1080p and RTX Streaming Medium at 1440p | NIS | 83.6 | 30.3 ms |
+
+A separate D3D11 timestamp test timed just the filter and final blit at 1440p → 4K. NIS took 0.23–0.26 ms per frame and FSR 1 took 0.24–0.38 ms across four batches each. With frame generation and both enhancements running, FSR 1 delivered the higher average output rate and lower p95 latency in the moving-pattern benchmark above.
+
+To compare filters with your saved effects, run the same command once with `--scale fsr1` and once with `--scale nis`. The hidden output size makes the comparison independent of the desktop and window size.
+
+```powershell
+& '.\VIce Capture.exe' --background-test --test-pattern --test-output-size 3840x2160 --seconds 18 --size 3840x2160 --fps 30 --framegen --engine nvidia --fg-multiplier 3 --scale nis --nis-sharpness 50 --fsr-sharpness 50 --no-audio --timing-csv nis-run.csv
+```
 
 ## Earlier live measurements
 

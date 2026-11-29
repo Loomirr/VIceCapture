@@ -29,6 +29,8 @@ pub struct Effects {
     scale: Scale,
     #[serde(default = "crate::config::default_fsr_sharpness")]
     fsr_sharpness: u32,
+    #[serde(default = "crate::config::default_nis_sharpness")]
+    nis_sharpness: u32,
     vsync: bool,
 }
 fn default_rate_priority() -> bool {
@@ -57,6 +59,7 @@ impl Effects {
             rtx_height: settings.rtx_height,
             scale: settings.scale,
             fsr_sharpness: settings.fsr_sharpness,
+            nis_sharpness: settings.nis_sharpness,
             vsync: settings.vsync,
         }
     }
@@ -80,6 +83,7 @@ impl Effects {
         settings.rtx_height = self.rtx_height;
         settings.scale = self.scale;
         settings.fsr_sharpness = self.fsr_sharpness;
+        settings.nis_sharpness = self.nis_sharpness;
         settings.vsync = self.vsync;
     }
     fn valid(&self) -> bool {
@@ -87,6 +91,7 @@ impl Effects {
             && (25..=100).contains(&self.fg_budget_percent)
             && (0.0..=8.0).contains(&self.duplicate_threshold)
             && self.fsr_sharpness <= 100
+            && self.nis_sharpness <= 100
             && self.neural_strength <= 100
             && matches!(self.neural_height, 720 | 1080)
             && self.rtx_strength <= 100
@@ -120,6 +125,7 @@ pub fn defaults() -> Vec<Profile> {
         rtx_height: 1440,
         scale: Scale::Linear,
         fsr_sharpness: crate::config::default_fsr_sharpness(),
+        nis_sharpness: crate::config::default_nis_sharpness(),
         vsync: true,
     };
     vec![

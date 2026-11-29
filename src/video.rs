@@ -27,6 +27,7 @@ use crate::{
 };
 
 mod compare;
+mod nis;
 pub use compare::Comparison;
 pub mod neural;
 
@@ -57,11 +58,22 @@ impl Texture {
         format: DXGI_FORMAT,
         target: bool,
     ) -> Result<Self> {
+        let flags = if target {
+            D3D11_BIND_RENDER_TARGET
+        } else {
+            D3D11_BIND_FLAG(0)
+        };
+        unsafe { Self::with_bindings(device, width, height, format, flags) }
+    }
+
+    unsafe fn with_bindings(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        flags: D3D11_BIND_FLAG,
+    ) -> Result<Self> {
         let mut texture = None;
-        let mut flags = D3D11_BIND_SHADER_RESOURCE.0;
-        if target {
-            flags |= D3D11_BIND_RENDER_TARGET.0;
-        }
         let desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
@@ -73,7 +85,7 @@ impl Texture {
                 Quality: 0,
             },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: flags as u32,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | flags.0) as u32,
             ..Default::default()
         };
         unsafe {
@@ -82,7 +94,7 @@ impl Texture {
             let mut view = None;
             device.CreateShaderResourceView(&raw, None, Some(&mut view))?;
             let mut rtv = None;
-            if target {
+            if flags.0 & D3D11_BIND_RENDER_TARGET.0 != 0 {
                 device.CreateRenderTargetView(&raw, None, Some(&mut rtv))?;
             }
             Ok(Self {
@@ -104,6 +116,7 @@ pub struct Video {
     blit: ID3D11PixelShader,
     fsr: Option<(ID3D11PixelShader, ID3D11PixelShader)>,
     fsr_target: Option<(Texture, (u32, u32))>,
+    nis: Option<nis::Nis>,
     convert: ID3D11PixelShader,
     flow: Option<(ID3D11PixelShader, ID3D11PixelShader)>,
     guidance: Option<(ID3D11PixelShader, Texture)>,
@@ -373,6 +386,7 @@ impl Video {
                 blit,
                 fsr: None,
                 fsr_target: None,
+                nis: None,
                 convert,
                 flow: None,
                 guidance: None,
@@ -666,6 +680,10 @@ impl Video {
         })
     }
 
+    pub fn presentation_size(&self) -> (u32, u32) {
+        self.size
+    }
+
     pub fn drawable(&self) -> bool {
         let (width, height) = client_size(self.window);
         width > 0 && height > 0
@@ -759,11 +777,11 @@ impl Video {
         image: Option<Image>,
         picture: Picture<'_>,
         scale: Scale,
-        fsr_sharpness: u32,
+        sharpness: u32,
         vsync: bool,
         compare: Option<Comparison>,
     ) -> Result<bool> {
-        if !self.render(image, picture, scale, fsr_sharpness, compare)? {
+        if !self.render(image, picture, scale, sharpness, compare)? {
             return Ok(false);
         }
         unsafe {
@@ -783,7 +801,7 @@ impl Video {
         image: Option<Image>,
         picture: Picture<'_>,
         scale: Scale,
-        fsr_sharpness: u32,
+        sharpness: u32,
         compare: Option<Comparison>,
     ) -> Result<bool> {
         let size = client_size(self.window);
@@ -800,6 +818,9 @@ impl Video {
                 .context("Swap chain backbuffer is unavailable")?;
             self.context
                 .ClearRenderTargetView(target, &[0.025, 0.018, 0.034, 1.0]);
+            if scale != Scale::Nis {
+                self.nis = None;
+            }
             if let (Some(image), Some(frames)) = (image, &self.frames) {
                 let mut texture_size = frames.mode;
                 let texture = match (picture, image) {
@@ -827,10 +848,15 @@ impl Video {
                     && (output.0 > texture_size.width || output.1 > texture_size.height);
                 let options = match scale {
                     Scale::Nearest => 0,
-                    Scale::Linear | Scale::Fsr1 => 1,
+                    Scale::Linear | Scale::Fsr1 | Scale::Nis => 1,
                     Scale::Sharp => 2,
                 };
-                let (shader, source) = if upscale {
+                let (shader, source) = if scale == Scale::Nis {
+                    self.fsr_target = None;
+                    let texture = texture.clone();
+                    let source = self.nis_image(&texture, texture_size, output, sharpness)?;
+                    (&self.blit, source)
+                } else if upscale {
                     if self.fsr.is_none() {
                         self.fsr = Some((
                             pixel_from(&self.device, FSR_SHADER, s!("upscaleFsr"))?,
@@ -858,13 +884,13 @@ impl Video {
                     );
                     texture_size.width = output.0;
                     texture_size.height = output.1;
-                    let filter = if fsr_sharpness == 0 { &self.blit } else { rcas };
-                    (filter, &scratch.view)
+                    let filter = if sharpness == 0 { &self.blit } else { rcas };
+                    (filter, scratch.view.clone())
                 } else {
                     self.fsr_target = None;
-                    (&self.blit, &texture.view)
+                    (&self.blit, texture.view.clone())
                 };
-                self.set_constants(texture_size, fsr_sharpness, options);
+                self.set_constants(texture_size, sharpness, options);
                 let viewport = D3D11_VIEWPORT {
                     TopLeftX: (w - width) * 0.5,
                     TopLeftY: (h - height) * 0.5,
@@ -876,7 +902,7 @@ impl Video {
                 self.draw(
                     shader,
                     &self.back_buffer,
-                    std::slice::from_ref(source),
+                    std::slice::from_ref(&source),
                     viewport,
                 );
                 if let Some(split) = compare

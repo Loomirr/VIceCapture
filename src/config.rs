@@ -11,6 +11,7 @@ pub enum Scale {
     Linear,
     Sharp,
     Fsr1,
+    Nis,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -44,6 +45,7 @@ impl Scale {
             Self::Linear => "Linear",
             Self::Sharp => "Sharp",
             Self::Fsr1 => "FSR 1",
+            Self::Nis => "NIS",
         }
     }
 
@@ -52,7 +54,8 @@ impl Scale {
             Self::Nearest => Self::Linear,
             Self::Linear => Self::Sharp,
             Self::Sharp => Self::Fsr1,
-            Self::Fsr1 => Self::Nearest,
+            Self::Fsr1 => Self::Nis,
+            Self::Nis => Self::Nearest,
         }
     }
 }
@@ -247,6 +250,7 @@ pub struct Settings {
     pub vsync: bool,
     pub scale: Scale,
     pub fsr_sharpness: u32,
+    pub nis_sharpness: u32,
     pub framegen: bool,
     pub cadence: Cadence,
     pub quality: Quality,
@@ -287,6 +291,10 @@ pub const fn default_neural_height() -> u32 {
     720
 }
 
+pub const fn default_nis_sharpness() -> u32 {
+    50
+}
+
 pub const fn default_fsr_sharpness() -> u32 {
     75
 }
@@ -324,6 +332,7 @@ impl Default for Settings {
             vsync: true,
             scale: Scale::Linear,
             fsr_sharpness: default_fsr_sharpness(),
+            nis_sharpness: default_nis_sharpness(),
             framegen: false,
             cadence: Cadence::Deduplicate,
             quality: Quality::Low,
@@ -377,6 +386,9 @@ pub struct Args {
     /// Run a timed synthetic benchmark with the preview window hidden.
     #[arg(long, requires_all = ["test_pattern", "seconds"], conflicts_with = "fullscreen")]
     pub background_test: bool,
+    /// Exact hidden presentation surface in pixels, independent of desktop size and controls.
+    #[arg(long, requires = "background_test", value_name = "WIDTHxHEIGHT", value_parser = parse_test_output)]
+    pub test_output_size: Option<(u32, u32)>,
     /// Repeat each test image this many times on the simulated capture feed.
     #[arg(long, requires = "test_pattern", value_parser = clap::value_parser!(u32).range(1..=8))]
     pub test_pattern_repeat: Option<u32>,
@@ -421,6 +433,9 @@ pub struct Args {
     /// Sharpen the FSR 1 upscaled image, from 0 (off) to 100.
     #[arg(long, value_parser = clap::value_parser!(u32).range(0..=100))]
     pub fsr_sharpness: Option<u32>,
+    /// NVIDIA Image Scaling sharpness, from 0 to 100.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(0..=100))]
+    pub nis_sharpness: Option<u32>,
     #[arg(long, conflicts_with = "no_framegen")]
     pub framegen: bool,
     #[arg(long)]
@@ -503,6 +518,16 @@ fn default_config_path(exe: &std::path::Path) -> Result<PathBuf> {
     )
 }
 
+fn parse_test_output(text: &str) -> Result<(u32, u32)> {
+    let (width, height) = text.split_once('x').context("Use WIDTHxHEIGHT")?;
+    let size = (width.parse()?, height.parse()?);
+    ensure!(
+        (16..=8192).contains(&size.0) && (16..=4320).contains(&size.1),
+        "Use 16–8192 pixels wide and 16–4320 pixels high"
+    );
+    Ok(size)
+}
+
 impl Args {
     pub fn pattern_repeat(&self) -> Option<u32> {
         self.test_pattern
@@ -552,6 +577,13 @@ impl Args {
         ensure!(
             settings.fsr_sharpness <= 100,
             "FSR sharpness must be 0–100%"
+        );
+        if let Some(sharpness) = self.nis_sharpness {
+            settings.nis_sharpness = sharpness;
+        }
+        ensure!(
+            settings.nis_sharpness <= 100,
+            "NIS sharpness must be 0–100%"
         );
         if let Some(scale) = self.scale {
             settings.scale = scale;

@@ -295,14 +295,21 @@ pub const PAGES: [&[Field]; 8] = [
         ),
     ],
     &[
-        choices!(
+        dropdown(choices!(
             "Preview filter", "Resample the final image for the window.", scale,
-            ["Nearest" => Scale::Nearest, "Linear" => Scale::Linear, "Sharp" => Scale::Sharp, "FSR 1" => Scale::Fsr1]
-        ),
+            ["Nearest" => Scale::Nearest, "Linear" => Scale::Linear, "Sharp" => Scale::Sharp, "AMD FSR 1" => Scale::Fsr1, "NVIDIA Image Scaling (NIS)" => Scale::Nis]
+        )),
         slider!(
             "FSR 1 sharpness",
             "Sharpen the upscaled image · 0 turns sharpening off.",
             fsr_sharpness,
+            0,
+            100
+        ),
+        slider!(
+            "NIS sharpness",
+            "Edge sharpening for NVIDIA Image Scaling.",
+            nis_sharpness,
             0,
             100
         ),
@@ -537,7 +544,7 @@ pub const PAGES: [&[Field]; 8] = [
         ),
         toggle!(
             "Preview filter",
-            "Include your selected filter and FSR 1 sharpening.",
+            "Include your selected filter and its sharpening.",
             compare_filter
         ),
     ],
@@ -566,6 +573,34 @@ mod tests {
                 && !restored.compare_filter
         );
         assert!((fields[1].write)(&mut settings, "100").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn nis_filter_and_its_strength_round_trip_independently_of_fsr() -> Result<()> {
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"scale":"fsr1","fsr_sharpness":31}"#)?;
+        assert_eq!(settings.nis_sharpness, 50);
+        let selector = &PAGES[2][0];
+        let strength = PAGES[2]
+            .iter()
+            .find(|f| f.label == "NIS sharpness")
+            .unwrap();
+        let selected = Settings {
+            scale: Scale::Nis,
+            ..Default::default()
+        };
+        (selector.write)(&mut settings, &(selector.read)(&selected))?;
+        (strength.write)(&mut settings, "87")?;
+        settings.profiles[0].effects = crate::profiles::Effects::capture(&settings);
+        let mut saved: Settings = serde_json::from_str(&serde_json::to_string(&settings)?)?;
+        saved.nis_sharpness = 0;
+        saved.scale = Scale::Linear;
+        assert!(crate::profiles::recall(&mut saved, 0));
+        assert_eq!(
+            (saved.scale, saved.nis_sharpness, saved.fsr_sharpness),
+            (Scale::Nis, 87, 31)
+        );
         Ok(())
     }
 

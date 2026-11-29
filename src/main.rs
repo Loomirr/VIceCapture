@@ -806,7 +806,11 @@ impl Playback {
             image,
             picture,
             self.preview_filter(settings),
-            settings.fsr_sharpness,
+            if settings.scale == Scale::Nis {
+                settings.nis_sharpness
+            } else {
+                settings.fsr_sharpness
+            },
             settings.vsync,
             self.comparison(settings),
         )?;
@@ -1235,7 +1239,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
         .then(capture::Foundation::start)
         .transpose()?;
     let mut ui = if args.background_test {
-        Ui::background_test(&settings)?
+        Ui::background_test(&settings, args.test_output_size)?
     } else {
         Ui::new(&settings, !args.test_pattern || args.seconds.is_none())?
     };
@@ -1844,6 +1848,19 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
         }
     }
     inbox.stop.store(true, Ordering::Relaxed);
+    if let Some(expected) = args.test_output_size {
+        let actual = playback.video.presentation_size();
+        anyhow::ensure!(
+            actual == expected,
+            "Hidden surface is {actual:?}, requested {expected:?}"
+        );
+        println!(
+            "Hidden output: {}×{} · {}",
+            actual.0,
+            actual.1,
+            settings.scale.label()
+        );
+    }
     metrics.finish(args.timing_csv.as_deref())?;
     if args.seconds.is_some() {
         if let Some(error) = playback.fg_error {
