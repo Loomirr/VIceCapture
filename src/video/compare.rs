@@ -223,7 +223,7 @@ mod tests {
                     &[0., 0., 1., 1.],
                 );
             }
-            video.enhancement_texture(960, 540)?;
+            video.enhancement_texture((mode.width, mode.height), (960, 540))?;
             let rgba = [240u8, 8, 16, 255].repeat(960 * 540);
             unsafe {
                 video.context.UpdateSubresource(
@@ -257,7 +257,17 @@ mod tests {
                     (Image::Anchor(1), false, Scale::Sharp, 80, [0, 255, 0]),
                     (Image::Generated, true, Scale::Fsr1, 40, [240, 8, 16]),
                 ] {
-                    video.render(Some(image), rtx, scale, 75, Some(split))?;
+                    video.render(
+                        Some(image),
+                        if rtx {
+                            Picture::Enhanced
+                        } else {
+                            Picture::Capture
+                        },
+                        scale,
+                        75,
+                        Some(split),
+                    )?;
                     let back = unsafe { video.swap_chain.GetBuffer::<ID3D11Texture2D>(0)? };
                     let bytes = readback(&video, &back)?;
                     for (x, y) in [(160, 90), (1120, 90), (160, 630), (1120, 630)] {
@@ -285,7 +295,13 @@ mod tests {
             }
             video.end_comparison();
             assert!(video.comparison.is_none());
-            video.render(Some(Image::Anchor(1)), false, Scale::Linear, 0, None)?;
+            video.render(
+                Some(Image::Anchor(1)),
+                Picture::Capture,
+                Scale::Linear,
+                0,
+                None,
+            )?;
             let back = unsafe { video.swap_chain.GetBuffer::<ID3D11Texture2D>(0)? };
             assert_eq!(&readback(&video, &back)?[..3], &[0, 255, 0]);
             Ok(())
@@ -363,6 +379,99 @@ mod tests {
             let restored = pixels(&playback)?;
             assert!(original != restored, "restoring DLSS 5 on a still capture");
             assert!(playback.rtx_visible(&settings) && playback.interpolating(&settings));
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires the local NVIDIA VFG and RTX Video runtimes"]
+    fn hidden_fixed_3x_enhances_once_per_capture() -> Result<()> {
+        hidden_video(|video| {
+            let mut p = Playback::new(video);
+            let mut s = Settings {
+                width: 1280,
+                height: 720,
+                fps: 30.0,
+                vsync: false,
+                framegen: true,
+                engine: Engine::Nvidia,
+                fg_multiplier: 3,
+                target_fps: crate::config::FrameTarget::Fixed,
+                cadence: crate::config::Cadence::Native,
+                rtx: true,
+                rtx_height: 540,
+                compare_rtx: false,
+                ..Default::default()
+            };
+            let mode = Mode::pattern(&s);
+            p.set_mode(mode, &s)?;
+            let ready = |p: &mut Playback| {
+                let timeout = Instant::now() + Duration::from_secs(30);
+                while p.rtx_loading.is_some() && Instant::now() < timeout {
+                    p.finish_rtx_load();
+                    std::thread::sleep(Duration::from_millis(4));
+                }
+                assert!(p.rtx.is_some(), "{}", p.rtx_status);
+            };
+            ready(&mut p);
+            let mut metrics = Stats::new(false);
+            let feed =
+                |p: &mut Playback, s: &Settings, step: u8, metrics: &mut Stats| -> Result<()> {
+                    let mut f = pattern(mode, step);
+                    f.timestamp = i64::from(step) * 333333;
+                    f.received = Instant::now() + Duration::from_millis(300);
+                    p.accept(&f, s, metrics)?;
+                    while let Some(slot) = p.scheduled.take() {
+                        p.emit(slot, s, metrics)?;
+                    }
+                    Ok(())
+                };
+            for step in 1..=3 {
+                feed(&mut p, &s, step, &mut metrics)?;
+            }
+            assert_eq!(
+                (metrics.originals, metrics.generated, metrics.enhanced),
+                (3, 4, 3)
+            );
+            let work = p.generation.working_frames().unwrap();
+            assert_eq!((work.mode.width, work.mode.height), (960, 540));
+            let generated = readback(&p.video, &work.surfaces[2].raw)?;
+            assert!(generated.chunks_exact(4).any(|px| px[1] > 80 && px[2] > 80));
+            assert!(p.prepared_rtx.is_some());
+            p.set_compare(true, &s)?;
+            feed(&mut p, &s, 4, &mut metrics)?;
+            assert!(p.prepared_rtx.is_none());
+            assert_eq!(metrics.enhanced, 3);
+            p.set_compare(false, &s)?;
+            feed(&mut p, &s, 5, &mut metrics)?;
+            assert_eq!(metrics.enhanced, 4);
+            let normal = s.clone();
+            s.vfg_rate_priority = false;
+            p.effects_changed(&normal, &s);
+            assert!(p.generation.working_frames().is_none());
+            for step in 6..=7 {
+                feed(&mut p, &s, step, &mut metrics)?;
+            }
+            assert!(p.prepared_rtx.is_none());
+            assert!(metrics.enhanced >= 8);
+            let prior = s.clone();
+            s.vfg_rate_priority = true;
+            s.rtx_height = mode.height;
+            p.effects_changed(&prior, &s);
+            ready(&mut p);
+            let work = p.generation.working_frames().unwrap();
+            assert_eq!(
+                work.surfaces[2].raw,
+                p.video.frames.as_ref().unwrap().generated.raw
+            );
+            let before = (metrics.enhanced, metrics.generated);
+            for step in 8..=9 {
+                feed(&mut p, &s, step, &mut metrics)?;
+            }
+            assert_eq!(
+                (metrics.enhanced - before.0, metrics.generated - before.1),
+                (2, 2)
+            );
             Ok(())
         })
     }

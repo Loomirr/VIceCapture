@@ -21,6 +21,7 @@ use windows::{
 use crate::{
     capture::Mode,
     config::{Quality, RtxMode},
+    video::{VfgWork, Video},
 };
 
 type Handle = *mut c_void;
@@ -69,6 +70,9 @@ pub struct Vfg {
     images: [NvImage; 3],
     textures: [ID3D11Texture2D; 3],
     pub quality: Quality,
+    pub height: u32,
+    work: Option<VfgWork>,
+    enhanced: [Option<u64>; 2],
     copied: Option<(usize, u64)>,
     multiplier: u32,
 }
@@ -324,10 +328,20 @@ impl Vfg {
         quality: Quality,
         multiplier: u32,
         scene_detection: bool,
-        textures: [&ID3D11Texture2D; 3],
-        luid: [u8; 8],
+        video: &Video,
+        prepare_anchors: bool,
     ) -> Result<Box<Self>> {
-        let cuda = Cuda::new(luid)?;
+        let cuda = Cuda::new(video.luid)?;
+        let work = prepare_anchors
+            .then(|| VfgWork::new(video, mode))
+            .transpose()?;
+        let textures = match &work {
+            Some(w) => w.textures(),
+            None => video
+                .textures()
+                .context("NVIDIA VFG needs initialized textures")?,
+        }
+        .map(Clone::clone);
         let api = Api::load(dir, "nvVFXVideoFrameGeneration.dll", None)?;
         let mut effect = Box::new(Self {
             api,
@@ -336,8 +350,11 @@ impl Vfg {
             stream: ptr::null_mut(),
             mapped: Default::default(),
             images: Default::default(),
-            textures: textures.map(Clone::clone),
+            textures,
             quality,
+            height: mode.height,
+            work,
+            enhanced: [None; 2],
             copied: None,
             multiplier,
         });
@@ -406,10 +423,16 @@ impl Vfg {
 
     pub fn reset_inputs(&mut self) {
         self.copied = None;
+        self.enhanced = [None; 2];
+    }
+
+    pub fn working_frames(&self) -> Option<&VfgWork> {
+        self.work.as_ref()
     }
 
     pub fn generate(
         &mut self,
+        video: &Video,
         previous: (usize, u64),
         current: (usize, u64),
         index: u32,
@@ -420,20 +443,20 @@ impl Vfg {
         unsafe {
             let api = &self.api;
             if self.copied != Some(current) {
-                if self.copied != Some(previous) {
+                for anchor in [previous, current] {
+                    if self.copied == Some(anchor) || self.enhanced[anchor.0] == Some(anchor.1) {
+                        continue;
+                    }
+                    if let Some(work) = &self.work {
+                        work.stage_anchor(video, anchor.0)?;
+                    }
                     api.copy_texture(
-                        &mut self.images[previous.0],
-                        &mut self.mapped[previous.0],
+                        &mut self.images[anchor.0],
+                        &mut self.mapped[anchor.0],
                         self.stream,
                         false,
                     )?;
                 }
-                api.copy_texture(
-                    &mut self.images[current.0],
-                    &mut self.mapped[current.0],
-                    self.stream,
-                    false,
-                )?;
                 check(
                     (api.set_image)(self.effect, c"SrcImage0".as_ptr(), &self.images[previous.0]),
                     "Binding previous NVIDIA VFG input",
@@ -590,7 +613,7 @@ impl Vsr {
         Ok(())
     }
 
-    pub fn process(&mut self) -> Result<()> {
+    pub fn process(&mut self, mut anchor: Option<(&mut Vfg, usize, u64)>) -> Result<()> {
         let _context = self.cuda.enter()?;
         self.api.copy_texture(
             &mut self.buffers[0],
@@ -603,6 +626,20 @@ impl Vsr {
                 (self.api.run)(self.effect, 0),
                 "Running RTX Video Super Resolution",
             )?;
+            if let Some((vfg, index, _)) = anchor.as_mut() {
+                // Both effects retain the same primary CUDA context. Feed VFG directly before
+                // the existing RTX stream fence, avoiding a round trip through Direct3D.
+                let destination = &mut vfg.images[*index];
+                let output = &self.buffers[1];
+                ensure!(
+                    (destination.width, destination.height) == (output.width, output.height),
+                    "RTX and VFG working sizes differ"
+                );
+                check(
+                    (self.api.transfer)(output, destination, 1.0, self.stream, ptr::null_mut()),
+                    "Copying RTX output into VFG history",
+                )?;
+            }
         }
         self.api
             .copy_texture(&mut self.buffers[1], &mut self.mapped[1], self.stream, true)?;
@@ -610,8 +647,12 @@ impl Vsr {
             check(
                 (self.cuda.synchronize)(self.stream),
                 "Synchronizing RTX video output",
-            )
+            )?;
         }
+        if let Some((vfg, index, sequence)) = anchor {
+            vfg.enhanced[index] = Some(sequence);
+        }
+        Ok(())
     }
 }
 

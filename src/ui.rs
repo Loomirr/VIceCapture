@@ -195,6 +195,10 @@ impl Ui {
         )
     }
 
+    pub fn background_test(settings: &Settings) -> Result<Self> {
+        Self::create(settings, None)
+    }
+
     fn create(settings: &Settings, show: Option<SHOW_WINDOW_CMD>) -> Result<Self> {
         let graphics = chrome::Graphics::start()?;
         let shared = Box::new(Shared::new(settings));
@@ -314,7 +318,7 @@ impl Ui {
                 video_rect: RECT::default(),
                 hide_delay,
             };
-            if settings.fullscreen {
+            if settings.fullscreen && show.is_some() {
                 ui.fullscreen(true)?;
             }
             ui.update_popups(settings, true)?;

@@ -37,6 +37,10 @@ With V-Sync on, the preview fits both targets and fixed multipliers to the displ
 
 **Frame gen → VFG rate priority** defaults to **Frame rate**. After repeated missed inference deadlines, VFG can step from High to Medium or Low. Switching models can briefly pause the picture. The overlay shows the active model, and your profile keeps the quality you picked. Choose **Keep quality** to hold that model. If the GPU still runs over budget, VIce Capture can reduce the number of intermediate frames temporarily and retry. A single late frame can skip its slot while later frames in the same pair still get a chance.
 
+With **Frame rate** selected, Maxine can run RTX once per capture and generate the intermediate pictures from those enhanced frames. This path applies when the RTX output is at or below the capture resolution. For example, a 4K30 input and **Picture → Output height → 1440** will process RTX and interpolate at 1440p. The HUD shows **RTX first at 1440p**. Fixed 3× aims for 90 total FPS on that feed, with 30 originals and 60 generated frames. **Keep quality** preserves full capture resolution for interpolation and applies RTX to each output. Upscaling above the capture resolution also applies RTX to each output. Denoise and Deblur operate at capture resolution.
+
+In two 16-second background runs on the 5070 Ti, the previous path averaged **37.6 output FPS** and the revised path averaged **84.1**. Original-frame receipt to Present p95 fell from **48.6 ms to 29.8 ms**. Both used a moving 4K30 RGB test pattern, fixed 3×, V-Sync on, RTX Streaming Medium at 50% with 1440p requested, and DLSS 5 at 1080p. The first three seconds were excluded. A separate live preview was sharing the GPU throughout.
+
 On my 5070 Ti, a moving 4K30 pattern with V-Sync on reproduced the old 120-target issue at **29.7 FPS**. With rate priority enabled, VFG went from High to Medium and submitted **118–119 FPS** after warm-up. On the same input, a 120 target with DLSS FG, FSR 3.1 FG or XeSS-FG delivers around 60 FPS because each currently generates one intermediate frame per pair.
 
 ### What it costs on an RTX 5070 Ti
@@ -52,6 +56,8 @@ My HD60 X delivered 1080p60 NV12 with 30 distinct pictures per second. I ran eac
 Target 60 matched fixed 2× to within **0.03 ms**. Target 120 submitted twice as many frames and held the newest original roughly **8.4 ms** longer. A controlled pattern with 30 unique frames on a simulated 60 Hz feed reproduced the same tradeoff. The timer starts when the app receives a frame and stops when Windows returns from Present. USB capture, display scanout, and controller input sit outside that measurement.
 
 To try it on your own setup, run the PowerShell 7 benchmark below. Add `-Live` for the real card and keep the same scene moving throughout the test. CSVs include original and generated submissions. With XeSS-FG the original row also records how many additional frames its swap chain submitted.
+
+For a hidden run with the saved settings, use `VIceCapture.exe --test-pattern --background-test --seconds 15 --timing-csv timing.csv`. This uses a moving synthetic feed and leaves the capture card free.
 
 ```powershell
 & '.\Measure Frame Generation.ps1'

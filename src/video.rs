@@ -42,6 +42,7 @@ const FSR_SHADER: &str = concat!(
 );
 const COLOR: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 
+#[derive(Clone)]
 struct Texture {
     raw: ID3D11Texture2D,
     view: Option<ID3D11ShaderResourceView>,
@@ -130,6 +131,61 @@ struct Frames {
     anchors: [Texture; 2],
     generated: Texture,
     motion: Texture,
+}
+
+/// Direct3D bindings for rate-priority VFG. Enhanced inputs go directly from VSR to CUDA.
+pub struct VfgWork {
+    mode: Mode,
+    surfaces: [Texture; 3],
+}
+
+impl VfgWork {
+    pub fn new(video: &Video, mode: Mode) -> Result<Self> {
+        let frames = video
+            .frames
+            .as_ref()
+            .context("Missing VFG capture textures")?;
+        if (mode.width, mode.height) == (frames.mode.width, frames.mode.height) {
+            return Ok(Self {
+                mode,
+                surfaces: [
+                    frames.anchors[0].clone(),
+                    frames.anchors[1].clone(),
+                    frames.generated.clone(),
+                ],
+            });
+        }
+        let texture =
+            || unsafe { Texture::create(&video.device, mode.width, mode.height, COLOR, true) };
+        Ok(Self {
+            mode,
+            surfaces: [texture()?, texture()?, texture()?],
+        })
+    }
+
+    pub fn textures(&self) -> [&ID3D11Texture2D; 3] {
+        self.surfaces.each_ref().map(|s| &s.raw)
+    }
+
+    pub fn stage_anchor(&self, video: &Video, index: usize) -> Result<()> {
+        let frames = video.frames.as_ref().context("Missing VFG source")?;
+        if (self.mode.width, self.mode.height) == (frames.mode.width, frames.mode.height) {
+            return Ok(());
+        }
+        video.scale_texture(
+            &frames.anchors[index],
+            frames.mode,
+            &self.surfaces[index],
+            (self.mode.width, self.mode.height),
+        );
+        Ok(())
+    }
+}
+
+pub enum Picture<'a> {
+    Capture,
+    Enhanced,
+    Working(&'a VfgWork),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -615,14 +671,22 @@ impl Video {
         width > 0 && height > 0
     }
 
-    pub fn enhancement_texture(&mut self, width: u32, height: u32) -> Result<()> {
+    pub fn enhancement_texture(&mut self, input: (u32, u32), output: (u32, u32)) -> Result<()> {
         let mode = self
             .frames
             .as_ref()
             .context("Preparing RTX input texture")?
             .mode;
-        self.enhancement_input =
-            Some(unsafe { Texture::create(&self.device, mode.width, mode.height, COLOR, false)? });
+        self.enhancement_input = Some(unsafe {
+            Texture::create(
+                &self.device,
+                input.0,
+                input.1,
+                COLOR,
+                input != (mode.width, mode.height),
+            )?
+        });
+        let (width, height) = output;
         if self
             .enhanced
             .as_ref()
@@ -641,7 +705,7 @@ impl Video {
         ])
     }
 
-    pub fn stage_rtx(&self, image: Image) -> Result<()> {
+    pub fn stage_rtx(&self, image: Image, working: Option<&VfgWork>) -> Result<()> {
         let frames = self
             .frames
             .as_ref()
@@ -650,13 +714,26 @@ impl Video {
             .enhancement_input
             .as_ref()
             .context("RTX input texture is unavailable")?;
-        let source = match image {
-            Image::Anchor(index) => &frames.anchors[index].raw,
-            Image::Generated => &frames.generated.raw,
+        let (source, mode) = match (image, working) {
+            (Image::Anchor(index), _) => (&frames.anchors[index], frames.mode),
+            (Image::Generated, Some(w)) => (&w.surfaces[2], w.mode),
+            (Image::Generated, None) => (&frames.generated, frames.mode),
         };
         // CUDA registers each D3D texture once. Give RTX its own video input GPU resource
         // so NVIDIA frame generation can keep both anchors and its output registered.
-        unsafe { self.context.CopyResource(&input.raw, source) };
+        unsafe {
+            if input.target.is_some() {
+                // A requested output below native is downsampled first. VSR then enhances at 1:1.
+                let (_, (width, height)) = self.enhanced.as_ref().context("Missing RTX output")?;
+                if (mode.width, mode.height) != (*width, *height) {
+                    self.scale_texture(source, mode, input, (*width, *height));
+                } else {
+                    self.context.CopyResource(&input.raw, &source.raw);
+                }
+            } else {
+                self.context.CopyResource(&input.raw, &source.raw);
+            }
+        }
         Ok(())
     }
 
@@ -665,16 +742,28 @@ impl Video {
         self.enhancement_input = None;
     }
 
+    fn scale_texture(&self, source: &Texture, mode: Mode, destination: &Texture, size: (u32, u32)) {
+        unsafe {
+            self.set_constants(mode, 0, 1);
+            self.draw(
+                &self.blit,
+                &destination.target,
+                std::slice::from_ref(&source.view),
+                full_view(size.0, size.1),
+            );
+        }
+    }
+
     pub fn present(
         &mut self,
         image: Option<Image>,
-        enhanced: bool,
+        picture: Picture<'_>,
         scale: Scale,
         fsr_sharpness: u32,
         vsync: bool,
         compare: Option<Comparison>,
     ) -> Result<bool> {
-        if !self.render(image, enhanced, scale, fsr_sharpness, compare)? {
+        if !self.render(image, picture, scale, fsr_sharpness, compare)? {
             return Ok(false);
         }
         unsafe {
@@ -692,7 +781,7 @@ impl Video {
     fn render(
         &mut self,
         image: Option<Image>,
-        enhanced: bool,
+        picture: Picture<'_>,
         scale: Scale,
         fsr_sharpness: u32,
         compare: Option<Comparison>,
@@ -713,14 +802,22 @@ impl Video {
                 .ClearRenderTargetView(target, &[0.025, 0.018, 0.034, 1.0]);
             if let (Some(image), Some(frames)) = (image, &self.frames) {
                 let mut texture_size = frames.mode;
-                let texture = match (enhanced, &self.enhanced, image) {
-                    (true, Some((texture, (width, height))), _) => {
+                let texture = match (picture, image) {
+                    (Picture::Enhanced, _) => {
+                        let (texture, (width, height)) = self
+                            .enhanced
+                            .as_ref()
+                            .context("Missing RTX presentation texture")?;
                         texture_size.width = *width;
                         texture_size.height = *height;
                         texture
                     }
-                    (_, _, Image::Anchor(index)) => &frames.anchors[index],
-                    (_, _, Image::Generated) => &frames.generated,
+                    (Picture::Working(work), Image::Generated) => {
+                        texture_size = work.mode;
+                        &work.surfaces[2]
+                    }
+                    (_, Image::Anchor(index)) => &frames.anchors[index],
+                    (_, Image::Generated) => &frames.generated,
                 };
                 let aspect = frames.mode.width as f32 / frames.mode.height as f32;
                 let (w, h) = (size.0 as f32, size.1 as f32);

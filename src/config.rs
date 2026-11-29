@@ -370,6 +370,9 @@ pub struct Args {
     /// Capture a test pattern instead of opening the capture card.
     #[arg(long, conflicts_with_all = ["list_devices", "list_modes"])]
     pub test_pattern: bool,
+    /// Run a timed synthetic benchmark with the preview window hidden.
+    #[arg(long, requires_all = ["test_pattern", "seconds"], conflicts_with = "fullscreen")]
+    pub background_test: bool,
     /// Repeat each test image this many times on the simulated capture feed.
     #[arg(long, requires = "test_pattern", value_parser = clap::value_parser!(u32).range(1..=8))]
     pub test_pattern_repeat: Option<u32>,

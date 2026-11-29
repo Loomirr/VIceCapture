@@ -213,14 +213,14 @@ pub const PAGES: [&[Field]; 8] = [
             fg_scene_detection
         ),
         choices!(
-            "VFG rate priority", "Lower the model quality if VFG misses its target.", vfg_rate_priority,
+            "VFG rate priority", "Frame rate can enhance before VFG and lower VFG quality.", vfg_rate_priority,
             ["Frame rate" => true, "Keep quality" => false]
         ),
     ],
     &[
         toggle!(
             "RTX Video Super Resolution",
-            "Enhance the picture after frame generation.",
+            "Enhance video with the selected RTX model.",
             rtx
         ),
         Field {
@@ -254,7 +254,7 @@ pub const PAGES: [&[Field]; 8] = [
         ),
         number!(
             "Output height",
-            "Even pixels, or 0 to follow the monitor.",
+            "0 follows the monitor. Denoise and Deblur use capture size.",
             rtx_height,
             |v: u32| v == 0 || (360..=4320).contains(&v) && v.is_multiple_of(2),
             "Enter 0 or an even height from 360 to 4320"

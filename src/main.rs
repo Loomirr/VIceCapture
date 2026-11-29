@@ -120,6 +120,13 @@ enum Generation {
 }
 
 impl Generation {
+    fn working_frames(&self) -> Option<&video::VfgWork> {
+        match self {
+            Self::Nvidia(v) => v.working_frames(),
+            _ => None,
+        }
+    }
+
     fn label(&self) -> &'static str {
         match self {
             Self::Off => "Frame generation off",
@@ -129,7 +136,12 @@ impl Generation {
         }
     }
 
-    fn start(video: &mut Video, mode: Mode, settings: &Settings) -> Result<Self> {
+    fn start(
+        video: &mut Video,
+        mode: Mode,
+        settings: &Settings,
+        display_height: u32,
+    ) -> Result<Self> {
         if !settings.framegen {
             return Ok(Self::Off);
         }
@@ -147,12 +159,15 @@ impl Generation {
                     bail!("Direct3D selected a non-NVIDIA GPU");
                 }
                 let path = nvidia::find_sdk(settings.sdk_dir.as_deref())?;
-                let textures = video
-                    .textures()
-                    .context("NVIDIA VFG needs initialized video textures")?;
+                let working = rtx_vfg_size(mode, settings, display_height);
+                let (width, height) = working.unwrap_or((mode.width, mode.height));
                 nvidia::Vfg::new(
                     &path,
-                    mode,
+                    Mode {
+                        width,
+                        height,
+                        ..mode
+                    },
                     settings.quality,
                     if settings.target_fps.fps().is_some() {
                         0
@@ -160,8 +175,8 @@ impl Generation {
                         settings.fg_multiplier
                     },
                     settings.fg_scene_detection,
-                    textures,
-                    video.luid,
+                    video,
+                    working.is_some(),
                 )
             })();
             match candidate {
@@ -180,6 +195,7 @@ impl Generation {
         match self {
             Self::Vendor(v) => v.generate(video, pair, settings.quality),
             Self::Nvidia(vfg) => vfg.generate(
+                video,
                 (pair.previous.index, pair.previous.input.sequence),
                 (pair.anchor.index, pair.anchor.input.sequence),
                 pair.index,
@@ -215,6 +231,7 @@ struct Scheduled {
     missed: bool,
     flow_ready: bool,
     peak_cost: Duration,
+    capture_work: Duration,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -231,6 +248,33 @@ struct RtxLoad {
     result: mpsc::Receiver<Result<Box<nvidia::Vsr>>>,
 }
 
+fn rtx_output_size(mode: Mode, settings: &Settings, display_height: u32) -> (u32, u32) {
+    let height = if (8..=15).contains(&settings.rtx_mode.sdk_value()) {
+        mode.height
+    } else if settings.rtx_height == 0 {
+        display_height
+    } else {
+        settings.rtx_height
+    };
+    if height == mode.height {
+        return (mode.width, mode.height);
+    }
+    let width = ((u64::from(mode.width) * u64::from(height)).div_ceil(u64::from(mode.height))
+        as u32)
+        .next_multiple_of(2);
+    (width, height)
+}
+
+fn rtx_vfg_size(mode: Mode, settings: &Settings, display_height: u32) -> Option<(u32, u32)> {
+    if settings.rtx && settings.vfg_rate_priority {
+        let output = rtx_output_size(mode, settings, display_height);
+        if (360..=mode.height).contains(&output.1) {
+            return Some(output);
+        }
+    }
+    None
+}
+
 struct Playback {
     video: Video,
     mode: Option<Mode>,
@@ -245,6 +289,7 @@ struct Playback {
     signature: Option<Signature>,
     last_image: Option<Image>,
     last_enhanced: bool,
+    prepared_rtx: Option<Duration>,
     last_sequence: u64,
     last_signal: Instant,
     refresh: u32,
@@ -277,6 +322,7 @@ impl Playback {
             signature: None,
             last_image: None,
             last_enhanced: false,
+            prepared_rtx: None,
             last_sequence: 0,
             last_signal: Instant::now(),
             refresh: 0,
@@ -314,13 +360,19 @@ impl Playback {
         if self.compare && !settings.compare_fg {
             return "Frame generation off in split view".into();
         }
-        match &self.generation {
+        let mut status = match &self.generation {
             Generation::Nvidia(vfg) if vfg.quality != settings.quality => {
                 format!("VFG {:?} · auto from {:?}", vfg.quality, settings.quality)
             }
             Generation::Nvidia(vfg) => format!("NVIDIA VFG {:?}", vfg.quality),
             _ => self.generation.label().to_owned(),
+        };
+        if self.prepared_rtx.is_some()
+            && let Generation::Nvidia(v) = &self.generation
+        {
+            status.push_str(&format!(" · RTX first at {}p", v.height));
         }
+        status
     }
 
     fn set_mode(&mut self, mode: Mode, settings: &Settings) -> Result<()> {
@@ -428,6 +480,7 @@ impl Playback {
         ) {
             self.reset_pacing();
         }
+        self.sync_vfg_size(next);
         if (
             before.rtx,
             before.rtx_mode,
@@ -442,15 +495,19 @@ impl Playback {
         if self.trial.active() {
             self.trial.stop(message);
             if !settings.rtx {
+                self.sync_vfg_size(settings);
                 self.configure_rtx(settings);
             }
         }
     }
     fn configure_generation(&mut self, settings: &Settings) {
+        self.prepared_rtx = None;
+        self.last_enhanced = false;
+        self.last_image = self.previous.map(|anchor| Image::Anchor(anchor.index));
         self.fg_error = None;
         self.generation = Generation::Off;
         if let Some(mode) = self.mode {
-            match Generation::start(&mut self.video, mode, settings) {
+            match Generation::start(&mut self.video, mode, settings, self.display_height) {
                 Ok(generation) => self.generation = generation,
                 Err(error) => {
                     let reason = format!("Frame generation unavailable · {error:#}");
@@ -480,7 +537,19 @@ impl Playback {
         }
     }
 
+    fn clear_prepared_pair(&mut self) {
+        if self.prepared_rtx.take().is_some() {
+            self.scheduled = None;
+            self.last_image = self.previous.map(|anchor| Image::Anchor(anchor.index));
+            self.last_enhanced = false;
+            if let Generation::Nvidia(v) = &mut self.generation {
+                v.reset_inputs();
+            }
+        }
+    }
+
     fn configure_rtx(&mut self, settings: &Settings) {
+        self.clear_prepared_pair();
         self.rtx = None;
         self.rtx_request = None;
         self.last_enhanced = false;
@@ -490,20 +559,7 @@ impl Playback {
             return;
         }
         let Some(mode) = self.mode else { return };
-        let native = (8..=15).contains(&settings.rtx_mode.sdk_value());
-        let preferred = if settings.rtx_height == 0 {
-            self.display_height
-        } else {
-            settings.rtx_height
-        };
-        let height = if native {
-            mode.height
-        } else {
-            preferred.max(mode.height)
-        };
-        let width = ((u64::from(mode.width) * u64::from(height)).div_ceil(u64::from(mode.height))
-            as u32)
-            .next_multiple_of(2);
+        let (width, height) = rtx_output_size(mode, settings, self.display_height);
         let requested = (|| -> Result<RtxConfig> {
             if self.video.vendor != 0x10de {
                 bail!("Direct3D selected a non-NVIDIA GPU");
@@ -521,7 +577,11 @@ impl Playback {
                 path,
                 mode: settings.rtx_mode,
                 strength: settings.rtx_strength,
-                input: (mode.width, mode.height),
+                input: if height < mode.height {
+                    (width, height)
+                } else {
+                    (mode.width, mode.height)
+                },
                 output: (width, height),
             })
         })();
@@ -536,6 +596,15 @@ impl Playback {
             }
         }
         eprintln!("{}", self.rtx_status);
+    }
+
+    fn sync_vfg_size(&mut self, settings: &Settings) {
+        if let (Some(mode), Generation::Nvidia(v)) = (self.mode, &self.generation)
+            && v.working_frames().map(|_| v.height)
+                != rtx_vfg_size(mode, settings, self.display_height).map(|s| s.1)
+        {
+            self.configure_generation(settings);
+        }
     }
 
     fn start_rtx_load(&mut self) {
@@ -585,7 +654,7 @@ impl Playback {
         }
         let bound = result.and_then(|mut rtx| {
             self.video
-                .enhancement_texture(config.output.0, config.output.1)?;
+                .enhancement_texture(config.input, config.output)?;
             rtx.bind(
                 self.video
                     .rtx_textures()
@@ -636,7 +705,8 @@ impl Playback {
         // when both sides use the existing processing history.
         self.scheduled = None;
         let change_anchors = !settings.compare_neural && self.neural.is_some();
-        if change_anchors || !settings.compare_fg {
+        if change_anchors || !settings.compare_fg || !settings.compare_rtx {
+            self.prepared_rtx = None;
             self.reset_pacing();
             if let Generation::Nvidia(v) = &mut self.generation {
                 v.reset_inputs();
@@ -669,6 +739,32 @@ impl Playback {
         Ok(())
     }
 
+    fn run_rtx(&mut self, image: Image, capture: Option<Anchor>) -> Option<Duration> {
+        let effect = self.rtx.as_mut()?;
+        let started = Instant::now();
+        match self
+            .video
+            .stage_rtx(image, self.generation.working_frames())
+            .and_then(|()| {
+                let anchor = match (&mut self.generation, capture) {
+                    (Generation::Nvidia(vfg), Some(a)) => {
+                        Some((vfg.as_mut(), a.index, a.input.sequence))
+                    }
+                    _ => None,
+                };
+                effect.process(anchor)
+            }) {
+            Ok(()) => Some(started.elapsed()),
+            Err(error) => {
+                self.rtx = None;
+                self.video.clear_enhancement();
+                self.rtx_status = format!("RTX interrupted: {error:#}");
+                eprintln!("{}", self.rtx_status);
+                None
+            }
+        }
+    }
+
     fn present(
         &mut self,
         image: Option<Image>,
@@ -678,31 +774,37 @@ impl Playback {
     ) -> Result<bool> {
         let mut rtx_time = None;
         let mut enhanced = false;
+        let mut interpolated_rtx = false;
         if (!self.compare || settings.compare_rtx)
             && !self.trial.bypass()
-            && let (Some(effect), Some(image)) = (&mut self.rtx, image)
+            && self.rtx.is_some()
+            && let Some(image) = image
         {
-            if input.is_none() && self.last_enhanced && self.last_image == Some(image) {
+            if let Some(duration) = self.prepared_rtx {
+                interpolated_rtx = image == Image::Generated;
+                enhanced = true;
+                if !interpolated_rtx && input.is_some() {
+                    rtx_time = Some(duration);
+                }
+            } else if input.is_none() && self.last_enhanced && self.last_image == Some(image) {
                 enhanced = true;
             } else {
-                let started = Instant::now();
-                match self.video.stage_rtx(image).and_then(|()| effect.process()) {
-                    Ok(()) => {
-                        enhanced = true;
-                        rtx_time = Some(started.elapsed());
-                    }
-                    Err(error) => {
-                        self.rtx = None;
-                        self.video.clear_enhancement();
-                        self.rtx_status = format!("RTX interrupted: {error:#}");
-                        eprintln!("{}", self.rtx_status);
-                    }
-                }
+                rtx_time = self.run_rtx(image, None);
+                enhanced = rtx_time.is_some();
             }
         }
+        let picture = if enhanced && !interpolated_rtx {
+            video::Picture::Enhanced
+        } else if image == Some(Image::Generated)
+            && let Some(work) = self.generation.working_frames()
+        {
+            video::Picture::Working(work)
+        } else {
+            video::Picture::Capture
+        };
         let submitted = self.video.present(
             image,
-            enhanced,
+            picture,
             self.preview_filter(settings),
             settings.fsr_sharpness,
             settings.vsync,
@@ -710,7 +812,7 @@ impl Playback {
         )?;
         if submitted {
             self.last_image = image;
-            self.last_enhanced = enhanced;
+            self.last_enhanced = enhanced && !interpolated_rtx;
             if let Some(input) = input {
                 self.trial.record(
                     input,
@@ -733,8 +835,13 @@ impl Playback {
         let multiplier = pair.slots;
         if pair.index < multiplier && !matches!(self.generation, Generation::Off) {
             let budget = pair.step * settings.fg_budget_percent / 100;
-            let cutoff = pair.when + budget;
             let start = Instant::now();
+            let mut cutoff = pair.when + budget;
+            if pair.index == 1 && multiplier > 2 && self.prepared_rtx.is_some() {
+                // The first slot also pays for capture-side effects. Use part of the next
+                // interval when necessary, while keeping later slots and the original on schedule.
+                cutoff = cutoff.max((cutoff + pair.step / 2).min(start + budget));
+            }
             let mut cost = Duration::ZERO;
             if start < cutoff {
                 let result = self.generation.generate(&self.video, &pair, settings);
@@ -772,9 +879,12 @@ impl Playback {
                     }
                 }
             }
+            // Source-side RTX and neural rendering also consume the budget for this pair.
+            // Count measured work, excluding time waiting for capture or presentation.
+            let cost_per_slot = pair.peak_cost + pair.capture_work / multiplier;
             if !pair.missed
-                && !pair.peak_cost.is_zero()
-                && self.budget.overloaded(pair.peak_cost, budget)
+                && !cost_per_slot.is_zero()
+                && self.budget.overloaded(cost_per_slot, budget)
             {
                 self.pending_quality = match &self.generation {
                     Generation::Nvidia(vfg) if settings.vfg_rate_priority => match vfg.quality {
@@ -784,9 +894,11 @@ impl Playback {
                     },
                     _ => None,
                 };
-                if self.pending_quality.is_none() {
+                if self.pending_quality.is_none()
+                    && (pair.capture_work.is_zero() || cost_per_slot > budget)
+                {
                     self.budget
-                        .back_off(multiplier, budget, pair.peak_cost, Instant::now());
+                        .back_off(multiplier, budget, cost_per_slot, Instant::now());
                 }
             }
             pair.missed = true;
@@ -929,6 +1041,7 @@ impl Playback {
                 source_pts: frame.timestamp,
             },
         };
+        let processing_start = Instant::now();
         self.video.upload(frame, anchor.index)?;
         if let Some(picture) = &mut self.neural {
             let result = sampled
@@ -953,6 +1066,17 @@ impl Playback {
                 previous = None;
                 self.reset_pacing();
             }
+        }
+        let was_prepared = self.prepared_rtx.take().is_some();
+        if self.rtx_visible(settings)
+            && !self.trial.bypass()
+            && self.generation.working_frames().is_some()
+        {
+            self.prepared_rtx = self.run_rtx(Image::Anchor(anchor.index), Some(anchor));
+        }
+        if was_prepared != self.prepared_rtx.is_some() {
+            // Only interpolate matching treatments, including at a trial or compare transition.
+            previous = None;
         }
         self.previous = Some(anchor);
         if let Some(previous) = previous
@@ -1023,13 +1147,23 @@ impl Playback {
                     Scheduled {
                         anchor,
                         previous,
-                        when: frame.received,
+                        when: if self.prepared_rtx.is_some() {
+                            // Allow capture-side processing to use half a slot without adding a full frame of latency.
+                            Instant::now().clamp(frame.received, frame.received + step / 2)
+                        } else {
+                            frame.received
+                        },
                         step,
                         slots,
                         index: 1,
                         missed: false,
                         flow_ready: false,
                         peak_cost: Duration::ZERO,
+                        capture_work: if self.prepared_rtx.is_some() {
+                            processing_start.elapsed()
+                        } else {
+                            Duration::ZERO
+                        },
                     },
                     settings,
                     metrics,
@@ -1100,7 +1234,11 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
     let _foundation = (!args.test_pattern)
         .then(capture::Foundation::start)
         .transpose()?;
-    let mut ui = Ui::new(&settings, !args.test_pattern || args.seconds.is_none())?;
+    let mut ui = if args.background_test {
+        Ui::background_test(&settings)?
+    } else {
+        Ui::new(&settings, !args.test_pattern || args.seconds.is_none())?
+    };
     let mut playback = Playback::new(Video::new(
         ui.video_window,
         settings.render_adapter.as_deref(),
@@ -1198,12 +1336,14 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                             .stop("Test unavailable · waiting for capture");
                     } else {
                         playback.set_compare(false, &settings)?;
+                        playback.clear_prepared_pair();
                         playback.trial.start();
                         if playback.rtx.is_none()
                             && (playback.rtx_loading.is_none() || playback.rtx_request.is_none())
                         {
                             let mut test = settings.clone();
                             test.rtx = true;
+                            playback.sync_vfg_size(&test);
                             playback.configure_rtx(&test);
                         }
                     }
@@ -1236,6 +1376,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     if settings.framegen && settings.engine == Engine::Xess {
                         playback.configure_generation(&settings);
                     }
+                    playback.sync_vfg_size(&settings);
                     playback.configure_rtx(&settings);
                     redraw = true;
                     ui.reveal();
@@ -1479,6 +1620,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
             if height != playback.display_height {
                 playback.display_height = height;
                 if settings.rtx && settings.rtx_height == 0 {
+                    playback.sync_vfg_size(&settings);
                     playback.configure_rtx(&settings);
                 }
             }
@@ -1579,6 +1721,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     playback.trial.lines[0], playback.trial.lines[1], playback.trial.lines[2]
                 );
                 if !settings.rtx {
+                    playback.sync_vfg_size(&settings);
                     playback.configure_rtx(&settings);
                 }
                 ui.view(|v| {
