@@ -40,6 +40,7 @@ const CONTROLS: PCWSTR = w!("ViceCapture.Controls");
 const HUD: PCWSTR = w!("ViceCapture.Hud");
 const FOOTER: PCWSTR = w!("ViceCapture.Footer");
 const VIDEO: PCWSTR = w!("ViceCapture.Video");
+const VOLUME_EDIT: i32 = 71;
 const BLACK: COLORREF = rgb(17, 15, 24);
 const PANEL: COLORREF = rgb(29, 26, 39);
 const BUTTON: COLORREF = rgb(38, 34, 49);
@@ -135,6 +136,7 @@ struct Shared {
     view: RefCell<View>,
     commands: RefCell<Vec<Command>>,
     dragging: Cell<bool>,
+    volume_edit: Cell<Option<HWND>>,
     hud_layout: Cell<Option<(hud::Layout, u32)>>,
     hud_drag: Cell<Option<hud::Drag>>,
     layout_changed: Cell<bool>,
@@ -149,6 +151,7 @@ impl Shared {
             view: RefCell::new(View::new(settings)),
             commands: RefCell::default(),
             dragging: Cell::default(),
+            volume_edit: Cell::default(),
             hud_layout: Cell::default(),
             hud_drag: Cell::default(),
             layout_changed: Cell::default(),
@@ -241,7 +244,7 @@ impl Ui {
                     if visible {
                         WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN
                     } else {
-                        WS_CHILD | WS_CLIPSIBLINGS
+                        WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN
                     },
                     0,
                     0,
@@ -258,7 +261,7 @@ impl Ui {
                     WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                     class,
                     w!(""),
-                    WS_POPUP,
+                    WS_POPUP | WS_CLIPCHILDREN,
                     0,
                     0,
                     1,
@@ -379,6 +382,22 @@ impl Ui {
             while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
                 if message.message == WM_QUIT {
                     return false;
+                }
+                if matches!(
+                    message.message,
+                    WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_NCLBUTTONDOWN
+                ) && let Some(edit) = self.shared.volume_edit.get()
+                    && message.hwnd != edit
+                {
+                    finish_volume(&self.shared, true);
+                }
+                if Some(message.hwnd) == self.shared.volume_edit.get()
+                    && message.message == WM_KEYDOWN
+                    && matches!(message.wParam.0, 0x0d | 0x1b | 0x09)
+                {
+                    finish_volume(&self.shared, message.wParam.0 != 0x1b);
+                    let _ = SetFocus(Some(self.window));
+                    continue;
                 }
                 if message.message == WM_KEYDOWN
                     && message.wParam.0 == 0x1b
@@ -710,6 +729,7 @@ impl Ui {
                             || self.shared.view.borrow().comparing
                             || over_controls
                             || self.shared.dragging.get()
+                            || self.shared.volume_edit.get().is_some()
                             || Instant::now() < self.show_until
                     }
                     Overlay::Hidden => false,
@@ -939,14 +959,14 @@ unsafe extern "system" fn main_proc(
                         (0x52, false) => Some(Command::Rtx),
                         (0x43, false) => Some(Command::Compare(true)),
                         (0x50, false) => Some(Command::Profiles),
-                        (k @ 0x31..=0x33, false) => Some(Command::UseProfile(k - 0x31)),
+                        (k @ 0x31..=0x39, false) => Some(Command::UseProfile(k - 0x31)),
                         (0x79, false) => Some(Command::Settings),
                         (0x4D, false) => Some(Command::Mute),
                         (0x4F, false) => Some(Command::Stats),
                         (0x48, false) => Some(Command::Controls),
                         (0x53, false) => Some(Command::Scale),
-                        (0x26, _) => Some(Command::ChangeVolume(5)),
-                        (0x28, _) => Some(Command::ChangeVolume(-5)),
+                        (0x26, _) => Some(Command::ChangeVolume(1)),
+                        (0x28, _) => Some(Command::ChangeVolume(-1)),
                         _ => None,
                     };
                     if let Some(command) = command {
@@ -1034,6 +1054,70 @@ unsafe extern "system" fn video_proc(
     }
 }
 
+fn edit_volume(bar: HWND, shared: &Shared) -> Result<()> {
+    use windows::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETSEL};
+    unsafe {
+        let edit = match GetDlgItem(Some(bar), VOLUME_EDIT) {
+            Ok(h) => h,
+            Err(_) => CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD
+                    | WS_BORDER
+                    | WINDOW_STYLE((ES_CENTER | ES_NUMBER | ES_AUTOHSCROLL) as u32),
+                0,
+                0,
+                0,
+                0,
+                Some(bar),
+                Some(HMENU(VOLUME_EDIT as usize as *mut _)),
+                None,
+                None,
+            )?,
+        };
+        let mut r = RECT::default();
+        GetClientRect(bar, &mut r)?;
+        // Widen the editor over the end of the track while typing.
+        let x = 262 * r.right / 730;
+        SetWindowPos(
+            edit,
+            Some(HWND_TOP),
+            x,
+            15 * r.bottom / 58,
+            304 * r.right / 730 - x,
+            28 * r.bottom / 58,
+            SWP_SHOWWINDOW | SWP_NOACTIVATE,
+        )?;
+        SendMessageW(
+            edit,
+            WM_SETFONT,
+            Some(WPARAM(GetStockObject(DEFAULT_GUI_FONT).0 as usize)),
+            Some(LPARAM(1)),
+        );
+        SendMessageW(edit, EM_SETLIMITTEXT, Some(WPARAM(3)), None);
+        panel::set_text(edit, &shared.view.borrow().volume.to_string());
+        shared.volume_edit.set(Some(edit));
+        let _ = SetFocus(Some(edit));
+        SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+    }
+    Ok(())
+}
+
+fn finish_volume(shared: &Shared, commit: bool) {
+    if let Some(edit) = shared.volume_edit.take() {
+        if commit && let Ok(value) = panel::caption(edit).trim().parse::<u32>() {
+            shared
+                .commands
+                .borrow_mut()
+                .push(Command::Volume(value.min(100)));
+        }
+        unsafe {
+            let _ = ShowWindow(edit, SW_HIDE);
+        }
+    }
+}
+
 unsafe extern "system" fn toolbar_proc(
     window: HWND,
     message: u32,
@@ -1044,6 +1128,20 @@ unsafe extern "system" fn toolbar_proc(
         if let Some(shared) = window_data(window, message, lparam) {
             match message {
                 WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+                WM_COMMAND
+                    if wparam.0 as u16 == VOLUME_EDIT as u16
+                        && (wparam.0 >> 16) as u32 == EN_KILLFOCUS =>
+                {
+                    finish_volume(shared, true);
+                    return LRESULT(0);
+                }
+                WM_CTLCOLOREDIT => {
+                    let dc = HDC(wparam.0 as *mut _);
+                    SetTextColor(dc, BLUE);
+                    SetBkColor(dc, BUTTON);
+                    SetDCBrushColor(dc, BUTTON);
+                    return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
+                }
                 WM_ERASEBKGND => return LRESULT(1),
                 WM_PAINT => {
                     paint_window(window, |canvas| draw_toolbar(canvas, &shared.view.borrow()));
@@ -1054,7 +1152,10 @@ unsafe extern "system" fn toolbar_proc(
                     let _ = GetClientRect(window, &mut rect);
                     let x = ((lparam.0 & 0xffff) as i16) as i32 * 730 / rect.right.max(1);
                     let drag = shared.dragging.get();
-                    if message == WM_LBUTTONDOWN && (190..304).contains(&x) {
+                    if message == WM_LBUTTONDOWN && shared.volume_edit.get().is_some() {
+                        finish_volume(shared, true);
+                    }
+                    if message == WM_LBUTTONDOWN && (190..=277).contains(&x) {
                         shared.dragging.set(true);
                         SetCapture(window);
                     } else if message == WM_LBUTTONUP && drag {
@@ -1066,6 +1167,10 @@ unsafe extern "system" fn toolbar_proc(
                     } else if message == WM_LBUTTONUP {
                         match x {
                             148..=186 => Some(Command::Mute),
+                            278..=304 => {
+                                let _ = edit_volume(window, shared);
+                                None
+                            }
                             308..=363 => Some(Command::Rtx),
                             368..=436 => Some(Command::FrameGen),
                             440..=515 => Some(Command::Scale),
@@ -1230,6 +1335,9 @@ fn draw_toolbar(canvas: &Canvas, view: &View) {
         || format!("{}× FG", view.fg_multiplier),
         |fps| format!("{fps} FPS"),
     );
+    let profile = view
+        .profile
+        .map_or_else(|| "Profiles".into(), |i| format!("Profile {}", i + 1));
     let buttons = [
         (
             148,
@@ -1265,18 +1373,7 @@ fn draw_toolbar(canvas: &Canvas, view: &View) {
             true,
         ),
         (570, 642, "Settings", false, false),
-        (
-            646,
-            718,
-            match view.profile {
-                Some(0) => "Profile 1",
-                Some(1) => "Profile 2",
-                Some(2) => "Profile 3",
-                _ => "Profiles",
-            },
-            false,
-            false,
-        ),
+        (646, 718, profile.as_str(), false, false),
     ];
     for (left, right, label, active, accent) in buttons {
         let rect = canvas.rect(left, 12, right, 46);
@@ -1305,10 +1402,11 @@ fn draw_toolbar(canvas: &Canvas, view: &View) {
     let knob = 195 + view.volume as i32 * 79 / 100;
     canvas.round(canvas.rect(195, 27, knob.max(196), 31), 4, BLUE, BLUE);
     canvas.round(canvas.rect(knob - 5, 24, knob + 5, 34), 9, BLUE, BLUE);
+    canvas.round(canvas.rect(278, 16, 304, 42), 6, STROKE, BUTTON);
     canvas.text(
-        canvas.rect(276, 14, 304, 44),
+        canvas.rect(278, 16, 304, 42),
         &format!("{}", view.volume),
-        MUTED,
+        BLUE,
         12,
         500,
         true,
@@ -1400,6 +1498,38 @@ fn draw_hud(canvas: &Canvas, view: &View) {
 #[cfg(test)]
 mod framing_tests {
     use super::*;
+
+    #[test]
+    fn toolbar_volume_accepts_typed_levels_and_cancellation() -> Result<()> {
+        let settings = Settings::default();
+        let mut ui = Ui::create(&settings, None)?;
+        ui.update_popups(&settings, false)?;
+        for (bar, value, commit, expected) in [
+            (ui.dock, "0", true, Some(0)),
+            (ui.toolbar, "47", true, Some(47)),
+            (ui.dock, "100", true, Some(100)),
+            (ui.dock, "200", true, Some(100)),
+            (ui.dock, "", true, None),
+            (ui.toolbar, "80", false, None),
+        ] {
+            edit_volume(bar, &ui.shared)?;
+            let edit = ui.shared.volume_edit.get().unwrap();
+            panel::set_text(edit, value);
+            finish_volume(&ui.shared, commit);
+            assert_eq!(
+                ui.commands()
+                    .iter()
+                    .find_map(|c| if let Command::Volume(v) = c {
+                        Some(*v)
+                    } else {
+                        None
+                    }),
+                expected
+            );
+            assert!(ui.shared.volume_edit.get().is_none());
+        }
+        Ok(())
+    }
 
     #[test]
     fn window_defaults_to_inset_fit_and_can_switch_to_fill_and_back() -> Result<()> {

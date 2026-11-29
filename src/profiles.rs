@@ -99,7 +99,7 @@ pub struct Profile {
     pub name: String,
     pub effects: Effects,
 }
-pub fn defaults() -> [Profile; 3] {
+pub fn defaults() -> Vec<Profile> {
     let direct = Effects {
         framegen: false,
         engine: Engine::Auto,
@@ -122,7 +122,7 @@ pub fn defaults() -> [Profile; 3] {
         fsr_sharpness: crate::config::default_fsr_sharpness(),
         vsync: true,
     };
-    [
+    vec![
         Profile {
             name: "Direct preview".into(),
             effects: direct.clone(),
@@ -143,17 +143,55 @@ pub fn defaults() -> [Profile; 3] {
         },
     ]
 }
-pub fn validate(profiles: &[Profile; 3]) -> Result<()> {
+pub fn valid_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.chars().count() <= 32
+}
+pub fn validate(profiles: &[Profile]) -> Result<()> {
     for p in profiles {
         ensure!(
-            !p.name.trim().is_empty() && p.name.chars().count() <= 32 && p.effects.valid(),
+            valid_name(&p.name) && p.effects.valid(),
             "Invalid quick profile {:?}",
             p.name
         );
     }
     Ok(())
 }
+pub fn recall(settings: &mut Settings, index: usize) -> bool {
+    let Some(profile) = settings.profiles.get(index) else {
+        return false;
+    };
+    profile.effects.clone().apply(settings);
+    settings.preferred_profile = Some(index);
+    true
+}
+pub fn move_profile(settings: &mut Settings, from: usize, to: usize) {
+    settings.profiles.swap(from, to);
+    settings.preferred_profile = settings.preferred_profile.map(|i| {
+        if i == from {
+            to
+        } else if i == to {
+            from
+        } else {
+            i
+        }
+    });
+}
+pub fn remove_profile(settings: &mut Settings, slot: usize) {
+    settings.profiles.remove(slot);
+    settings.preferred_profile = settings
+        .preferred_profile
+        .filter(|&i| i != slot)
+        .map(|i| if i > slot { i - 1 } else { i });
+}
 pub fn active(settings: &Settings) -> Option<usize> {
     let current = Effects::capture(settings);
-    settings.profiles.iter().position(|p| p.effects == current)
+    settings
+        .preferred_profile
+        .filter(|&i| {
+            settings
+                .profiles
+                .get(i)
+                .is_some_and(|p| p.effects == current)
+        })
+        .or_else(|| settings.profiles.iter().position(|p| p.effects == current))
 }

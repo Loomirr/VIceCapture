@@ -1,6 +1,7 @@
 use super::devices::{Choices, Devices};
 use super::fields::{
-    CAP_FORMAT, CAP_HEIGHT, CAP_MODE, CAP_NEAREST, CAP_RATE, CAP_WIDTH, CAPTURE, FORMATS, PROFILES,
+    CAP_FORMAT, CAP_HEIGHT, CAP_MODE, CAP_NEAREST, CAP_RATE, CAP_WIDTH, CAPTURE, FORMATS,
+    NEW_PROFILE, PROFILE_ACTIONS, PROFILE_LIST, PROFILE_NAME, PROFILES,
 };
 use super::fields::{FAMILY, Input, PAGES, RTX, TABS, TIER, available_tier};
 use super::*;
@@ -9,12 +10,16 @@ use crate::chrome;
 use std::sync::Arc;
 use windows::Win32::UI::{
     Controls::{
-        DRAWITEMSTRUCT, EM_SETLIMITTEXT, ODS_FOCUS, ODS_SELECTED, SetScrollInfo, SetWindowTheme,
+        DRAWITEMSTRUCT, EM_SETLIMITTEXT, ICC_BAR_CLASSES, INITCOMMONCONTROLSEX,
+        InitCommonControlsEx, ODS_FOCUS, ODS_SELECTED, SetScrollInfo, SetWindowTheme, TBM_SETPOS,
+        TBM_SETRANGE, TBS_NOTICKS, TRACKBAR_CLASSW,
     },
     Input::KeyboardAndMouse::{EnableWindow, SetFocus},
 };
 const PANEL_CLASS: PCWSTR = w!("ViceCapture.Settings");
 const BODY_CLASS: PCWSTR = w!("ViceCapture.SettingsBody");
+// The Win32 metadata omits TBM_GETPOS, the first WM_USER trackbar message.
+const TBM_GETPOS: u32 = WM_USER;
 const TAB: u16 = 100;
 const CLOSE: u16 = 110;
 const APPLY: u16 = 111;
@@ -38,14 +43,14 @@ pub enum Event {
     ScrollTo(i32),
 }
 
-fn caption(hwnd: HWND) -> String {
+pub(super) fn caption(hwnd: HWND) -> String {
     unsafe {
         let mut buf = vec![0; GetWindowTextLengthW(hwnd) as usize + 1];
         let n = GetWindowTextW(hwnd, &mut buf) as usize;
         String::from_utf16_lossy(&buf[..n])
     }
 }
-fn set_text(hwnd: HWND, text: &str) {
+pub(super) fn set_text(hwnd: HWND, text: &str) {
     unsafe {
         let _ = SetWindowTextW(hwnd, PCWSTR(wide(text).as_ptr()));
     }
@@ -184,6 +189,11 @@ pub struct Panel {
     advanced: HWND,
     note: HWND,
     rows: Vec<Row>,
+    profile_names: Vec<String>,
+    saved_names: Vec<String>,
+    selected_profile: usize,
+    next_profile: Option<usize>,
+    confirm_delete: bool,
     page: usize,
     baseline: Vec<Vec<String>>,
     values: Vec<Vec<String>>,
@@ -204,6 +214,11 @@ impl Drop for Panel {
 impl Panel {
     pub(super) fn new(owner: HWND, shared: &Shared, s: &Settings) -> Result<Self> {
         unsafe {
+            InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_BAR_CLASSES,
+            })
+            .ok()?;
             let instance = HINSTANCE(GetModuleHandleW(None)?.0);
             register(instance, PANEL_CLASS, proc::<true>)?;
             register(instance, BODY_CLASS, proc::<false>)?;
@@ -270,6 +285,11 @@ impl Panel {
                     advanced,
                     note,
                     rows: vec![],
+                    profile_names: s.profiles.iter().map(|p| p.name.clone()).collect(),
+                    saved_names: s.profiles.iter().map(|p| p.name.clone()).collect(),
+                    selected_profile: crate::profiles::active(s).unwrap_or(0),
+                    next_profile: None,
+                    confirm_delete: false,
                     page: 0,
                     baseline: values.clone(),
                     values,
@@ -300,13 +320,20 @@ impl Panel {
                 shared
                     .commands
                     .borrow_mut()
-                    .push(Command::Panel(Event::Click(APPLY)));
+                    .push(Command::Panel(Event::Click(
+                        if self.page == PROFILES && hwnd == self.rows[NEW_PROFILE].controls[0] {
+                            FIELD + NEW_PROFILE as u16 * STRIDE + 1
+                        } else {
+                            APPLY
+                        },
+                    )));
             }
         }
     }
     pub fn select_profiles(&mut self) -> Result<()> {
         self.capture();
         self.page = PROFILES;
+        self.confirm_delete = false;
         self.scroll = 0;
         self.build_page()
     }
@@ -505,7 +532,10 @@ impl Panel {
                             controls.push(h);
                         }
                     }
-                    Input::Device(_) | Input::Selector(_) | Input::NativeMode => {
+                    Input::Device(_)
+                    | Input::Selector(_)
+                    | Input::NativeMode
+                    | Input::ProfileList => {
                         let combo = ctrl(
                             self.body,
                             w!("COMBOBOX"),
@@ -529,31 +559,91 @@ impl Panel {
                                 .collect();
                             keys = fill_device_combo(combo, items, value);
                         }
+                        if let Input::ProfileList = f.input {
+                            let choices = self
+                                .profile_names
+                                .iter()
+                                .enumerate()
+                                .map(|(i, name)| (i.to_string(), format!("{} · {name}", i + 1)))
+                                .collect();
+                            fill_device_combo(combo, choices, &self.selected_profile.to_string());
+                            let _ = EnableWindow(combo, !self.profile_names.is_empty());
+                        }
                         controls.push(combo);
                     }
                     Input::Benchmark => controls.push(button(self.body, "Compare latency", base)?),
                     Input::Reading(_) => controls.push(label(self.body, "—", false)?),
-                    Input::Profile(_) => {
+                    Input::ProfileName | Input::NewProfile => {
+                        let existing = matches!(f.input, Input::ProfileName);
+                        let text = if existing {
+                            self.profile_names
+                                .get(self.selected_profile)
+                                .map_or("", String::as_str)
+                        } else {
+                            value
+                        };
                         let h = ctrl(
                             self.body,
                             w!("EDIT"),
-                            value,
+                            text,
                             base,
                             WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL as u32,
                         )?;
-                        SendMessageW(h, EM_SETLIMITTEXT, Some(WPARAM(32)), None);
-                        controls.extend([
-                            h,
-                            button(self.body, "Use", base + 1)?,
-                            button(self.body, "Store", base + 2)?,
-                        ]);
+                        SendMessageW(h, EM_SETLIMITTEXT, Some(WPARAM(64)), None);
+                        controls.push(h);
+                        if existing {
+                            let _ = EnableWindow(h, !self.profile_names.is_empty());
+                        } else {
+                            controls.push(button(self.body, "Create", base + 1)?);
+                        }
                     }
-                    Input::Number => {
+                    Input::ProfileActions => {
+                        let len = self.profile_names.len();
+                        for (j, name) in ["Use", "Update", "Earlier", "Later", "Delete"]
+                            .iter()
+                            .enumerate()
+                        {
+                            let h = button(self.body, name, base + j as u16)?;
+                            let enabled = len > 0
+                                && match j {
+                                    2 => self.selected_profile > 0,
+                                    3 => self.selected_profile + 1 < len,
+                                    _ => true,
+                                };
+                            let _ = EnableWindow(h, enabled);
+                            controls.push(h);
+                        }
+                    }
+                    Input::Number | Input::Slider(_, _) => {
+                        if let Input::Slider(min, max) = f.input {
+                            let bar = ctrl(
+                                self.body,
+                                TRACKBAR_CLASSW,
+                                "",
+                                base,
+                                WS_TABSTOP.0 | TBS_NOTICKS,
+                            )?;
+                            let _ = SetWindowTheme(bar, w!("DarkMode_Explorer"), PCWSTR::null());
+                            SendMessageW(
+                                bar,
+                                TBM_SETRANGE,
+                                None,
+                                Some(LPARAM(((max << 16) | min) as isize)),
+                            );
+                            let pos: u32 = value.parse().unwrap_or(min);
+                            SendMessageW(
+                                bar,
+                                TBM_SETPOS,
+                                Some(WPARAM(1)),
+                                Some(LPARAM(pos as isize)),
+                            );
+                            controls.push(bar);
+                        }
                         let h = ctrl(
                             self.body,
                             w!("EDIT"),
                             value,
-                            base,
+                            base + controls.len() as u16,
                             WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL as u32 | ES_CENTER as u32,
                         )?;
                         SendMessageW(h, EM_SETLIMITTEXT, Some(WPARAM(24)), None);
@@ -746,11 +836,16 @@ impl Panel {
                 } else {
                     split
                 };
-                if matches!(field, Input::Profile(_)) {
-                    let (left, width) = match j {
-                        0 => (start, right - start - 118),
-                        1 => (right - 112, 51),
-                        _ => (right - 57, 57),
+                if matches!(field, Input::NewProfile | Input::Slider(_, _)) {
+                    let entry_width = if matches!(field, Input::NewProfile) {
+                        78
+                    } else {
+                        58
+                    };
+                    let (left, width) = if j == 0 {
+                        (start, right - start - entry_width - 8)
+                    } else {
+                        (right - entry_width, entry_width)
                     };
                     self.place(item, left, top + 8, width, 28);
                     continue;
@@ -764,7 +859,10 @@ impl Panel {
                     end - x - if n > 1 { 3 } else { 0 },
                     if matches!(
                         field,
-                        Input::Device(_) | Input::Selector(_) | Input::NativeMode
+                        Input::Device(_)
+                            | Input::Selector(_)
+                            | Input::NativeMode
+                            | Input::ProfileList
                     ) {
                         260
                     } else if matches!(field, Input::Number) {
@@ -791,7 +889,34 @@ impl Panel {
         for (i, row) in self.rows.iter().enumerate() {
             let h = row.controls[0];
             let value = match PAGES[self.page][i].input {
-                Input::Number | Input::Profile(_) => Some(caption(h)),
+                Input::Number | Input::NewProfile => Some(caption(h)),
+                Input::ProfileName => {
+                    if let Some(name) = self.profile_names.get_mut(self.selected_profile) {
+                        let text = caption(h);
+                        if text != *name {
+                            *name = text;
+                            edited = true;
+                        }
+                    }
+                    None
+                }
+                Input::Slider(min, max) => {
+                    let text = caption(row.controls[1]);
+                    if self.values[self.page][i] != text
+                        && let Ok(pos) = text.trim().parse::<u32>()
+                        && (min..=max).contains(&pos)
+                    {
+                        unsafe {
+                            SendMessageW(
+                                h,
+                                TBM_SETPOS,
+                                Some(WPARAM(1)),
+                                Some(LPARAM(pos as isize)),
+                            );
+                        }
+                    }
+                    Some(text)
+                }
                 Input::Device(_) | Input::Selector(_) => {
                     let idx = unsafe { SendMessageW(h, CB_GETCURSEL, None, None) }.0 as usize;
                     row.keys.get(idx).cloned()
@@ -808,11 +933,13 @@ impl Panel {
         edited
     }
     fn dirty(&self) {
-        self.note(if self.values != self.baseline {
-            "Unsaved changes"
-        } else {
-            ""
-        })
+        self.note(
+            if self.values != self.baseline || self.profile_names != self.saved_names {
+                "Unsaved changes"
+            } else {
+                ""
+            },
+        )
     }
     pub fn hud_placed(&mut self, settings: &Settings) -> Result<()> {
         use super::fields::{HUD_PAGE, HUD_POSITION, HUD_SIZE};
@@ -835,9 +962,97 @@ impl Panel {
             .map(|p| p.iter().map(|f| (f.read)(s)).collect())
             .collect();
         self.values = self.baseline.clone();
+        self.profile_names = s.profiles.iter().map(|p| p.name.clone()).collect();
+        self.saved_names.clone_from(&self.profile_names);
+        self.selected_profile = self
+            .next_profile
+            .take()
+            .unwrap_or(self.selected_profile)
+            .min(self.profile_names.len().saturating_sub(1));
+        self.confirm_delete = false;
         self.build_page()?;
         self.note("Settings saved");
         Ok(())
+    }
+    fn apply_profile_edits(&mut self, next: &mut Settings, id: u16) -> Result<Option<usize>> {
+        let slot = self.selected_profile;
+        let create = id == FIELD + NEW_PROFILE as u16 * STRIDE + 1;
+        let action = id
+            .checked_sub(FIELD + PROFILE_ACTIONS as u16 * STRIDE)
+            .filter(|n| *n < 5);
+        for (index, (profile, name)) in next
+            .profiles
+            .iter_mut()
+            .zip(&self.profile_names)
+            .enumerate()
+        {
+            if action == Some(4) && index == slot {
+                continue;
+            }
+            if !crate::profiles::valid_name(name.trim()) {
+                self.selected_profile = index;
+                self.page = PROFILES;
+                self.build_page()?;
+                unsafe {
+                    let _ = SetFocus(Some(self.rows[PROFILE_NAME].controls[0]));
+                }
+                self.note("Enter a profile name of 1–32 characters.");
+                return Ok(None);
+            }
+            profile.name = name.trim().to_owned();
+        }
+        let mut select = slot;
+        if create {
+            let name = self.values[PROFILES][NEW_PROFILE].trim();
+            if !crate::profiles::valid_name(name) {
+                self.note("Give the new profile a name of 1–32 characters.");
+                unsafe {
+                    let _ = SetFocus(Some(self.rows[NEW_PROFILE].controls[0]));
+                }
+                return Ok(None);
+            }
+            select = next.profiles.len();
+            next.preferred_profile = Some(select);
+            next.profiles.push(crate::profiles::Profile {
+                name: name.to_owned(),
+                effects: crate::profiles::Effects::capture(next),
+            });
+        } else if let Some(action) = action {
+            if slot >= next.profiles.len() {
+                return Ok(None);
+            }
+            match action {
+                0 => {
+                    crate::profiles::recall(next, slot);
+                }
+                1 => {
+                    next.profiles[slot].effects = crate::profiles::Effects::capture(next);
+                    next.preferred_profile = Some(slot);
+                }
+                2 if slot > 0 => {
+                    select = slot - 1;
+                    crate::profiles::move_profile(next, slot, select);
+                }
+                3 if slot + 1 < next.profiles.len() => {
+                    select = slot + 1;
+                    crate::profiles::move_profile(next, slot, select);
+                }
+                4 if self.confirm_delete => {
+                    crate::profiles::remove_profile(next, slot);
+                }
+                4 => {
+                    self.confirm_delete = true;
+                    set_text(self.rows[PROFILE_ACTIONS].controls[4], "Confirm");
+                    self.note(&format!(
+                        "Delete “{}”? Click Confirm to remove it.",
+                        next.profiles[slot].name
+                    ));
+                    return Ok(None);
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some(select))
     }
     fn scroll_to(&mut self, y: i32) {
         let v = y.clamp(0, self.limit);
@@ -868,6 +1083,17 @@ impl Panel {
             Event::Edited => {
                 if self.capture() {
                     self.sync_mode_selection();
+                    self.dirty();
+                }
+            }
+            Event::Selection(id, index)
+                if self.page == PROFILES && id == FIELD + PROFILE_LIST as u16 * STRIDE =>
+            {
+                if index >= 0 && (index as usize) < self.profile_names.len() {
+                    self.capture();
+                    self.selected_profile = index as usize;
+                    self.confirm_delete = false;
+                    self.build_page()?;
                     self.dirty();
                 }
             }
@@ -919,9 +1145,10 @@ impl Panel {
             Event::Click(ADVANCED) => shared.commands.borrow_mut().push(Command::EditConfig),
             Event::Click(id)
                 if id == APPLY
-                    || (self.page == PROFILES
+                    || self.page == PROFILES
                         && id >= FIELD
-                        && matches!((id - FIELD) % STRIDE, 1 | 2)) =>
+                        && ((id - FIELD) / STRIDE == PROFILE_ACTIONS as u16
+                            || id == FIELD + NEW_PROFILE as u16 * STRIDE + 1) =>
             {
                 self.capture();
                 let mut next = s.clone();
@@ -937,30 +1164,16 @@ impl Panel {
                             }
                             self.reveal_row(i);
                             unsafe {
-                                let _ = SetFocus(Some(self.rows[i].controls[0]));
+                                let _ = SetFocus(self.rows[i].controls.last().copied());
                             }
                             self.note(&format!("{} · {error}", f.label));
                             return Ok(None);
                         }
                     }
                 }
-                if id != APPLY {
-                    let row = ((id - FIELD) / STRIDE) as usize;
-                    let Some(Input::Profile(slot)) = PAGES[PROFILES].get(row).map(|f| &f.input)
-                    else {
-                        return Ok(None);
-                    };
-                    let slot = *slot;
-                    if slot >= next.profiles.len() {
-                        return Ok(None);
-                    }
-                    if (id - FIELD) % STRIDE == 1 {
-                        let effects = next.profiles[slot].effects.clone();
-                        effects.apply(&mut next);
-                    } else {
-                        next.profiles[slot].effects = crate::profiles::Effects::capture(&next);
-                    }
-                }
+                let Some(select) = self.apply_profile_edits(&mut next, id)? else {
+                    return Ok(None);
+                };
                 if let Some(catalog) = self.selected_catalog()
                     && (s.device != next.device
                         || s.width != next.width
@@ -978,11 +1191,13 @@ impl Panel {
                     self.note(&reason);
                     return Ok(None);
                 }
+                self.next_profile = Some(select);
                 return Ok(Some(next));
             }
             Event::Click(id) if (TAB..TAB + TABS.len() as u16).contains(&id) => {
                 self.capture();
                 self.page = (id - TAB) as usize;
+                self.confirm_delete = false;
                 if self.page == CAPTURE {
                     match Devices::scan() {
                         Ok(scan) => self.scan = Some(scan),
@@ -1261,6 +1476,16 @@ unsafe extern "system" fn proc<const IS_PANEL: bool>(
                 }
                 return LRESULT(0);
             }
+            WM_HSCROLL if lp.0 != 0 => {
+                let bar = HWND(lp.0 as *mut _);
+                if let Ok(edit) = GetDlgItem(Some(hwnd), GetDlgCtrlID(bar) + 1) {
+                    let pos = SendMessageW(bar, TBM_GETPOS, None, None).0.to_string();
+                    if caption(edit) != pos {
+                        set_text(edit, &pos);
+                    }
+                }
+                return LRESULT(0);
+            }
             WM_VSCROLL => {
                 let mut s = SCROLLINFO {
                     cbSize: size_of::<SCROLLINFO>() as u32,
@@ -1341,6 +1566,72 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sliders_and_profile_library_use_real_controls() -> Result<()> {
+        let mut s = Settings::default();
+        let ui = Ui::create(&s, None)?;
+        let shared = &ui.shared;
+        let mut p = Panel::new(ui.window, shared, &s)?;
+        p.event(Event::Click(TAB + RTX as u16), &s, shared)?;
+        let index = PAGES[RTX]
+            .iter()
+            .position(|f| f.label == "Strength")
+            .unwrap();
+        let (bar, edit) = (p.rows[index].controls[0], p.rows[index].controls[1]);
+        unsafe {
+            SendMessageW(bar, TBM_SETPOS, Some(WPARAM(1)), Some(LPARAM(0)));
+            SendMessageW(p.body, WM_HSCROLL, None, Some(LPARAM(bar.0 as isize)));
+        }
+        assert_eq!(caption(edit), "0");
+        set_text(edit, "101");
+        assert!(p.event(Event::Click(APPLY), &s, shared)?.is_none());
+        set_text(edit, "47");
+        p.event(Event::Edited, &s, shared)?;
+        assert_eq!(unsafe { SendMessageW(bar, TBM_GETPOS, None, None) }.0, 47);
+        p.select_profiles()?;
+        let create = FIELD + NEW_PROFILE as u16 * STRIDE + 1;
+        let actions = FIELD + PROFILE_ACTIONS as u16 * STRIDE;
+        let commit = |p: &mut Panel, s: &mut Settings, id| -> Result<()> {
+            *s = p
+                .event(Event::Click(id), s, shared)?
+                .expect("valid settings");
+            p.saved(s)
+        };
+        assert!(p.event(Event::Click(create), &s, shared)?.is_none());
+        set_text(p.rows[NEW_PROFILE].controls[0], "Night drive");
+        commit(&mut p, &mut s, create)?;
+        assert_eq!(s.profiles.len(), 4);
+        assert_eq!(
+            (s.profiles[3].name.as_str(), s.rtx_strength),
+            ("Night drive", 47)
+        );
+        assert_eq!(crate::profiles::active(&s), Some(3));
+        set_text(p.rows[PROFILE_NAME].controls[0], "Night");
+        commit(&mut p, &mut s, actions + 2)?;
+        assert_eq!(s.profiles[2].name, "Night");
+        assert_eq!(crate::profiles::active(&s), Some(2));
+        s.rtx_strength = 12;
+        commit(&mut p, &mut s, actions)?;
+        assert_eq!(s.rtx_strength, 47);
+        s.rtx_strength = 31;
+        commit(&mut p, &mut s, actions + 1)?;
+        s.rtx_strength = 68;
+        commit(&mut p, &mut s, actions)?;
+        assert_eq!(s.rtx_strength, 31);
+        while !s.profiles.is_empty() {
+            assert!(p.event(Event::Click(actions + 4), &s, shared)?.is_none());
+            commit(&mut p, &mut s, actions + 4)?;
+        }
+        let mut restored: Settings = serde_json::from_str(&serde_json::to_string(&s)?)?;
+        assert!(restored.profiles.is_empty());
+        assert!(!crate::profiles::recall(&mut restored, 0));
+        set_text(p.rows[NEW_PROFILE].controls[0], "Fresh start");
+        commit(&mut p, &mut s, create)?;
+        assert_eq!(s.profiles[0].name, "Fresh start");
+        assert_eq!(p.selected_profile, 0);
+        Ok(())
+    }
+
     #[test]
     fn settings_title_drag_stays_in_owner_and_preserves_controls() -> Result<()> {
         let settings = Settings {

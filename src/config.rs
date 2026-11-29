@@ -217,7 +217,8 @@ pub enum BarPosition {
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     #[serde(default = "crate::profiles::defaults")]
-    pub profiles: [crate::profiles::Profile; 3],
+    pub profiles: Vec<crate::profiles::Profile>,
+    pub preferred_profile: Option<usize>,
     pub render_adapter: Option<String>,
     pub auto_capture_mode: bool,
     pub device: String,
@@ -229,6 +230,7 @@ pub struct Settings {
     pub audio_output: Option<String>,
     pub audio_delay_ms: u32,
     pub volume: u32,
+    pub volume_step: u32,
     pub fullscreen: bool,
     pub window_fill: bool,
     pub settings_position: Option<[f64; 2]>,
@@ -293,6 +295,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             profiles: crate::profiles::defaults(),
+            preferred_profile: None,
             render_adapter: None,
             auto_capture_mode: false,
             device: "Elgato HD60 X".into(),
@@ -304,6 +307,7 @@ impl Default for Settings {
             audio_output: None,
             audio_delay_ms: 0,
             volume: 70,
+            volume_step: 5,
             fullscreen: false,
             window_fill: false,
             settings_position: None,
@@ -632,6 +636,10 @@ impl Args {
             "Comparison divider must be between 5% and 95%"
         );
         ensure!(settings.volume <= 100, "Volume must be between 0 and 100");
+        ensure!(
+            (1..=25).contains(&settings.volume_step),
+            "Volume shortcut step must be 1–25%"
+        );
         ensure!(
             settings.audio_delay_ms <= 500,
             "Audio delay must be between 0 and 500 ms"

@@ -33,7 +33,11 @@ pub enum Input {
     Number,
     Device(super::devices::Kind),
     NativeMode,
-    Profile(usize),
+    ProfileList,
+    ProfileName,
+    ProfileActions,
+    NewProfile,
+    Slider(u32, u32),
     Benchmark,
     Reading(usize),
 }
@@ -145,25 +149,34 @@ const fn action(label: &'static str, hint: &'static str, input: Input) -> Field 
         write: |_, _| Ok(()),
     }
 }
-macro_rules! profile {
-    ($n:literal,$title:literal) => {
+macro_rules! slider {
+    ($name:literal, $hint:literal, $field:ident, $min:literal, $max:literal) => {
         Field {
-            label: $title,
-            hint: "Rename, recall or store these effects.",
-            input: Input::Profile($n),
-            read: |s| s.profiles[$n].name.clone(),
-            write: |s, v| {
-                let name = v.trim();
-                ensure!(
-                    !name.is_empty() && name.chars().count() <= 32,
-                    "Enter a name of 1–32 characters"
+            label: $name,
+            hint: $hint,
+            input: Input::Slider($min, $max),
+            read: |s| s.$field.to_string(),
+            write: |s, text| {
+                let range = $min..=$max;
+                let message = concat!(
+                    "Enter a value from ",
+                    stringify!($min),
+                    " to ",
+                    stringify!($max),
+                    "%"
                 );
-                s.profiles[$n].name = name.to_owned();
+                let value: u32 = text.trim().parse().context(message)?;
+                ensure!(range.contains(&value), message);
+                s.$field = value;
                 Ok(())
             },
         }
     };
 }
+pub const PROFILE_LIST: usize = 0;
+pub const PROFILE_NAME: usize = 1;
+pub const PROFILE_ACTIONS: usize = 2;
+pub const NEW_PROFILE: usize = 3;
 pub const PAGES: [&[Field]; 8] = [
     &[
         toggle!(
@@ -200,12 +213,12 @@ pub const PAGES: [&[Field]; 8] = [
             |v| (0.0..=8.0).contains(&v),
             "Enter a threshold from 0 to 8"
         ),
-        number!(
+        slider!(
             "Inference budget",
             "Percent of each generated frame slot.",
             fg_budget_percent,
-            |v| (25..=100).contains(&v),
-            "Enter a budget from 25 to 100%"
+            25,
+            100
         ),
         toggle!(
             "Scene-cut detection",
@@ -245,12 +258,12 @@ pub const PAGES: [&[Field]; 8] = [
                 Ok(())
             },
         },
-        number!(
+        slider!(
             "Strength",
             "Effect intensity · 0–100%",
             rtx_strength,
-            |v| v <= 100,
-            "Enter a strength from 0 to 100%"
+            0,
+            100
         ),
         number!(
             "Output height",
@@ -273,12 +286,12 @@ pub const PAGES: [&[Field]; 8] = [
         ),
         choices!("DLSS 5 working size", "Higher resolutions use more GPU time.", neural_height,
             ["Up to 720p" => 720, "Up to 1080p" => 1080]),
-        number!(
+        slider!(
             "DLSS 5 blend",
             "Amount of the enhanced picture · 0–100%",
             neural_strength,
-            |v| v <= 100,
-            "Enter a blend from 0 to 100%"
+            0,
+            100
         ),
     ],
     &[
@@ -286,25 +299,19 @@ pub const PAGES: [&[Field]; 8] = [
             "Preview filter", "Resample the final image for the window.", scale,
             ["Nearest" => Scale::Nearest, "Linear" => Scale::Linear, "Sharp" => Scale::Sharp, "FSR 1" => Scale::Fsr1]
         ),
-        number!(
+        slider!(
             "FSR 1 sharpness",
             "Sharpen the upscaled image · 0 turns sharpening off.",
             fsr_sharpness,
-            |v| v <= 100,
-            "Enter FSR sharpness from 0 to 100%"
+            0,
+            100
         ),
         toggle!(
             "Vertical sync",
             "Sync presentation to the display refresh.",
             vsync
         ),
-        number!(
-            "HDMI volume",
-            "Playback volume · 0–100%",
-            volume,
-            |v| v <= 100,
-            "Enter a volume from 0 to 100%"
-        ),
+        slider!("HDMI volume", "Playback volume · 0–100%", volume, 0, 100),
         number!(
             "Audio delay",
             "Delay playback · 0–500 ms",
@@ -355,6 +362,13 @@ pub const PAGES: [&[Field]; 8] = [
             "Show shortcuts beside the windowed controls.",
             show_keybinds
         ),
+        slider!(
+            "Volume shortcut step",
+            "Volume change per ↑ or ↓ press.",
+            volume_step,
+            1,
+            25
+        ),
     ],
     &[
         toggle!(
@@ -382,12 +396,12 @@ pub const PAGES: [&[Field]; 8] = [
             "Busiest GPU engine and dedicated memory.",
             hud_gpu
         ),
-        number!(
+        slider!(
             "HUD size",
             "Drag an edge or corner · 75–150%",
             hud_scale_percent,
-            |v| (75..=150).contains(&v),
-            "Enter a HUD size from 75 to 150%"
+            75,
+            150
         ),
         choices!("Windowed performance", "Fullscreen uses your floating HUD position.", hud_docked,
             ["Floating HUD" => false, "Right dock" => true]),
@@ -475,19 +489,36 @@ pub const PAGES: [&[Field]; 8] = [
         },
     ],
     &[
-        profile!(0, "Profile 1"),
-        profile!(1, "Profile 2"),
-        profile!(2, "Profile 3"),
+        action(
+            "Saved profiles",
+            "Keys 1–9 recall the first nine profiles.",
+            Input::ProfileList,
+        ),
+        action(
+            "Profile name",
+            "Rename the selection with Apply & save.",
+            Input::ProfileName,
+        ),
+        action(
+            "Selected profile",
+            "Update stores the current picture and frame gen settings.",
+            Input::ProfileActions,
+        ),
+        action(
+            "New profile",
+            "Name a copy of your current effects.",
+            Input::NewProfile,
+        ),
     ],
     &[
         choices!("Original side", "The other side shows the enabled effects below.", compare_side,
           ["Left" => OriginalSide::Left, "Right" => OriginalSide::Right, "Top" => OriginalSide::Top, "Bottom" => OriginalSide::Bottom]),
-        number!(
+        slider!(
             "Divider position",
             "Percent from the left or top · 5–95%",
             compare_divider,
-            |v| (5..=95).contains(&v),
-            "Enter a position from 5 to 95%"
+            5,
+            95
         ),
         toggle!(
             "Frame generation",

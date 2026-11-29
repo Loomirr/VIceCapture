@@ -1224,7 +1224,7 @@ fn update_panel_status(
             },
             &audio,
             &capture,
-            &format!("Active · {current}     |     1–3 to recall during playback"),
+            &format!("Active · {current}     |     1–9 to recall during playback"),
             &playback.video.adapter,
         );
     }
@@ -1279,12 +1279,9 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
             let was_tracking = settings.stats && settings.hud_timing;
             if matches!(
                 command,
-                Command::FrameGen
-                    | Command::Rtx
-                    | Command::Fullscreen
-                    | Command::Scale
-                    | Command::UseProfile(_)
-            ) {
+                Command::FrameGen | Command::Rtx | Command::Fullscreen | Command::Scale
+            ) || matches!(command, Command::UseProfile(i) if ui.panel.is_none() && i < settings.profiles.len())
+            {
                 playback.cancel_trial(&settings, "Test canceled · playback settings changed");
             }
             if playback.compare && matches!(command, Command::Settings | Command::Profiles) {
@@ -1314,9 +1311,8 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     }
                 }
                 Command::UseProfile(index) => {
-                    if ui.panel.is_none() {
-                        let mut next = settings.clone();
-                        settings.profiles[index].effects.apply(&mut next);
+                    let mut next = settings.clone();
+                    if ui.panel.is_none() && profiles::recall(&mut next, index) {
                         playback.effects_changed(&settings, &next);
                         settings = next;
                         ui.reveal();
@@ -1401,7 +1397,8 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 }
                 Command::Volume(volume) => settings.volume = volume,
                 Command::ChangeVolume(step) => {
-                    settings.volume = (settings.volume as i32 + step).clamp(0, 100) as u32;
+                    settings.volume = (settings.volume as i32 + step * settings.volume_step as i32)
+                        .clamp(0, 100) as u32;
                     ui.reveal();
                 }
                 Command::Scale => {

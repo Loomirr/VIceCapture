@@ -119,8 +119,10 @@ These are isolated model timings. A separate hidden test sends synthetic capture
 | RTX Video Super Resolution | Press **R** to toggle. Hold **C** to compare the original capture and processed output. Set model, strength, and output height in **Picture**. **Compare latency** measures RTX off and on using the current feed. |
 | FSR 1 spatial upscaling | Select **Display → Preview filter → FSR 1** and adjust sharpness. It runs on the selected GPU, including GeForce. |
 | Frame generation tuning | Choose the engine, quality, duplicate sensitivity, inference budget, and NVIDIA scene-cut detection in **Frame gen**. |
-| Quick profiles | Press **P** to name and store three effects presets. Press **1–3** to recall one during playback. |
-| Audio and overlay | **M** mutes and **↑ / ↓** adjust volume. Set audio delay under **Display**. **Controls** sets the hover bar's edge and timeout. **HUD** selects timing, CPU, RAM, GPU load, and VRAM. |
+| Quick profiles | Press **P** to create a named preset from your current picture and frame generation settings. Use, update, rename, delete, or reorder saved profiles here. **1–9** recall the first nine in list order. |
+| Audio and overlay | Drag the volume slider or click its number and type a level. **M** mutes. **↑ / ↓** use the step you set under **Controls**. Set audio delay under **Display**. **HUD** selects timing, CPU, RAM, GPU load, and VRAM. |
+
+Percentage settings have a slider and a number box. For an exact RTX strength, DLSS 5 blend, FSR 1 sharpness, or compare position, type the value and choose **Apply & save**.
 
 NVIDIA VFG and RTX Video Super Resolution require a compatible Maxine Video Effects runtime installed separately. Set `sdk_dir` in the settings file or pass `--sdk-dir`. Use `rtx_sdk_dir` if your VSR runtime lives elsewhere. FSR 1 and the built-in optical-flow engine work without a Maxine installation. [NVIDIA VFG documentation](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html) · [AMD FSR 1 source](https://github.com/GPUOpen-Effects/FidelityFX-FSR/tree/a21ffb8f6c13233ba336352bdff293894c706575) · [FSR license](third_party/fsr1/license.txt)
 

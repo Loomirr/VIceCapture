@@ -12,7 +12,7 @@ const KEYS: &[(&str, &str)] = &[
     ("↑ ↓", "Volume"),
     ("F10", "Settings"),
     ("P", "Profiles"),
-    ("1–3", "Load profile"),
+    ("1–9", "Load profile"),
     ("H", "Toolbar"),
     ("Esc", "Back"),
 ];
