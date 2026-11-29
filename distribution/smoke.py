@@ -9,9 +9,13 @@ import tempfile
 from zipfile import ZipFile
 
 
-def test_package(archive, adapter, nvidia):
-    expected = archive.with_suffix(".zip.sha256").read_text().split()[0]
-    if sha256(archive.read_bytes()).hexdigest() != expected:
+def test_package(archive, adapter, nvidia, expected=None):
+    if expected is None:
+        legacy = archive.with_suffix(".zip.sha256")
+        if not legacy.is_file():
+            raise ValueError("Pass --zip-sha256 with the ZIP hash printed by package.py or in the release notes")
+        expected = legacy.read_text().split()[0]
+    if sha256(archive.read_bytes()).hexdigest() != expected.lower():
         raise RuntimeError("Archive checksum mismatch")
     with tempfile.TemporaryDirectory(prefix="vice-release-") as directory:
         root = Path(directory)
@@ -75,7 +79,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("zip", type=Path)
     parser.add_argument("--adapter", required=True)
+    parser.add_argument("--zip-sha256", help="expected ZIP hash from packaging or the release notes")
     parser.add_argument("--nvidia", type=Path, nargs=3, metavar=("MAXINE", "DLSS_FG", "DLSS_NR"),
                         help="also verify first-run discovery with three installed model directories")
     args = parser.parse_args()
-    test_package(args.zip.resolve(), args.adapter, args.nvidia)
+    test_package(args.zip.resolve(), args.adapter, args.nvidia, args.zip_sha256)

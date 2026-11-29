@@ -2,6 +2,7 @@
 
 First run python effects/build.py and python effects/build.py --portable to prepare both bridges and notices.
 Requirements: Python 3.11+, Rust MSVC and the Windows SDK.
+Upload the ZIP to GitHub and paste the printed SHA-256 block at the bottom of the release notes.
 """
 import hashlib
 import json
@@ -61,6 +62,15 @@ def rust_notices():
     return "\n\n".join(parts).encode("utf-8")
 
 
+def checksum_footer(archive):
+    with ZipFile(archive) as z, z.open("VIce Capture/VIce Capture.exe") as exe:
+        exe_hash = hashlib.file_digest(exe, "sha256").hexdigest()
+    with archive.open("rb") as stream:
+        zip_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+    return (f"## SHA-256\n\n```text\n{exe_hash}  VIce Capture.exe\n"
+            f"{zip_hash}  {archive.name}\n```")
+
+
 def package():
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
     OUT.mkdir(parents=True, exist_ok=True)
@@ -106,9 +116,8 @@ def package():
             if z.testzip() or set(z.namelist()) != {"VIce Capture/" + n for n in files}:
                 raise RuntimeError("Release archive failed verification")
         staged.replace(archive)
-    sha = hashlib.sha256(archive.read_bytes()).hexdigest()
-    archive.with_suffix(".zip.sha256").write_text(f"{sha}  {archive.name}\n", encoding="ascii")
-    print(f"{archive.name}  {archive.stat().st_size:,} bytes  SHA-256 {sha}")
+    print(f"{archive.name}  {archive.stat().st_size:,} bytes\n")
+    print(checksum_footer(archive))
 
 
 if __name__ == "__main__":
