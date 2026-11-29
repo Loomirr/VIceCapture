@@ -8,6 +8,8 @@ I built VIce Capture to play console games through a capture card on my PC. I wa
 
 On Windows, double-click **VIceCapture.exe**. It opens a small preview with controls underneath. Press **F11** for fullscreen and move the pointer to the bottom edge to bring the controls back. Press **F10** or right-click for Settings.
 
+The windowed control bar shows keyboard shortcuts on the left. To put FPS, latency, and system usage on the right side of the bar, choose **Settings → HUD → Windowed performance → Right dock**, enable **Performance overlay**, and select **Apply & save**. Press **O** to show or hide performance. Fullscreen uses your saved floating HUD position. Smaller windows put the shortcuts and readings below the controls. You can hide the shortcut legend under **Settings → Controls → Keyboard shortcuts**.
+
 If you're building from source, use stable Rust with the MSVC toolchain, Visual Studio C++ Build Tools, and the Windows SDK. Run `cargo build --release --locked`, then open `target\release\VIceCapture.exe`.
 
 1. In **Settings → Capture**, choose your video input and audio devices. Select **USB capture mode** to pick a resolution, frame rate, and pixel format reported by the active card. Choose **Apply & save** to switch the live preview. When changing to a different video device, apply that device first to load its list. You can also enter dimensions and fractional rates by hand. The tab shows the native USB mode negotiated with the driver.
@@ -89,6 +91,8 @@ A standalone Direct3D 12 test on the 5070 Ti loaded the original NVIDIA-signed D
 | 1080p | 4.90 ms | 5.62 ms |
 | 1440p | 7.37 ms | 8.37 ms |
 | 4K | 17.08 ms | 17.73 ms |
+
+On the same 5070 Ti, a separate test using the preview's Direct3D 11 API completed NGX discovery and initialization, but feature creation returned `NVSDK_NGX_Result_FAIL_NotInitialized`. The verified Direct3D 12 path still needs to receive live capture frames and return the enhanced image ahead of interpolation.
 
 The preview's **Picture** tab reports research status. For a live integration, I’d start with 1080p processing once per distinct capture, before frame generation, and compare HUD clarity, motion trails, and original-frame latency with the effect on and off. This test measured the isolated effect. Capture, guidance, color conversion, frame generation, and display add their own costs.
 

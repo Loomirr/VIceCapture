@@ -170,7 +170,7 @@ impl Stats {
                 generated: generated as f64 / seconds,
                 skipped,
             },
-            format!("Receive → Present p95 {lag}"),
+            lag,
         ))
     }
 

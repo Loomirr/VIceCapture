@@ -1353,7 +1353,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 redraw = true;
             }
         }
-        if let Some((rates, age)) = metrics.update(inbox.counts()) {
+        if let Some((rates, lag)) = metrics.update(inbox.counts()) {
             ui.view(|v| {
                 v.framegen = !matches!(playback.generation, Generation::Off);
                 v.xess_presentation = playback.owns_presentation();
@@ -1379,12 +1379,20 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
             }
             if settings.stats {
                 let mut rows = vec![];
+                let mut dock_stats = Vec::new();
                 if settings.hud_timing {
+                    if settings.hud_docked {
+                        dock_stats.push(format!("Latency p95  {lag}"));
+                    }
                     let mut generation = format!("Generated {:.1} FPS", rates.generated);
                     if rates.skipped >= 0.5 {
                         generation.push_str(&format!("  ·  Skipped {:.0}/s", rates.skipped));
                     }
-                    rows.extend([generation, age, playback.generation_status(&settings)]);
+                    rows.extend([
+                        generation,
+                        format!("Receive → Present p95 {lag}"),
+                        playback.generation_status(&settings),
+                    ]);
                     let requested_rate = settings
                         .target_fps
                         .fps()
@@ -1411,18 +1419,20 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     }
                 }
                 if needs_sample {
-                    rows.extend(
-                        hardware
-                            .as_ref()
-                            .map(|m| m.sample())
-                            .unwrap_or_default()
-                            .rows(&settings, playback.video.dedicated_memory),
-                    );
+                    let sample = hardware.as_ref().map(|m| m.sample()).unwrap_or_default();
+                    rows.extend(sample.rows(&settings, playback.video.dedicated_memory, false));
+                    if settings.hud_docked {
+                        dock_stats.extend(sample.rows(
+                            &settings,
+                            playback.video.dedicated_memory,
+                            true,
+                        ));
+                    }
                 }
                 if rows.is_empty() {
                     rows.push("No HUD metrics selected".into());
                 }
-                ui.set_stats(rows, settings.hud_timing.then_some(rates));
+                ui.set_stats(rows, settings.hud_timing.then_some(rates), dock_stats);
             }
         }
         if ui.hud_changed() || Instant::now() >= next_overlay {

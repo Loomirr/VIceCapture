@@ -225,14 +225,20 @@ fn pair(used: u64, total: u64) -> String {
     )
 }
 impl Sample {
-    pub fn rows(self, settings: &crate::config::Settings, capacity: u64) -> Vec<String> {
+    pub fn rows(
+        self,
+        settings: &crate::config::Settings,
+        capacity: u64,
+        compact: bool,
+    ) -> Vec<String> {
         let mut rows = Vec::new();
         if settings.hud_cpu {
             rows.push(format!("CPU  {}", percent(self.cpu)));
         }
         if settings.hud_memory {
             rows.push(format!(
-                "System RAM  {}",
+                "{}  {}",
+                if compact { "RAM" } else { "System RAM" },
                 self.ram.map_or_else(|| "—".into(), |(u, t)| pair(u, t))
             ));
             rows.push(format!(
@@ -244,7 +250,8 @@ impl Sample {
         if settings.hud_gpu {
             rows.push(format!("GPU  {}", percent(self.gpu)));
             rows.push(format!(
-                "Dedicated VRAM  {}",
+                "{}  {}",
+                if compact { "VRAM" } else { "Dedicated VRAM" },
                 self.vram
                     .filter(|_| capacity > 0)
                     .map_or_else(|| "—".into(), |v| pair(v, capacity))

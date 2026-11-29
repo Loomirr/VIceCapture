@@ -1,5 +1,6 @@
 mod devices;
 mod fields;
+mod footer;
 mod hud;
 mod panel;
 use crate::chrome;
@@ -37,6 +38,7 @@ use crate::config::{BarPosition, Corner, Overlay, Scale, Settings};
 const MAIN: PCWSTR = w!("ViceCapture.Main");
 const CONTROLS: PCWSTR = w!("ViceCapture.Controls");
 const HUD: PCWSTR = w!("ViceCapture.Hud");
+const FOOTER: PCWSTR = w!("ViceCapture.Footer");
 const VIDEO: PCWSTR = w!("ViceCapture.Video");
 const BLACK: COLORREF = rgb(17, 15, 24);
 const PANEL: COLORREF = rgb(29, 26, 39);
@@ -78,6 +80,7 @@ pub struct View {
     pub signal: String,
     pub warning: bool,
     pub stats: Vec<String>,
+    pub dock_stats: Vec<String>,
     pub rates: Option<crate::timing::FrameRates>,
     pub fullscreen: bool,
     pub framegen: bool,
@@ -104,6 +107,7 @@ impl View {
             warning: false,
             rates: None,
             stats: vec!["Waiting for frames".into()],
+            dock_stats: Vec::new(),
             fullscreen: false,
             framegen: false,
             target: settings.target_fps,
@@ -131,6 +135,7 @@ struct Shared {
     hud_layout: Cell<Option<(hud::Layout, u32)>>,
     hud_drag: Cell<Option<hud::Drag>>,
     hud_changed: Cell<bool>,
+    footer: Cell<footer::Layout>,
 }
 
 impl Shared {
@@ -142,6 +147,7 @@ impl Shared {
             hud_layout: Cell::default(),
             hud_drag: Cell::default(),
             hud_changed: Cell::default(),
+            footer: Cell::default(),
         }
     }
 }
@@ -153,6 +159,9 @@ pub struct Ui {
     _graphics: chrome::Graphics,
     toolbar: HWND,
     dock: HWND,
+    footer: HWND,
+    footer_rect: RECT,
+    footer_visible: bool,
     hud: HWND,
     shared: Box<Shared>,
     placement: Option<WINDOWPLACEMENT>,
@@ -179,6 +188,7 @@ impl Ui {
             register(instance, MAIN, main_proc)?;
             register(instance, CONTROLS, toolbar_proc)?;
             register(instance, HUD, hud::proc)?;
+            register(instance, FOOTER, footer::proc)?;
             register(instance, VIDEO, video_proc)?;
             let window = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
@@ -244,9 +254,10 @@ impl Ui {
                     popup(HUD)?,
                     child(VIDEO, true)?,
                     child(CONTROLS, false)?,
+                    child(FOOTER, false)?,
                 ))
             })();
-            let (toolbar, hud, video_window, dock) = match windows {
+            let (toolbar, hud, video_window, dock, footer) = match windows {
                 Ok(windows) => windows,
                 Err(error) => {
                     let _ = DestroyWindow(window);
@@ -261,6 +272,9 @@ impl Ui {
                 panel: None,
                 _graphics: graphics,
                 toolbar,
+                footer,
+                footer_rect: RECT::default(),
+                footer_visible: false,
                 dock,
                 hud,
                 shared,
@@ -299,7 +313,12 @@ impl Ui {
         }
     }
 
-    pub fn set_stats(&self, rows: Vec<String>, rates: Option<crate::timing::FrameRates>) {
+    pub fn set_stats(
+        &self,
+        rows: Vec<String>,
+        rates: Option<crate::timing::FrameRates>,
+        dock_stats: Vec<String>,
+    ) {
         let mut caption = rates.map_or_else(String::new, |r| {
             format!(
                 "Input {:.1} FPS · Unique {:.1} FPS · Output {:.1} FPS · ",
@@ -313,7 +332,13 @@ impl Ui {
         self.view(|view| {
             view.stats = rows;
             view.rates = rates;
+            view.dock_stats = dock_stats;
         });
+        if self.footer_visible && self.shared.footer.get().stats_width > 0 {
+            unsafe {
+                let _ = InvalidateRect(Some(self.footer), None, false);
+            }
+        }
     }
 
     pub fn commands(&self) -> Vec<Command> {
@@ -500,6 +525,12 @@ impl Ui {
             let width = (730 * dpi / 96).min(bounds.right - margin * 2);
             let height = 58 * dpi / 96;
             let fullscreen = self.placement.is_some();
+            let docked = settings.hud_docked && settings.stats && !fullscreen;
+            let footer = footer::Layout::new(bounds.right, dpi, settings, docked);
+            if self.shared.footer.replace(footer) != footer {
+                let _ = InvalidateRect(Some(self.footer), None, false);
+            }
+            let dock_height = footer.pixels(footer.height);
             let video_bounds = if fullscreen {
                 bounds
             } else {
@@ -507,7 +538,7 @@ impl Ui {
                     left: margin,
                     top: margin,
                     right: (bounds.right - margin).max(margin + 1),
-                    bottom: (bounds.bottom - height - margin * 2).max(margin + 1),
+                    bottom: (bounds.bottom - dock_height - margin * 2).max(margin + 1),
                 }
             };
             if self.video_rect != video_bounds {
@@ -527,9 +558,15 @@ impl Ui {
             if let Some(panel) = &mut self.panel {
                 panel.poll_devices();
                 let w = (720 * dpi / 96).min((video_bounds.right - video_bounds.left).max(1));
-                let h = (630 * dpi / 96).min((video_bounds.bottom - video_bounds.top).max(1));
+                // A short preview can share the footer's space while Settings is open.
+                let panel_bottom = if video_bounds.bottom - video_bounds.top < 360 * dpi / 96 {
+                    bounds.bottom - margin
+                } else {
+                    video_bounds.bottom
+                };
+                let h = (630 * dpi / 96).min((panel_bottom - video_bounds.top).max(1));
                 let left = (bounds.right - w) / 2;
-                let top = (video_bounds.top + video_bounds.bottom - h) / 2;
+                let top = (video_bounds.top + panel_bottom - h) / 2;
                 panel.position(
                     RECT {
                         left,
@@ -541,7 +578,23 @@ impl Ui {
                 )?;
             }
             let dock_left = (bounds.right - width) / 2;
-            let dock_top = bounds.bottom - margin - height;
+            let footer_top = bounds.bottom - margin - dock_height;
+            let dock_top = footer_top + footer.pixels(footer.control_y);
+            position(
+                self.footer,
+                HWND_BOTTOM,
+                RECT {
+                    left: 0,
+                    top: footer_top,
+                    right: bounds.right,
+                    bottom: bounds.bottom - margin,
+                },
+                &mut self.footer_rect,
+                &mut self.footer_visible,
+                !fullscreen
+                    && (settings.show_keybinds || docked)
+                    && !IsIconic(self.window).as_bool(),
+            )?;
             let dock_bounds = RECT {
                 left: dock_left,
                 top: dock_top,
@@ -550,7 +603,7 @@ impl Ui {
             };
             position(
                 self.dock,
-                HWND_TOP,
+                self.panel.as_ref().map_or(HWND_TOP, |p| p.hwnd),
                 dock_bounds,
                 &mut self.dock_rect,
                 &mut self.dock_visible,
@@ -661,6 +714,7 @@ impl Ui {
                 available
                     && owner_active
                     && settings.stats
+                    && !docked
                     && (self.shared.hud_drag.get().is_some()
                         || self.panel.as_ref().is_none_or(|panel| {
                             let mut p = RECT::default();

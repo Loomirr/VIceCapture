@@ -338,6 +338,11 @@ pub const PAGES: [&[Field]; 7] = [
             |v| (250..=10000).contains(&v),
             "Enter a delay from 250 to 10000 ms"
         ),
+        toggle!(
+            "Keyboard shortcuts",
+            "Show shortcuts beside the windowed controls.",
+            show_keybinds
+        ),
     ],
     &[
         toggle!(
@@ -372,6 +377,8 @@ pub const PAGES: [&[Field]; 7] = [
             |v| (75..=150).contains(&v),
             "Enter a HUD size from 75 to 150%"
         ),
+        choices!("Windowed performance", "Fullscreen uses your floating HUD position.", hud_docked,
+            ["Floating HUD" => false, "Right dock" => true]),
     ],
     &[
         Field {
