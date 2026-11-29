@@ -497,7 +497,7 @@ impl Panel {
                             controls.push(h);
                         }
                     }
-                    Input::Device(_) | Input::NativeMode => {
+                    Input::Device(_) | Input::Selector(_) | Input::NativeMode => {
                         let combo = ctrl(
                             self.body,
                             w!("COMBOBOX"),
@@ -513,9 +513,18 @@ impl Panel {
                             keys =
                                 fill_device_combo(combo, self.devices.choices(kind, value), value);
                         }
+                        if let Input::Selector(labels) = f.input {
+                            let items = labels
+                                .iter()
+                                .enumerate()
+                                .map(|(i, name)| (i.to_string(), (*name).to_owned()))
+                                .collect();
+                            keys = fill_device_combo(combo, items, value);
+                        }
                         controls.push(combo);
                     }
                     Input::Benchmark => controls.push(button(self.body, "Compare latency", base)?),
+                    Input::Notice(text) => controls.push(label(self.body, text, false)?),
                     Input::Reading(_) => controls.push(label(self.body, "—", false)?),
                     Input::Profile(_) => {
                         let h = ctrl(
@@ -563,10 +572,24 @@ impl Panel {
         use super::fields::{FG_CADENCE, FG_MULTIPLIER, FG_OUTPUT};
         if self.page == 0 {
             let fixed = self.values[0][FG_OUTPUT] == "0";
+            let experimental = self.values[0][1]
+                .parse::<usize>()
+                .is_ok_and(|index| index >= 3);
             for index in [FG_MULTIPLIER, FG_CADENCE] {
-                for &button in &self.rows[index].controls {
+                for (choice, &button) in self.rows[index].controls.iter().enumerate() {
                     unsafe {
-                        let _ = EnableWindow(button, fixed);
+                        let capped = experimental && index == FG_MULTIPLIER;
+                        let _ = EnableWindow(button, fixed && (!capped || choice == 0));
+                        if index == FG_MULTIPLIER {
+                            style(
+                                button,
+                                isize::from(if capped {
+                                    choice == 0
+                                } else {
+                                    self.values[0][index] == choice.to_string()
+                                }),
+                            );
+                        }
                     }
                 }
             }
@@ -718,7 +741,10 @@ impl Panel {
                     x,
                     top + 8,
                     end - x - if n > 1 { 3 } else { 0 },
-                    if matches!(field, Input::Device(_) | Input::NativeMode) {
+                    if matches!(
+                        field,
+                        Input::Device(_) | Input::Selector(_) | Input::NativeMode
+                    ) {
                         260
                     } else if matches!(field, Input::Number) {
                         24
@@ -739,7 +765,7 @@ impl Panel {
             let h = row.controls[0];
             let value = match PAGES[self.page][i].input {
                 Input::Number | Input::Profile(_) => Some(caption(h)),
-                Input::Device(_) => {
+                Input::Device(_) | Input::Selector(_) => {
                     let idx = unsafe { SendMessageW(h, CB_GETCURSEL, None, None) }.0 as usize;
                     row.keys.get(idx).cloned()
                 }
@@ -806,6 +832,7 @@ impl Panel {
             Event::Selection(id, index) => {
                 let old_device = self.values[CAPTURE][0].clone();
                 self.capture();
+                self.refresh_fixed_controls();
                 if self.page == CAPTURE && id == FIELD + CAP_MODE as u16 * STRIDE {
                     if index > 0
                         && let Some(mode) = self

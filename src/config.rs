@@ -97,6 +97,15 @@ pub enum Engine {
     Auto,
     Nvidia,
     OpticalFlow,
+    Dlss,
+    Fsr31,
+    Xess,
+}
+
+impl Engine {
+    pub fn experimental(self) -> bool {
+        matches!(self, Self::Dlss | Self::Fsr31 | Self::Xess)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
@@ -384,7 +393,7 @@ pub struct Args {
     /// Percentage of each interpolation slot available for inference.
     #[arg(long, value_parser = clap::value_parser!(u32).range(25..=100))]
     pub fg_budget_percent: Option<u32>,
-    /// Disable NVIDIA VFG's automatic scene-cut detection.
+    /// Disable scene-cut detection for Maxine and experimental frame generation.
     #[arg(long)]
     pub no_fg_scene_detection: bool,
     #[arg(long)]

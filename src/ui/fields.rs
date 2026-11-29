@@ -15,7 +15,7 @@ pub const FORMATS: [&str; 6] = ["", "NV12", "YUY2", "UYVY", "RGB32", "MJPG"];
 pub const PROFILES: usize = 6;
 pub const TABS: [&str; 7] = [
     "Frame gen",
-    "RTX video",
+    "Picture",
     "Display",
     "Controls",
     "HUD",
@@ -24,6 +24,8 @@ pub const TABS: [&str; 7] = [
 ];
 pub enum Input {
     Choices(&'static [&'static str]),
+    Selector(&'static [&'static str]),
+    Notice(&'static str),
     Number,
     Device(super::devices::Kind),
     NativeMode,
@@ -55,6 +57,12 @@ macro_rules! choices {
             }
         }
     };
+}
+const fn dropdown(mut field: Field) -> Field {
+    if let Input::Choices(labels) = field.input {
+        field.input = Input::Selector(labels);
+    }
+    field
 }
 macro_rules! toggle {
     ($name:literal, $hint:literal, $field:ident) => {
@@ -159,10 +167,12 @@ pub const PAGES: [&[Field]; 7] = [
             "Interpolate between captured frames.",
             framegen
         ),
-        choices!(
-            "Engine", "Auto tries NVIDIA VFG first.", engine,
-            ["Auto" => Engine::Auto, "NVIDIA VFG" => Engine::Nvidia, "Optical flow" => Engine::OpticalFlow]
-        ),
+        dropdown(choices!(
+            "Engine", "Experimental engines support up to 2×.", engine,
+            ["Auto" => Engine::Auto, "NVIDIA VFG" => Engine::Nvidia, "GPU optical flow" => Engine::OpticalFlow,
+             "NVIDIA DLSS FG (experimental)" => Engine::Dlss, "AMD FSR 3.1 FG (experimental)" => Engine::Fsr31,
+             "Intel XeSS-FG (experimental)" => Engine::Xess]
+        )),
         choices!(
             "Output mode", "Target FPS follows distinct incoming frames.", target_fps,
             ["Fixed" => FrameTarget::Fixed, "60 FPS" => FrameTarget::Fps60, "120 FPS" => FrameTarget::Fps120]
@@ -195,7 +205,7 @@ pub const PAGES: [&[Field]; 7] = [
         ),
         toggle!(
             "Scene-cut detection",
-            "NVIDIA VFG checks for abrupt cuts.",
+            "Reset interpolation across abrupt cuts.",
             fg_scene_detection
         ),
     ],
@@ -248,6 +258,11 @@ pub const PAGES: [&[Field]; 7] = [
         ),
         action("RTX off", "Original receipt to Present", Input::Reading(1)),
         action("RTX on", "Original receipt to Present", Input::Reading(2)),
+        action(
+            "DLSS 5 neural rendering",
+            "Picture enhancement",
+            Input::Notice("Unavailable · NVIDIA SDK required"),
+        ),
     ],
     &[
         choices!(
@@ -443,6 +458,21 @@ pub const PAGES: [&[Field]; 7] = [
 mod tests {
     use super::*;
     use clap::ValueEnum;
+    #[test]
+    fn engine_selector_round_trips_all_saved_engines() -> Result<()> {
+        let field = &PAGES[0][1];
+        for &engine in Engine::value_variants() {
+            let settings = Settings {
+                engine,
+                ..Default::default()
+            };
+            let mut restored = Settings::default();
+            (field.write)(&mut restored, &(field.read)(&settings))?;
+            assert_eq!(restored.engine, engine);
+        }
+        Ok(())
+    }
+
     #[test]
     fn all_sdk_models_can_be_selected_from_any_current_model() -> Result<()> {
         for &old in RtxMode::value_variants() {

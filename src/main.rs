@@ -4,6 +4,7 @@ mod audio;
 mod capture;
 mod chrome;
 mod config;
+mod experimental;
 mod nvidia;
 mod pacing;
 mod platform;
@@ -114,6 +115,7 @@ fn diagnostics(args: &Args, settings: Settings) -> Result<()> {
 enum Generation {
     Off,
     Nvidia(Box<nvidia::Vfg>),
+    Vendor(experimental::Vendor),
     OpticalFlow,
 }
 
@@ -121,6 +123,7 @@ impl Generation {
     fn label(&self) -> &'static str {
         match self {
             Self::Off => "Frame generation off",
+            Self::Vendor(v) => v.label(),
             Self::Nvidia(_) => "NVIDIA VFG",
             Self::OpticalFlow => "GPU optical flow",
         }
@@ -129,6 +132,16 @@ impl Generation {
     fn start(video: &mut Video, mode: Mode, settings: &Settings) -> Result<Self> {
         if !settings.framegen {
             return Ok(Self::Off);
+        }
+        if settings.engine.experimental() {
+            if settings.engine == Engine::Xess && settings.rtx {
+                bail!("Turn off RTX video enhancement to use the XeSS-FG presentation path");
+            }
+            return Ok(Self::Vendor(experimental::Vendor::new(
+                video,
+                mode,
+                settings.engine,
+            )?));
         }
         if settings.engine != Engine::OpticalFlow {
             let candidate = (|| -> Result<_> {
@@ -167,6 +180,7 @@ impl Generation {
 
     fn generate(&mut self, video: &Video, pair: &Scheduled, settings: &Settings) -> Result<()> {
         match self {
+            Self::Vendor(v) => v.generate(video, pair, settings.quality),
             Self::Nvidia(vfg) => vfg.generate(
                 (pair.previous.index, pair.previous.input.sequence),
                 (pair.anchor.index, pair.anchor.input.sequence),
@@ -269,7 +283,10 @@ impl Playback {
     fn generation_status(&self, settings: &Settings) -> String {
         let engine = self.generation.label();
         match (settings.target_fps.fps(), &self.generation) {
-            (Some(target), Generation::Nvidia(_) | Generation::OpticalFlow) => {
+            (
+                Some(target),
+                Generation::Nvidia(_) | Generation::OpticalFlow | Generation::Vendor(_),
+            ) => {
                 if settings.vsync && self.refresh > 0 && self.refresh < target {
                     format!(
                         "{engine} · Target {target} FPS · Display limit {} Hz",
@@ -304,7 +321,8 @@ impl Playback {
             next.engine,
             next.quality,
             next.fg_scene_detection,
-        ) {
+        ) || (next.engine == Engine::Xess && before.rtx != next.rtx)
+        {
             self.configure_generation(next);
         } else if (
             before.cadence,
@@ -350,11 +368,17 @@ impl Playback {
                 }
             }
         }
+        if !matches!(self.generation, Generation::Vendor(_)) {
+            self.video.clear_guidance();
+        }
         self.reset_pacing();
         eprintln!("{}", self.generation.label());
     }
 
     fn reset_pacing(&mut self) {
+        if let Generation::Vendor(v) = &mut self.generation {
+            v.reset();
+        }
         self.signature = None;
         self.pacing = Default::default();
         if let Some(scheduled) = &mut self.scheduled {
@@ -573,6 +597,7 @@ impl Playback {
                         eprintln!("{} failed. {error:#}", self.generation.label());
                         self.fg_error = Some(format!("Frame generation interrupted · {error:#}"));
                         self.generation = Generation::Off;
+                        self.video.clear_guidance();
                         if settings.engine == Engine::Auto {
                             self.video.prepare_flow()?;
                             self.generation = Generation::OpticalFlow;
@@ -591,6 +616,46 @@ impl Playback {
         )
     }
 
+    fn owns_presentation(&self) -> bool {
+        matches!(&self.generation, Generation::Vendor(v) if v.engine == Engine::Xess)
+    }
+
+    fn present_xess(
+        &mut self,
+        previous: Option<Anchor>,
+        anchor: Anchor,
+        settings: &Settings,
+        metrics: &mut timing::Stats,
+        options: experimental::Dispatch,
+    ) -> Result<bool> {
+        let Generation::Vendor(v) = &mut self.generation else {
+            unreachable!()
+        };
+        match v.present(&self.video, previous, anchor, settings.quality, options) {
+            Ok(count) => {
+                if count > 0 {
+                    metrics.submit(anchor.input, false, None);
+                    metrics.sdk_outputs(count - 1);
+                    self.last_image = Some(Image::Anchor(anchor.index));
+                }
+                Ok(count > 0)
+            }
+            Err(e) => {
+                let reason = format!("XeSS-FG interrupted · {e:#}");
+                eprintln!("{reason}");
+                self.fg_error = Some(reason);
+                self.generation = Generation::Off;
+                self.video.clear_guidance();
+                self.present(
+                    Some(Image::Anchor(anchor.index)),
+                    Some(anchor.input),
+                    settings,
+                    metrics,
+                )
+            }
+        }
+    }
+
     fn accept(
         &mut self,
         frame: &Frame,
@@ -603,20 +668,28 @@ impl Playback {
         metrics.missed += gap.saturating_sub(1);
         self.last_sequence = sequence;
         self.last_signal = frame.received;
+        let dedup = settings.cadence == Cadence::Deduplicate || settings.target_fps.fps().is_some();
+        let mut cut = false;
         if !matches!(self.generation, Generation::Off)
-            && (settings.cadence == Cadence::Deduplicate || settings.target_fps.fps().is_some())
+            && (dedup || (settings.engine.experimental() && settings.fg_scene_detection))
         {
             let signature = match frame.signature {
                 Some(s) => s,
                 None => Video::signature(frame)?,
             };
-            if self
-                .signature
-                .is_some_and(|previous| signature.repeats(previous, settings.duplicate_threshold))
+            if dedup
+                && self.signature.is_some_and(|previous| {
+                    signature.repeats(previous, settings.duplicate_threshold)
+                })
             {
                 metrics.duplicates += 1;
                 return Ok(false);
             }
+            cut = settings.engine.experimental()
+                && settings.fg_scene_detection
+                && self
+                    .signature
+                    .is_some_and(|prev| !signature.repeats(prev, 45.0));
             self.signature = Some(signature);
         }
         let previous = self.previous;
@@ -669,9 +742,28 @@ impl Playback {
                     period >= nominal.mul_f32(0.7) && period <= nominal.mul_f32(2.75),
                 )
             };
+            let slots = if settings.engine.experimental() {
+                slots.min(2)
+            } else {
+                slots
+            };
             let step = period / slots;
             let available = slots > 1 && interval_ok && step >= min_slot;
-            if available {
+            if self.owns_presentation() {
+                return self.present_xess(
+                    Some(previous),
+                    anchor,
+                    settings,
+                    metrics,
+                    experimental::Dispatch {
+                        reset: cut || !interval_ok,
+                        delta: period,
+                        interpolate: available && !cut,
+                        vsync: settings.vsync,
+                    },
+                );
+            }
+            if available && !cut {
                 return self.emit(
                     Scheduled {
                         anchor,
@@ -686,6 +778,20 @@ impl Playback {
                 );
             }
             metrics.skipped += u64::from(slots - 1);
+        }
+        if self.owns_presentation() {
+            return self.present_xess(
+                None,
+                anchor,
+                settings,
+                metrics,
+                experimental::Dispatch {
+                    reset: true,
+                    delta: frame.mode.period(),
+                    interpolate: false,
+                    vsync: settings.vsync,
+                },
+            );
         }
         self.present(
             Some(Image::Anchor(anchor.index)),
@@ -813,6 +919,10 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 Command::Benchmark => {
                     if playback.trial.active() {
                         playback.cancel_trial(&settings, "Test canceled");
+                    } else if playback.owns_presentation() {
+                        playback
+                            .trial
+                            .stop("RTX test unavailable with XeSS-FG presentation");
                     } else if reported_fault.is_some() || playback.previous.is_none() {
                         playback
                             .trial
@@ -854,6 +964,9 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 }
                 Command::Rtx => {
                     settings.rtx = !settings.rtx;
+                    if settings.framegen && settings.engine == Engine::Xess {
+                        playback.configure_generation(&settings);
+                    }
                     playback.configure_rtx(&settings);
                     redraw = true;
                     ui.reveal();
@@ -882,7 +995,11 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     ui.reveal();
                 }
                 Command::Scale => {
-                    settings.scale = settings.scale.next();
+                    if playback.owns_presentation() {
+                        ui.toggle_settings(&settings)?;
+                    } else {
+                        settings.scale = settings.scale.next();
+                    }
                     redraw = true;
                 }
                 Command::Controls => {
@@ -982,6 +1099,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
             }
             ui.view(|view| {
                 view.framegen = !matches!(playback.generation, Generation::Off);
+                view.xess_presentation = playback.owns_presentation();
                 view.scale = settings.scale;
                 view.volume = settings.volume;
                 view.muted = muted;
@@ -990,7 +1108,11 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 view.rtx = playback.rtx.is_some() && !playback.compare;
                 view.rtx_loading = settings.rtx && playback.rtx_loading.is_some();
                 view.target = settings.target_fps;
-                view.fg_multiplier = settings.fg_multiplier;
+                view.fg_multiplier = if settings.engine.experimental() {
+                    2
+                } else {
+                    settings.fg_multiplier
+                };
             });
         }
         if let Some(update) = inbox.take_update() {
@@ -1010,6 +1132,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                         view.signal = signal.clone();
                         view.warning = false;
                         view.framegen = !matches!(playback.generation, Generation::Off);
+                        view.xess_presentation = playback.owns_presentation();
                         view.rtx = playback.rtx.is_some();
                         view.rtx_loading = settings.rtx && playback.rtx_loading.is_some();
                     });
@@ -1030,6 +1153,11 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 view.rtx = playback.rtx.is_some();
                 view.rtx_loading = settings.rtx && playback.rtx_loading.is_some();
             });
+        }
+        if timed.is_some()
+            && let Some(error) = &playback.fg_error
+        {
+            bail!("{error}");
         }
         if let Some(duration) = timed
             && end.is_none()
@@ -1058,6 +1186,9 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
             next_refresh = Instant::now() + Duration::from_secs(1);
         }
         let showable = playback.video.drawable() && ui.drawable();
+        if playback.owns_presentation() {
+            permit = true;
+        }
         if showable && !permit {
             let status = unsafe { WaitForSingleObject(playback.video.ready_handle(), 0) };
             if status == WAIT_FAILED {
@@ -1093,11 +1224,11 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     }
                 }
             }
-            if !used && redraw && playback.scheduled.is_none() {
+            if !used && redraw && playback.scheduled.is_none() && !playback.owns_presentation() {
                 used = playback.present(playback.last_image, None, &settings, &mut metrics)?;
             }
             if used {
-                permit = false;
+                permit = playback.owns_presentation();
                 redraw = false;
             }
         }
@@ -1192,7 +1323,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
             ui.update_popups(&settings, waiting)?;
             next_overlay = Instant::now() + Duration::from_millis(40);
         }
-        let need_swap_slot = showable && !permit;
+        let need_swap_slot = showable && !permit && !playback.owns_presentation();
         let next_event = if need_swap_slot {
             Some(playback.video.ready_handle())
         } else if showable
@@ -1219,6 +1350,9 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
     inbox.stop.store(true, Ordering::Relaxed);
     metrics.finish(args.timing_csv.as_deref())?;
     if args.seconds.is_some() {
+        if let Some(error) = playback.fg_error {
+            bail!("{error}");
+        }
         if let Some(error) = reported_fault {
             bail!("{error}");
         }

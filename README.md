@@ -22,7 +22,7 @@ A console can send 60 HDMI frames a second while the game draws 30. Target mode 
 
 | Distinct game frames | Target 60 | Target 120 |
 | --- | --- | --- |
-| 30 FPS on a 60 Hz feed | One generated frame between originals | Three generated frames between originals |
+| 30 FPS on a 60 Hz feed | One generated frame between originals | Three generated frames with Maxine or built-in flow |
 | 60 FPS on a 60 Hz feed | Present each original immediately | One generated frame between originals |
 
 With V-Sync on, the display's refresh rate limits the target. A 120 Hz or faster display can show all 120 frames. When a generated frame misses its deadline, the viewer prioritizes the original. You can switch output modes while the NVIDIA model stays loaded. **Fixed** gives you the usual 2×–8× multiplier and your choice of native cadence or repeat detection. **Auto** tries NVIDIA Maxine VFG on a compatible GPU, then the built-in optical-flow shader.
@@ -39,23 +39,53 @@ My HD60 X delivered 1080p60 NV12 with 30 distinct pictures per second. I ran eac
 
 Target 60 matched fixed 2× to within **0.03 ms**. Target 120 submitted twice as many frames and held the newest original roughly **8.4 ms** longer. A controlled pattern with 30 unique frames on a simulated 60 Hz feed reproduced the same tradeoff. The timer starts when the app receives a frame and stops when Windows returns from Present. USB capture, display scanout, and controller input sit outside that measurement.
 
-To try it on your own setup, run the PowerShell 7 benchmark below. Add `-Live` for the real card and keep the same scene moving throughout the test. CSVs include an entry for each presented frame.
+To try it on your own setup, run the PowerShell 7 benchmark below. Add `-Live` for the real card and keep the same scene moving throughout the test. CSVs include original and generated submissions. With XeSS-FG the original row also records how many additional frames its swap chain submitted.
 
 ```powershell
 & '.\Measure Frame Generation.ps1'
 ```
 
+## Experimental frame generation
+
+In **Settings → Frame gen → Engine**, choose **NVIDIA DLSS FG**, **AMD FSR 3.1 FG**, or **Intel XeSS-FG**, then **Apply & save**. Each runs on the GPU selected for the preview. All three support one intermediate frame per distinct input pair in this build. A 30 FPS game can reach 60 FPS, and a 60 FPS game can reach 120 FPS. Quick profiles remember the engine.
+
+HDMI gives us the finished picture. VIce Capture estimates motion from successive captures and supplies a flat depth plane. Fine HUD text, disocclusions, and fast pans are good places to look for artifacts. **Generation quality** changes the motion estimator’s search range. **Scene-cut detection** can skip interpolation across a cut. DLSS and FSR feed the existing preview filters and RTX Video Super Resolution. XeSS-FG uses Intel’s own presentation and timing, with linear scaling and RTX video enhancement off.
+
+To build the optional effects pack on Windows x64, install Git with Git LFS, Python 3.9+, and the Visual Studio C++ desktop tools with CMake and a Windows SDK. Run the following commands in the repository root. The installer fetches pinned SDK revisions from the vendors and places the native bridge and runtimes in `runtime/framegen`. For a portable setup, keep that folder beside the EXE. Once fetched, `python effects/build.py --offline` rebuilds the bridge locally. [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS) · [AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) · [Intel XeSS SDK](https://github.com/intel/xess)
+
+```powershell
+python effects/build.py
+cargo build --release --locked
+```
+
+### 4K30 to 60 FPS on the RTX 5070 Ti
+
+With a moving 4K pattern, V-Sync off, and a windowed preview, all four engines submitted 59–60 FPS. The first timing column measures original-frame receipt to the return from Present in a 12-second run. For the second, I measured when the original bar first appeared in a sampled row of the Windows desktop. Those ranges cover two separate runs in opposite order.
+
+| Engine | App receipt → Present return, p95 | App receipt → desktop observation, p95 |
+| --- | ---: | ---: |
+| NVIDIA Maxine VFG Low | 17.25 ms | 22.6–23.9 ms |
+| NVIDIA DLSS FG | 17.22 ms | 19.7–22.6 ms |
+| AMD FSR 3.1 FG | 17.22 ms | 21.8–22.3 ms |
+| Intel XeSS-FG | 3.64 ms | 25.3–26.5 ms |
+
+Intel’s proxy returns while presentation continues. The desktop observation gives all four engines the same endpoint and includes Windows composition and the sampling delay. It excludes HDMI capture, controller input and panel response. The moving edge advanced in half-steps with each experimental engine. Complex game scenes still need visual testing.
+
+To repeat the software timing run for one engine, pass `-Engine dlss`, `fsr31`, or `xess` to the benchmark. For example, `& '.\Measure Frame Generation.ps1' -Engine fsr31 -Size 3840x2160 -InputFps 30 -PatternRepeat 1` tests a moving 4K30 picture.
+
+**DLSS 5 neural rendering** has a status entry under **Picture**. The public NVIDIA SDKs checked for this build lack the neural-rendering integration interface. RTX Video Super Resolution remains available for picture enhancement. [NVIDIA’s technical overview](https://developer.nvidia.com/blog/whats-new-for-game-developers-dlss-5-with-3d-guided-neural-rendering-nvidia-ace-updates-and-new-rtx-kit-capabilities/)
+
 ## Picture, audio, and controls
 
 | Feature | Where to find it |
 | --- | --- |
-| RTX Video Super Resolution | Press **R** to toggle. Hold **C** to see the original, then release to restore RTX. Set model, strength, and output height in **RTX video**. **Compare latency** measures RTX off and on using the current feed. |
+| RTX Video Super Resolution | Press **R** to toggle. Hold **C** to see the original, then release to restore RTX. Set model, strength, and output height in **Picture**. **Compare latency** measures RTX off and on using the current feed. |
 | FSR 1 spatial upscaling | Select **Display → Preview filter → FSR 1** and adjust sharpness. It runs on the selected GPU, including GeForce. |
 | Frame generation tuning | Choose the engine, quality, duplicate sensitivity, inference budget, and NVIDIA scene-cut detection in **Frame gen**. |
 | Quick profiles | Press **P** to name and store three effects presets. Press **1–3** to recall one during playback. |
 | Audio and overlay | **M** mutes and **↑ / ↓** adjust volume. Set audio delay under **Display**. **Controls** sets the hover bar's edge and timeout. **HUD** selects timing, CPU, RAM, GPU load, and VRAM. |
 
-NVIDIA effects require a compatible Maxine Video Effects runtime installed separately. Set `sdk_dir` in the settings file or pass `--sdk-dir`. Use `rtx_sdk_dir` if your VSR runtime lives elsewhere. FSR 1 and the built-in optical-flow engine work without a Maxine installation. [NVIDIA VFG documentation](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html) · [AMD FSR 1 source](https://github.com/GPUOpen-Effects/FidelityFX-FSR/tree/a21ffb8f6c13233ba336352bdff293894c706575) · [FSR license](third_party/fsr1/license.txt)
+NVIDIA VFG and RTX Video Super Resolution require a compatible Maxine Video Effects runtime installed separately. Set `sdk_dir` in the settings file or pass `--sdk-dir`. Use `rtx_sdk_dir` if your VSR runtime lives elsewhere. FSR 1 and the built-in optical-flow engine work without a Maxine installation. [NVIDIA VFG documentation](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html) · [AMD FSR 1 source](https://github.com/GPUOpen-Effects/FidelityFX-FSR/tree/a21ffb8f6c13233ba336352bdff293894c706575) · [FSR license](third_party/fsr1/license.txt)
 
 **Settings → HUD** shows the GPU driving the preview. To require a specific adapter, set `render_adapter` to its full name, such as `NVIDIA GeForce RTX 5070 Ti`. The app reads `settings.local.json` beside the EXE, or at the repository root for a standard source build. With no local file it uses `%LOCALAPPDATA%\ViceCapture\settings.json`. An explicit `--config` takes precedence.
 

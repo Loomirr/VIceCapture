@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.21)
+project(VIceEffects LANGUAGES CXX)
+add_library(VIceEffects SHARED bridge.cpp providers.cpp intel.cpp)
+target_compile_features(VIceEffects PRIVATE cxx_std_20)
+target_compile_definitions(VIceEffects PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _WINDOWS UNICODE _UNICODE)
+target_include_directories(VIceEffects PRIVATE "${SDK_ROOT}/ngx/include" "${SDK_ROOT}/amd" "${SDK_ROOT}/intel/inc")
+set_property(TARGET VIceEffects PROPERTY MSVC_RUNTIME_LIBRARY MultiThreaded)
+target_link_libraries(VIceEffects PRIVATE d3d11 d3d12 dxgi dxguid user32 shell32 advapi32 version wintrust crypt32 "${SDK_ROOT}/ngx/lib/nvsdk_ngx_s.lib")

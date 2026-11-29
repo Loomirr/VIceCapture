@@ -90,8 +90,8 @@ impl Texture {
 }
 
 pub struct Video {
-    window: HWND,
-    device: ID3D11Device,
+    pub window: HWND,
+    pub device: ID3D11Device,
     context: ID3D11DeviceContext,
     swap_chain: IDXGISwapChain2,
     back_buffer: Option<ID3D11RenderTargetView>,
@@ -101,6 +101,7 @@ pub struct Video {
     fsr_target: Option<(Texture, (u32, u32))>,
     convert: ID3D11PixelShader,
     flow: Option<(ID3D11PixelShader, ID3D11PixelShader)>,
+    guidance: Option<(ID3D11PixelShader, Texture)>,
     constants: ID3D11Buffer,
     samplers: [Option<ID3D11SamplerState>; 2],
     swap_flags: u32,
@@ -311,6 +312,7 @@ impl Video {
                 fsr_target: None,
                 convert,
                 flow: None,
+                guidance: None,
                 constants,
                 samplers,
                 swap_flags,
@@ -359,6 +361,7 @@ impl Video {
                 Format::Mjpeg => bail!("MJPEG must be decoded before rendering"),
             };
             let rgb = || make(mode.width, mode.height, COLOR, true);
+            self.guidance = None;
             self.frames = Some(Frames {
                 mode,
                 source,
@@ -476,6 +479,73 @@ impl Video {
         Ok(())
     }
 
+    pub fn clear_guidance(&mut self) {
+        self.guidance = None;
+    }
+
+    pub fn prepare_guidance(&mut self, mode: Mode) -> Result<()> {
+        self.prepare_flow()?;
+        if self.guidance.is_none() {
+            self.guidance = Some(unsafe {
+                (
+                    pixel(&self.device, s!("exportMotion"))?,
+                    Texture::create(
+                        &self.device,
+                        mode.width,
+                        mode.height,
+                        DXGI_FORMAT_R16G16_FLOAT,
+                        true,
+                    )?,
+                )
+            });
+        }
+        Ok(())
+    }
+
+    pub fn guidance(
+        &self,
+        previous: usize,
+        current: usize,
+        quality: Quality,
+    ) -> Result<&ID3D11Texture2D> {
+        let f = self.frames.as_ref().context("Missing capture textures")?;
+        let (export, target) = self.guidance.as_ref().context("Missing motion guidance")?;
+        self.estimate_motion(f, previous, current, quality)?;
+        unsafe {
+            self.draw(
+                export,
+                &target.target,
+                &[None, None, f.motion.view.clone()],
+                full_view(f.mode.width, f.mode.height),
+            );
+        }
+        Ok(&target.raw)
+    }
+
+    fn estimate_motion(
+        &self,
+        frames: &Frames,
+        previous: usize,
+        current: usize,
+        quality: Quality,
+    ) -> Result<()> {
+        let (estimate, _) = self.flow.as_ref().context("Missing motion estimator")?;
+        let mode = frames.mode;
+        unsafe {
+            self.set_constants(mode, 0, quality as u32);
+            self.draw(
+                estimate,
+                &frames.motion.target,
+                &[
+                    frames.anchors[previous].view.clone(),
+                    frames.anchors[current].view.clone(),
+                ],
+                full_view(mode.width.div_ceil(16), mode.height.div_ceil(16)),
+            );
+        }
+        Ok(())
+    }
+
     pub fn optical_flow(
         &self,
         previous: usize,
@@ -488,7 +558,7 @@ impl Video {
             .frames
             .as_ref()
             .context("Capture format is not initialized")?;
-        let (estimate, synthesize) = self
+        let (_, synthesize) = self
             .flow
             .as_ref()
             .context("Frame generation is not initialized")?;
@@ -497,13 +567,7 @@ impl Video {
         let b = frames.anchors[current].view.clone();
         unsafe {
             if index == 1 {
-                self.set_constants(mode, 0, quality as u32);
-                self.draw(
-                    estimate,
-                    &frames.motion.target,
-                    &[a.clone(), b.clone()],
-                    full_view(mode.width.div_ceil(16), mode.height.div_ceil(16)),
-                );
+                self.estimate_motion(frames, previous, current, quality)?;
             }
             self.set_constants(mode, (index as f32 / multiplier as f32).to_bits(), 0);
             self.draw(

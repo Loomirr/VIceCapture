@@ -84,6 +84,7 @@ pub struct View {
     pub muted: bool,
     pub volume: u32,
     pub scale: Scale,
+    pub xess_presentation: bool,
 }
 
 impl View {
@@ -96,7 +97,11 @@ impl View {
             fullscreen: false,
             framegen: false,
             target: settings.target_fps,
-            fg_multiplier: settings.fg_multiplier,
+            fg_multiplier: if settings.engine.experimental() {
+                2
+            } else {
+                settings.fg_multiplier
+            },
             rtx: false,
             rtx_loading: false,
             comparing: false,
@@ -104,6 +109,7 @@ impl View {
             muted: false,
             volume: settings.volume,
             scale: settings.scale,
+            xess_presentation: false,
         }
     }
 }
@@ -1061,7 +1067,17 @@ fn draw_toolbar(canvas: &Canvas, view: &View) {
             true,
         ),
         (368, 436, &framegen, view.framegen, true),
-        (440, 515, view.scale.label(), false, true),
+        (
+            440,
+            515,
+            if view.xess_presentation {
+                "XeSS"
+            } else {
+                view.scale.label()
+            },
+            false,
+            true,
+        ),
         (
             519,
             566,

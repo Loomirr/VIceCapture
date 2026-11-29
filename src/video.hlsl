@@ -128,3 +128,8 @@ float4 synthesize(Vertex vertex) : SV_Target {
     float3 forward = image1.SampleLevel(smoothSampler, vertex.uv, 0).rgb;
     return float4(lerp(forward, lerp(previous, current, t), confidence), 1);
 }
+
+float2 exportMotion(Vertex vertex) : SV_Target {
+    float2 grid = ceil(size / 16);
+    return -2 * motionField.SampleLevel(smoothSampler, vertex.position.xy / (grid * 16), 0).xy;
+}
