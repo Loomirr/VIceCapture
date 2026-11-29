@@ -595,6 +595,7 @@ impl Panel {
                     }
                     Input::Benchmark => controls.push(button(self.body, "Compare latency", base)?),
                     Input::ScanNvidia => controls.push(button(self.body, "Scan again", base)?),
+                    Input::SetupNeural => controls.push(button(self.body, "Set up DLSS 5", base)?),
                     Input::Reading(_) => controls.push(label(self.body, "—", false)?),
                     Input::ProfileName | Input::NewProfile => {
                         let existing = matches!(f.input, Input::ProfileName);
@@ -1238,6 +1239,7 @@ impl Panel {
                     let command = match PAGES[self.page][i].input {
                         Input::Benchmark => Some(Command::Benchmark),
                         Input::ScanNvidia => Some(Command::ScanNvidia),
+                        Input::SetupNeural => Some(Command::SetupNeural),
                         _ => None,
                     };
                     if let Some(command) = command {

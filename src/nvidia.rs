@@ -682,7 +682,7 @@ pub fn find_sdk(explicit: Option<&Path>, discovered: Option<&Path>) -> Result<Pa
     let dir = parent.join("runtime").join("nvidia-vfg");
     ensure!(
         dir.is_dir(),
-        "Set --sdk-dir to an existing NVIDIA Maxine VFG runtime directory"
+        "Restore runtime/nvidia-vfg from the VIce Capture release ZIP or set --sdk-dir"
     );
     Ok(dir)
 }

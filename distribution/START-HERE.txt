@@ -25,17 +25,24 @@ Picture and motion
   The AMD and Intel frame generation integrations support up to 2x.
 
 Optional NVIDIA features
-  On first launch with an NVIDIA preview GPU, the app checks its runtime
-  folders and standard NVIDIA installation directories for VFG, RTX VSR,
-  DLSS frame generation, and DLSS 5. Open Picture > NVIDIA runtimes to see
-  the result. Choose Scan again after installing another compatible runtime.
-  Your own paths take priority. For portable setups, use these folders:
-    runtime\nvidia-vfg         Your NVIDIA Maxine Video Effects runtime
-    runtime\framegen           Your original nvngx_dlssg.dll for DLSS FG
-    runtime\neural-rendering   Your original nvngx_dlssnr.dll for DLSS 5
-  The app includes its NVIDIA integration bridge. NVIDIA model files and
-  Maxine feature libraries come from your own installation. The embedded
-  NVIDIA NGX SDK portions are supplied under licenses/NVIDIA-RTX-SDK.txt.
+  The ZIP includes NVIDIA VFG, RTX Video Super Resolution and DLSS Frame
+  Generation. VIce finds these automatically on a compatible NVIDIA GPU.
+  For 3x, pick Frame gen > NVIDIA VFG > Fixed > 3x. DLSS FG supports 2x
+  in this app. If files are missing, extract the entire release ZIP again.
+
+  For experimental DLSS 5 enhancement, go to F10 > Picture > Set up DLSS 5.
+  Setup downloads the x64 RTX Remix 1.6.1 archive from NVIDIA (531 MiB),
+  verifies the archive and model, and saves the model for your Windows
+  account. Allow about 800 MiB of free space during setup. When the scan
+  lists DLSS 5, select On and Apply & save. Future launches reuse the model.
+  https://github.com/NVIDIAGameWorks/rtx-remix/releases/tag/remix-1.6.1
+  For offline setup, place the original nvngx_dlssnr.dll from that x64 ZIP
+  in runtime\neural-rendering beside the EXE and choose Picture > Scan again.
+
+  NVIDIA supplies the Video Effects libraries under the agreements included
+  in licenses/NVIDIA-VFX. NVIDIA's DLSS and NGX SDK portions are supplied
+  under licenses/NVIDIA-RTX-SDK.txt. Use of the bundled NVIDIA components
+  is subject to the corresponding NVIDIA terms.
   This software contains source code provided by NVIDIA Corporation.
   NVIDIA RTX is a trademark of NVIDIA Corporation.
 

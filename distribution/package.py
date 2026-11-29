@@ -11,18 +11,58 @@ from pathlib import Path
 import subprocess
 import tempfile
 import tomllib
+from urllib.request import urlopen
+from shutil import copyfileobj
 from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "target/distribution"
 TRIPLE = "x86_64-pc-windows-msvc"
 VENDORS = {
+    "nvngx_dlssg.dll": "8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7",
     "amd_fidelityfx_framegeneration_dx12.dll": "e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6",
     "amd_fidelityfx_loader_dx12.dll": "e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb",
     "amd_fidelityfx_upscaler_dx12.dll": "aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace",
     "libxell.dll": "d2030dcd694fda8f2ec7e044b13e6db8f0b56d4ba9113a5efad334e3f3ded8c7",
     "libxess_fg.dll": "ec5e0c65e075570c6ede72618bb666d0be0c2e10b2ea9762c0fe8cb8e375ab27",
 }
+
+MAXINE_WHEEL = "nvidia_vfx-0.2.0.0-cp311-cp311-win_amd64.whl"
+MAXINE_DIGEST = "5aaf6a42bc6b6dbbf52fcb714194c994a6893cbbf7ada38bc2165a1f83e4a6fc"
+MAXINE_LIBS = (
+    "cudart64_12.dll", "NVCVImage.dll", "nvngxruntime.dll", "NVVideoEffects.dll",
+    "nvVFXVideoFrameGeneration.dll", "nvVFXVideoSuperRes.dll", "nvngx_vsr.dll",
+)
+MAXINE_NOTICES = (
+    "NVIDIA-Open-Model-License-Agreements-24-10-2025.pdf",
+    "NVIDIA-Software-License-Agreement-2025.05.05.pdf",
+    "product-specific-terms-for-nvidia-ai-products-2025.05.05.pdf",
+    "ThirdPartyLicenses_VFX_SDK.txt", "THIRD_PARTY.md",
+)
+
+
+def maxine_files():
+    # Package upstream bytes only, independent of the developer's installed runtimes.
+    cache = OUT / "vendor"
+    cache.mkdir(parents=True, exist_ok=True)
+    wheel = cache / MAXINE_WHEEL
+    if not wheel.exists():
+        with tempfile.TemporaryDirectory(dir=cache) as tmp:
+            staged = Path(tmp) / MAXINE_WHEEL
+            with urlopen("https://pypi.nvidia.com/nvidia-vfx/" + MAXINE_WHEEL, timeout=120) as src, staged.open("wb") as dst:
+                copyfileobj(src, dst)
+            with staged.open("rb") as src:
+                if hashlib.file_digest(src, "sha256").hexdigest() != MAXINE_DIGEST:
+                    raise RuntimeError("Unexpected NVIDIA VFX download")
+            staged.replace(wheel)
+    with wheel.open("rb") as src:
+        if hashlib.file_digest(src, "sha256").hexdigest() != MAXINE_DIGEST:
+            raise RuntimeError("Unexpected cached NVIDIA VFX wheel")
+    with ZipFile(wheel) as z:
+        files = {"runtime/nvidia-vfg/" + name: z.read("nvvfx/libs/" + name) for name in MAXINE_LIBS}
+        for name in MAXINE_NOTICES:
+            files["licenses/NVIDIA-VFX/" + name] = z.read("nvidia_vfx-0.2.0.0.dist-info/licenses/packaging/" + name)
+    return files
 
 
 def command(*args):
@@ -93,6 +133,7 @@ def package():
         "licenses/Rust-library.html": rust_docs / "COPYRIGHT-library.html",
         "licenses/Rust-crates.txt": rust_notices(),
     }
+    files.update(maxine_files())
     for filename, expected in VENDORS.items():
         data = (runtime / filename).read_bytes()
         if hashlib.sha256(data).hexdigest() != expected:

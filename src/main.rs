@@ -5,6 +5,7 @@ mod capture;
 mod chrome;
 mod config;
 mod experimental;
+mod neural_setup;
 mod nvidia;
 mod nvidia_discovery;
 mod pacing;
@@ -1288,7 +1289,10 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
         settings.render_adapter.as_deref(),
     )?);
     if playback.video.vendor == 0x10de
-        && settings.nvidia_runtimes.as_ref().is_none_or(|r| r.stale())
+        && nvidia_discovery::needs_scan(
+            &std::env::current_exe()?,
+            settings.nvidia_runtimes.as_ref(),
+        )
     {
         match scan_nvidia(
             &mut settings,
@@ -1323,6 +1327,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
     let mut next_overlay = Instant::now();
     let mut fullscreen = settings.fullscreen;
     let mut last_waiting = true;
+    let mut neural_setup: Option<mpsc::Receiver<Result<()>>> = None;
     loop {
         if !ui.pump() || end.is_some_and(|end| Instant::now() >= end) {
             break;
@@ -1330,7 +1335,30 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
         if timed.is_some() && end.is_none() && Instant::now() >= startup_deadline {
             bail!("Timed preview never became ready. {}", playback.rtx_status);
         }
-        for command in ui.commands() {
+        let mut commands = ui.commands();
+        if let Some(job) = &neural_setup {
+            let result = match job.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(anyhow::anyhow!("Setup worker stopped")))
+                }
+            };
+            if let Some(result) = result {
+                neural_setup = None;
+                match result {
+                    Ok(()) => commands.push(Command::ScanNvidia),
+                    Err(error) => {
+                        let message = format!("DLSS 5 setup failed · {error:#}");
+                        eprintln!("{message}");
+                        if let Some(panel) = &ui.panel {
+                            panel.note(&message);
+                        }
+                    }
+                }
+            }
+        }
+        for command in commands {
             next_overlay = Instant::now();
             let was_tracking = settings.stats && settings.hud_timing;
             if matches!(
@@ -1375,11 +1403,31 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                         redraw = true;
                     }
                 }
+                Command::SetupNeural => {
+                    let message = if playback.video.vendor != 0x10de {
+                        "Select an NVIDIA preview GPU for DLSS 5".into()
+                    } else if neural_setup.is_some() {
+                        "DLSS 5 setup is already running".into()
+                    } else {
+                        match neural_setup::start() {
+                            Ok(job) => {
+                                neural_setup = Some(job);
+                                "Getting the verified DLSS 5 runtime from NVIDIA…".into()
+                            }
+                            Err(error) => format!("DLSS 5 setup failed · {error:#}"),
+                        }
+                    };
+                    if let Some(panel) = &ui.panel {
+                        panel.note(&message);
+                    }
+                }
                 Command::ScanNvidia => {
                     let message = if playback.video.vendor == 0x10de {
                         let old = settings.nvidia_runtimes.clone();
                         let result = scan_nvidia(&mut settings, config_path, true);
                         if old != settings.nvidia_runtimes {
+                            // Release the shared NGX session before opening it with new paths.
+                            playback.neural = None;
                             if settings.framegen {
                                 playback.configure_generation(&settings);
                             }

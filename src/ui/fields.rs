@@ -40,6 +40,7 @@ pub enum Input {
     Slider(u32, u32),
     Benchmark,
     ScanNvidia,
+    SetupNeural,
     Reading(usize),
 }
 pub struct Field {
@@ -298,6 +299,11 @@ pub const PAGES: [&[Field]; 8] = [
             "NVIDIA runtimes",
             "Look for installed NVIDIA effects.",
             Input::ScanNvidia,
+        ),
+        action(
+            "DLSS 5 setup",
+            "NVIDIA RTX Remix download · 531 MiB",
+            Input::SetupNeural,
         ),
     ],
     &[

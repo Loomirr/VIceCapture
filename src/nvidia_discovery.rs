@@ -96,14 +96,44 @@ fn probe(roots: Vec<PathBuf>) -> Runtimes {
     result
 }
 
-pub fn scan(exe: &Path, settings: &crate::config::Settings) -> Runtimes {
-    let mut roots = Vec::new();
+pub fn managed_neural_dir() -> Option<PathBuf> {
+    Some(
+        PathBuf::from(env::var_os("LOCALAPPDATA")?)
+            .join("ViceCapture/runtime/neural-rendering/remix-1.6.1"),
+    )
+}
+
+fn preferred_roots(exe: &Path, managed: Option<PathBuf>) -> Vec<PathBuf> {
     let runtime = exe.parent().unwrap_or(exe).join("runtime");
-    roots.extend([
-        runtime.join("nvidia-vfg"),
-        runtime.join("framegen"),
-        runtime.join("neural-rendering"),
-    ]);
+    managed
+        .into_iter()
+        .chain([
+            runtime.join("nvidia-vfg"),
+            runtime.join("framegen"),
+            runtime.join("neural-rendering"),
+        ])
+        .collect()
+}
+
+fn missing_preferred(cached: &Runtimes, preferred: Runtimes) -> bool {
+    [
+        (&cached.vfg, preferred.vfg),
+        (&cached.vsr, preferred.vsr),
+        (&cached.dlss_fg, preferred.dlss_fg),
+        (&cached.neural, preferred.neural),
+    ]
+    .into_iter()
+    .any(|(old, new)| new.is_some() && *old != new)
+}
+
+pub fn needs_scan(exe: &Path, cached: Option<&Runtimes>) -> bool {
+    cached.is_none_or(|found| {
+        found.stale() || missing_preferred(found, probe(preferred_roots(exe, managed_neural_dir())))
+    })
+}
+
+pub fn scan(exe: &Path, settings: &crate::config::Settings) -> Runtimes {
+    let mut roots = preferred_roots(exe, managed_neural_dir());
     for p in [
         &settings.sdk_dir,
         &settings.rtx_sdk_dir,
@@ -175,6 +205,32 @@ pub fn scan(exe: &Path, settings: &crate::config::Settings) -> Runtimes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn upgrade_and_setup_refresh_old_paths_once() {
+        let dir = env::temp_dir().join(format!("vice-upgrade-scan-{}", std::process::id()));
+        let managed = dir.join("user/runtime");
+        let fg = dir.join("runtime/framegen");
+        fs::create_dir_all(&managed).unwrap();
+        fs::create_dir_all(&fg).unwrap();
+        fs::write(fg.join(FG[0]), []).unwrap();
+        let probe_here = || {
+            probe(preferred_roots(
+                &dir.join("VIce Capture.exe"),
+                Some(managed.clone()),
+            ))
+        };
+        let empty = Runtimes::default();
+        assert!(missing_preferred(&empty, probe_here()));
+        let first = probe_here();
+        assert_eq!(first.dlss_fg.as_ref(), Some(&fg));
+        assert!(!missing_preferred(&first, probe_here()));
+        fs::write(managed.join(NEURAL[0]), []).unwrap();
+        assert!(missing_preferred(&first, probe_here()));
+        let ready = probe_here();
+        assert_eq!(ready.neural.as_ref(), Some(&managed));
+        assert!(!missing_preferred(&ready, probe_here()));
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn separate_features_require_complete_installations() {
         let root = env::temp_dir().join(format!("vice-runtime-scan-{}", std::process::id()));

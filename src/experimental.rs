@@ -124,25 +124,24 @@ impl ContextHandle {
         let explicit = settings
             .and_then(|s| s.neural_runtime_dir.clone())
             .or_else(|| std::env::var_os("VICE_CAPTURE_NR_DIR").map(PathBuf::from));
-        let neural = if explicit.is_some() {
-            explicit
-        } else {
-            [
-                folder.parent().map(|p| p.join("neural-rendering")),
-                settings
-                    .and_then(|s| s.sdk_dir.as_deref())
-                    .and_then(Path::parent)
-                    .map(|p| p.join("experimental/nr-original")),
-            ]
-            .into_iter()
-            .flatten()
-            .find(|p| p.join("nvngx_dlssnr.dll").is_file())
-        };
         let found = settings.and_then(|s| s.nvidia_runtimes.as_ref());
-        let neural = neural.or_else(|| found.and_then(|r| r.neural.clone()));
+        let neural = explicit
+            .or_else(|| found.and_then(|r| r.neural.clone()))
+            .or_else(|| {
+                [
+                    folder.parent().map(|p| p.join("neural-rendering")),
+                    settings
+                        .and_then(|s| s.sdk_dir.as_deref())
+                        .and_then(Path::parent)
+                        .map(|p| p.join("experimental/nr-original")),
+                ]
+                .into_iter()
+                .flatten()
+                .find(|p| p.join("nvngx_dlssnr.dll").is_file())
+            });
         let neural = neural.filter(|p| p.join("nvngx_dlssnr.dll").is_file());
         if id == 4 && neural.is_none() {
-            bail!("Set neural_runtime_dir to the folder containing the original nvngx_dlssnr.dll");
+            bail!("Open Settings → Picture → Set up DLSS 5, or check your neural_runtime_dir");
         }
         let cache = PathBuf::from(
             std::env::var_os("LOCALAPPDATA").context("Missing application cache directory")?,
@@ -166,7 +165,16 @@ impl ContextHandle {
                 .map(|sym| *sym);
             let destroy = *library.get(b"vice_destroy_v1\0")?;
             let mut err = [0; 512];
-            let dir = wide(&folder);
+            // Both NGX features share the first session opened on this D3D12 device.
+            // Give either initializer the same pair of model directories.
+            let fg_dir = settings
+                .and_then(|s| s.dlss_fg_runtime_dir.as_deref())
+                .or_else(|| found.and_then(|r| r.dlss_fg.as_deref()));
+            let dir = wide(if ngx {
+                fg_dir.unwrap_or(&folder)
+            } else {
+                &folder
+            });
             let cache = wide(&cache);
             let sharpen = if output.is_some() {
                 Some(
@@ -191,14 +199,7 @@ impl ContextHandle {
                 )
             } else if modern {
                 let create: CreateV2 = *library.get(b"vice_create_v2\0")?;
-                let feature_dir = if id == 1 {
-                    settings
-                        .and_then(|s| s.dlss_fg_runtime_dir.as_deref())
-                        .or_else(|| found.and_then(|r| r.dlss_fg.as_deref()))
-                } else {
-                    neural.as_deref()
-                };
-                let nr = feature_dir.map(wide);
+                let nr = neural.as_deref().map(wide);
                 create(
                     id,
                     video.device.as_raw(),

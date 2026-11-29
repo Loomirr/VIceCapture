@@ -55,6 +55,7 @@ pub enum Command {
     Compare(bool),
     Benchmark,
     ScanNvidia,
+    SetupNeural,
     Profiles,
     UseProfile(usize),
     Fullscreen,
