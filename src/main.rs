@@ -138,9 +138,7 @@ impl Generation {
                 bail!("Turn off RTX video enhancement to use the XeSS-FG presentation path");
             }
             return Ok(Self::Vendor(experimental::Vendor::new(
-                video,
-                mode,
-                settings.engine,
+                video, mode, settings,
             )?));
         }
         if settings.engine != Engine::OpticalFlow {
@@ -253,6 +251,8 @@ struct Playback {
     display_height: u32,
     rtx: Option<Box<nvidia::Vsr>>,
     rtx_status: String,
+    neural: Option<video::neural::NeuralPicture>,
+    neural_status: String,
     compare: bool,
     trial: trial::Trial,
     rtx_request: Option<RtxConfig>,
@@ -281,6 +281,8 @@ impl Playback {
             display_height: 1080,
             rtx: None,
             rtx_status: "RTX off".into(),
+            neural: None,
+            neural_status: String::new(),
             compare: false,
             trial: Default::default(),
             rtx_request: None,
@@ -301,14 +303,69 @@ impl Playback {
     fn set_mode(&mut self, mode: Mode, settings: &Settings) -> Result<()> {
         self.generation = Generation::Off;
         self.rtx = None;
+        self.neural = None;
+        self.previous = None;
+        self.scheduled = None;
+        self.last_image = None;
         self.video.set_mode(mode)?;
         self.mode = Some(mode);
         self.configure_generation(settings);
+        self.configure_neural(settings);
         self.configure_rtx(settings);
         Ok(())
     }
 
+    fn configure_neural(&mut self, settings: &Settings) {
+        self.neural = None;
+        self.neural_status.clear();
+        self.previous = None;
+        self.scheduled = None;
+        self.reset_pacing();
+        if !settings.neural {
+            return;
+        }
+        if settings.neural_strength == 0 {
+            self.neural_status = "DLSS 5 bypassed · 0% blend".into();
+            return;
+        }
+        let Some(mode) = self.mode else {
+            return;
+        };
+        match video::neural::NeuralPicture::new(&self.video, mode, settings) {
+            Ok(picture) => {
+                self.neural_status = format!(
+                    "DLSS 5 · {}p · {}% blend",
+                    picture.height(),
+                    settings.neural_strength
+                );
+                self.neural = Some(picture);
+            }
+            Err(error) => self.neural_status = format!("DLSS 5 unavailable · {error:#}"),
+        }
+        eprintln!("{}", self.neural_status);
+    }
+
     fn effects_changed(&mut self, before: &Settings, next: &Settings) {
+        let running = |s: &Settings| s.neural && s.neural_strength > 0;
+        if before.neural != next.neural
+            || running(before) != running(next)
+            || (running(next)
+                && (before.neural_height != next.neural_height
+                    || before.neural_runtime_dir != next.neural_runtime_dir))
+        {
+            self.configure_neural(next);
+        } else if before.neural_strength != next.neural_strength
+            && let Some(picture) = &self.neural
+        {
+            self.neural_status = format!(
+                "DLSS 5 · {}p · {}% blend",
+                picture.height(),
+                next.neural_strength
+            );
+            self.previous = None;
+            self.scheduled = None;
+            self.reset_pacing();
+        }
         if (
             before.framegen,
             before.engine,
@@ -734,13 +791,15 @@ impl Playback {
         self.last_signal = frame.received;
         let dedup = settings.cadence == Cadence::Deduplicate || settings.target_fps.fps().is_some();
         let mut cut = false;
+        let mut sampled = frame.signature;
         if !matches!(self.generation, Generation::Off)
             && (dedup || (settings.engine.experimental() && settings.fg_scene_detection))
         {
-            let signature = match frame.signature {
+            let signature = match sampled {
                 Some(s) => s,
                 None => Video::signature(frame)?,
             };
+            sampled = Some(signature);
             if dedup
                 && self.signature.is_some_and(|previous| {
                     signature.repeats(previous, settings.duplicate_threshold)
@@ -756,7 +815,7 @@ impl Playback {
                     .is_some_and(|prev| !signature.repeats(prev, 45.0));
             self.signature = Some(signature);
         }
-        let previous = self.previous;
+        let mut previous = self.previous;
         let anchor = Anchor {
             index: previous.map_or(0, |previous| 1 - previous.index),
             input: Input {
@@ -766,6 +825,26 @@ impl Playback {
             },
         };
         self.video.upload(frame, anchor.index)?;
+        if let Some(picture) = &mut self.neural {
+            let result = sampled
+                .map_or_else(|| Video::signature(frame), Ok)
+                .and_then(|sig| {
+                    picture.apply(
+                        &self.video,
+                        anchor.index,
+                        settings.neural_strength,
+                        sig,
+                        frame.received,
+                    )
+                });
+            if let Err(error) = result {
+                self.neural = None;
+                self.neural_status = format!("DLSS 5 interrupted · {error:#}");
+                eprintln!("{}", self.neural_status);
+                previous = None;
+                self.reset_pacing();
+            }
+        }
         self.previous = Some(anchor);
         if let Some(previous) = previous
             && !matches!(self.generation, Generation::Off)
@@ -893,7 +972,11 @@ fn update_panel_status(
             fault
                 .or(playback.fg_error.as_deref())
                 .unwrap_or(&playback.generation_status(settings)),
-            &playback.rtx_status,
+            &if settings.neural {
+                format!("{}   |   {}", playback.neural_status, playback.rtx_status)
+            } else {
+                playback.rtx_status.clone()
+            },
             &audio,
             &capture,
             &format!("Active · {current}     |     1–3 to recall during playback"),
@@ -1117,6 +1200,8 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                                     )?;
                                     playback.generation = Generation::Off;
                                     playback.mode = None;
+                                    playback.configure_neural(&next);
+                                    ui.source_size = None;
                                     playback.native_mode = None;
                                     playback.previous = None;
                                     playback.signature = None;
@@ -1204,6 +1289,8 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 Update::Ready(name, native, mode) => {
                     println!("{name}: {native} → {mode}");
                     playback.set_mode(mode, &settings)?;
+                    ui.source_size = Some((mode.width, mode.height));
+                    next_overlay = Instant::now();
                     playback.native_mode = Some(native);
                     signal = format!(
                         "{}p · {:.2} {}",
@@ -1409,6 +1496,9 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                         && Instant::now() < until
                     {
                         rows.push(format!("GPU budget · up to {limit}×"));
+                    }
+                    if settings.neural {
+                        rows.push(playback.neural_status.clone());
                     }
                     if settings.rtx {
                         rows.push(if playback.compare {

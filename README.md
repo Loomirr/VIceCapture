@@ -8,6 +8,8 @@ I built VIce Capture to play console games through a capture card on my PC. I wa
 
 On Windows, double-click **VIceCapture.exe**. It opens a small preview with controls underneath. Press **F11** for fullscreen and move the pointer to the bottom edge to bring the controls back. Press **F10** or right-click for Settings.
 
+The windowed picture fills the space above the controls. **Settings → Display → Windowed framing** lets you choose **Fill window** for a centered crop or **Fit whole frame** to keep every HUD element visible. Both preserve the game's proportions. Fullscreen fits the whole feed. Cinematic bars included in the HDMI picture may still be visible.
+
 The windowed control bar shows keyboard shortcuts on the left. To put FPS, latency, and system usage on the right side of the bar, choose **Settings → HUD → Windowed performance → Right dock**, enable **Performance overlay**, and select **Apply & save**. Press **O** to show or hide performance. Fullscreen uses your saved floating HUD position. Smaller windows put the shortcuts and readings below the controls. You can hide the shortcut legend under **Settings → Controls → Keyboard shortcuts**.
 
 If you're building from source, use stable Rust with the MSVC toolchain, Visual Studio C++ Build Tools, and the Windows SDK. Run `cargo build --release --locked`, then open `target\release\VIceCapture.exe`.
@@ -79,7 +81,13 @@ Intel’s proxy returns while presentation continues. The desktop observation gi
 
 To repeat the software timing run for one engine, pass `-Engine dlss`, `fsr31`, or `xess` to the benchmark. For example, `& '.\Measure Frame Generation.ps1' -Engine fsr31 -Size 3840x2160 -InputFps 30 -PatternRepeat 1` tests a moving 4K30 picture.
 
-### DLSS 5 neural rendering research
+### Experimental DLSS 5 picture enhancement
+
+Open **Settings → Picture → DLSS 5 neural rendering** and select **Apply & save**. The effect starts off. Choose a working size up to **720p** or **1080p** and set **DLSS 5 blend** from 0 to 100%. The default is 720p at 50%. Zero bypasses inference. Quick profiles remember all three choices.
+
+VIce Capture sends a downsampled SDR picture, estimated motion and flat depth to Direct3D 12 on the selected NVIDIA GPU. It blends the returned enhancement into the original-resolution capture before frame generation. A repeated picture can reuse the previous result. Scene cuts and long gaps reset the model's history.
+
+Build the optional effects pack above. Supply an original, compatible NVIDIA `nvngx_dlssnr.dll` in `runtime/neural-rendering`, or set `neural_runtime_dir` in your settings file or `VICE_CAPTURE_NR_DIR` in your environment to its folder. An existing Veyra 2.2.1 installation can supply the original if your configured `sdk_dir` points to its sibling `runtime/nvidia-vfg`. The Picture tab shows initialization and runtime errors. The app continues showing the capture if enhancement becomes unavailable.
 
 Veyra 2.2.1 encodes its working picture into a color texture, supplies motion and depth guidance to NVIDIA's neural renderer, then decodes and blends the result. Frame generation can follow that stage. Veyra can also reuse the previous enhancement on some preview frames and align it to the current picture with optical flow. HDMI supplies finished pixels, so our capture path has to estimate the motion guidance a game integration would normally get from the engine. [Veyra processing pipeline](https://github.com/Likely7/Veyra-NRVideo/blob/b9cc86aa9f68462ea740afe6104db4d5ce227aeb/src/pipeline/NrInstance.cpp) · [Veyra's preview reuse](https://github.com/Likely7/Veyra-NRVideo/blob/b9cc86aa9f68462ea740afe6104db4d5ce227aeb/docs/NR_INFERENCE_REUSE_2026-11-07.md) · [Veyra parameter bindings](https://github.com/Likely7/Veyra-NRVideo/blob/b9cc86aa9f68462ea740afe6104db4d5ce227aeb/include/veyra/ngx/DlssNrParameters.h) · [NVIDIA's technical overview](https://developer.nvidia.com/blog/whats-new-for-game-developers-dlss-5-with-3d-guided-neural-rendering-nvidia-ace-updates-and-new-rtx-kit-capabilities/)
 
@@ -92,9 +100,7 @@ A standalone Direct3D 12 test on the 5070 Ti loaded the original NVIDIA-signed D
 | 1440p | 7.37 ms | 8.37 ms |
 | 4K | 17.08 ms | 17.73 ms |
 
-On the same 5070 Ti, a separate test using the preview's Direct3D 11 API completed NGX discovery and initialization, but feature creation returned `NVSDK_NGX_Result_FAIL_NotInitialized`. The verified Direct3D 12 path still needs to receive live capture frames and return the enhanced image ahead of interpolation.
-
-The preview's **Picture** tab reports research status. For a live integration, I’d start with 1080p processing once per distinct capture, before frame generation, and compare HUD clarity, motion trails, and original-frame latency with the effect on and off. This test measured the isolated effect. Capture, guidance, color conversion, frame generation, and display add their own costs.
+These are isolated model timings. A separate hidden test sends synthetic captures through VIce Capture's upload, motion guidance, D3D12 renderer, and final blend on the 5070 Ti. It checks output pixels at 0%, 50%, and 100%, including a repeated picture and a moving pattern. HDMI-to-screen latency and gameplay image quality with DLSS 5 still need a live comparison.
 
 ## Picture, audio, and controls
 

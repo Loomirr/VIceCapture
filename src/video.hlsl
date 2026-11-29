@@ -69,6 +69,14 @@ float4 display(Vertex vertex) : SV_Target {
     return float4(center, 1);
 }
 
+// Apply the working-resolution enhancement delta to the original SDR capture.
+float4 neuralBlend(Vertex vertex) : SV_Target {
+    float3 original = image0.SampleLevel(pointSampler, vertex.uv, 0).rgb;
+    float3 input = image1.SampleLevel(smoothSampler, vertex.uv, 0).rgb;
+    float3 enhanced = motionField.SampleLevel(smoothSampler, vertex.uv, 0).rgb;
+    return float4(saturate(original + (enhanced - input) * (options / 100.0)), 1);
+}
+
 float lumaAt(float3 rgb) {
     return dot(rgb, float3(0.2126, 0.7152, 0.0722));
 }

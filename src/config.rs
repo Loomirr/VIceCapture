@@ -206,6 +206,11 @@ pub struct Settings {
     pub audio_delay_ms: u32,
     pub volume: u32,
     pub fullscreen: bool,
+    pub window_fill: bool,
+    pub neural: bool,
+    pub neural_strength: u32,
+    pub neural_height: u32,
+    pub neural_runtime_dir: Option<PathBuf>,
     pub vsync: bool,
     pub scale: Scale,
     pub fsr_sharpness: u32,
@@ -242,6 +247,13 @@ pub struct Settings {
     pub overlay_timeout_ms: u64,
 }
 
+pub const fn default_neural_strength() -> u32 {
+    50
+}
+pub const fn default_neural_height() -> u32 {
+    720
+}
+
 pub const fn default_fsr_sharpness() -> u32 {
     75
 }
@@ -262,6 +274,11 @@ impl Default for Settings {
             audio_delay_ms: 0,
             volume: 70,
             fullscreen: false,
+            window_fill: true,
+            neural: false,
+            neural_strength: default_neural_strength(),
+            neural_height: default_neural_height(),
+            neural_runtime_dir: None,
             vsync: true,
             scale: Scale::Linear,
             fsr_sharpness: default_fsr_sharpness(),
@@ -565,6 +582,10 @@ impl Args {
             "Capture dimensions must be even and within 8192×4320"
         );
         ensure!((1.0..=240.0).contains(&settings.fps), "Invalid frame rate");
+        ensure!(
+            settings.neural_strength <= 100 && matches!(settings.neural_height, 720 | 1080),
+            "Choose a DLSS 5 strength of 0–100 and a working height of 720 or 1080"
+        );
         ensure!(settings.volume <= 100, "Volume must be between 0 and 100");
         ensure!(
             settings.audio_delay_ms <= 500,

@@ -524,7 +524,6 @@ impl Panel {
                         controls.push(combo);
                     }
                     Input::Benchmark => controls.push(button(self.body, "Compare latency", base)?),
-                    Input::Notice(text) => controls.push(label(self.body, text, false)?),
                     Input::Reading(_) => controls.push(label(self.body, "—", false)?),
                     Input::Profile(_) => {
                         let h = ctrl(

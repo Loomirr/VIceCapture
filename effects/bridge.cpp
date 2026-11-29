@@ -84,10 +84,13 @@ void Bridge::init(ID3D11Device *input, int engine) {
     c11->ClearRenderTargetView(rtv.Get(), plane);
     begin();
     intel = engine == 3;
+    neural = engine == 4;
     if (engine == 1)
         provider = makeDlss(*this);
     else if (engine == 2)
         provider = makeFsr(*this);
+    else if (neural)
+        provider = makeNeural(*this);
     else if (intel)
         provider = makeIntel(*this);
     else
@@ -136,9 +139,9 @@ int Bridge::frame(ID3D11Texture2D *src, ID3D11Texture2D *mv, ID3D11Texture2D *ds
     execute();
     if (intel)
         return provider->present(*this, interpolate, vsync);
-    if (!reset)
+    if (neural || !reset)
         c11->CopyResource(dst, output.video.Get());
-    return reset ? 0 : 1;
+    return (neural || !reset) ? 1 : 0;
 }
 Bridge::~Bridge() {
     if (commandsOpen && list)
@@ -153,9 +156,10 @@ Bridge::~Bridge() {
     if (event)
         CloseHandle(event);
 }
-extern "C" __declspec(dllexport) Bridge *vice_create_v1(int engine, ID3D11Device *d11, HWND window,
+extern "C" __declspec(dllexport) Bridge *vice_create_v2(int engine, ID3D11Device *d11, HWND window,
                                                         unsigned w, unsigned h, const wchar_t *dir,
-                                                        const wchar_t *cache, char *err,
+                                                        const wchar_t *cache,
+                                                        const wchar_t *neuralDir, char *err,
                                                         unsigned cap) noexcept {
     try {
         auto b = std::make_unique<Bridge>();
@@ -164,6 +168,8 @@ extern "C" __declspec(dllexport) Bridge *vice_create_v1(int engine, ID3D11Device
         b->height = h;
         b->directory = dir;
         b->cache = cache;
+        if (neuralDir)
+            b->neuralDirectory = neuralDir;
         b->init(d11, engine);
         return b.release();
     } catch (const std::exception &e) {

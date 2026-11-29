@@ -1,7 +1,7 @@
 use crate::{
     Anchor, Scheduled,
     capture::Mode,
-    config::{Engine, Quality},
+    config::{Engine, Quality, Settings},
     video::Video,
 };
 use anyhow::{Context, Result, bail};
@@ -14,20 +14,35 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use windows::core::Interface;
+use windows::{Win32::Graphics::Direct3D11::ID3D11Texture2D, core::Interface};
 
 type Ptr = *mut c_void;
 type Create =
     unsafe extern "C" fn(i32, Ptr, Ptr, u32, u32, *const u16, *const u16, *mut c_char, u32) -> Ptr;
+type CreateV2 = unsafe extern "C" fn(
+    i32,
+    Ptr,
+    Ptr,
+    u32,
+    u32,
+    *const u16,
+    *const u16,
+    *const u16,
+    *mut c_char,
+    u32,
+) -> Ptr;
 type Frame =
     unsafe extern "C" fn(Ptr, Ptr, Ptr, Ptr, bool, f32, bool, bool, *mut c_char, u32) -> i32;
 type Destroy = unsafe extern "C" fn(Ptr);
 
-pub struct Vendor {
+pub struct ContextHandle {
     handle: Ptr,
     frame: Frame,
     destroy: Destroy,
     _library: Library,
+}
+pub struct Vendor {
+    context: ContextHandle,
     pub engine: Engine,
     last: Option<u64>,
 }
@@ -39,54 +54,96 @@ fn message(buf: &[c_char]) -> String {
         .to_string_lossy()
         .into_owned()
 }
-impl Vendor {
-    pub fn new(video: &mut Video, mode: Mode, engine: Engine) -> Result<Self> {
-        video.prepare_guidance(mode)?;
+impl ContextHandle {
+    pub fn new(video: &Video, mode: Mode, id: i32, settings: &Settings) -> Result<Self> {
         let bin = std::env::current_exe()?;
         let base = bin.parent().context("Missing executable directory")?;
-        // Keep ordinary absolute paths here. NGX can ignore a verbatim Windows path
-        // and silently select an older driver-supplied runtime.
+        let workspace = base
+            .ancestors()
+            .take(3)
+            .find(|p| p.file_name().is_some_and(|n| n == "target"))
+            .and_then(Path::parent);
         let folder = std::iter::once(base)
-            .chain(base.parent().and_then(Path::parent).filter(|_| {
-                base.parent()
-                    .and_then(Path::file_name)
-                    .is_some_and(|p| p == "target")
-            }))
-            .map(|p| p.join("runtime").join("framegen"))
-            .find(|p| p.join("VIceEffects.dll").is_file())
+            .chain(workspace)
+            .map(|p| p.join("runtime/framegen"))
+            .find(|p| p.join("VIceEffects2.dll").is_file() || p.join("VIceEffects.dll").is_file())
             .context("Install the optional effects pack with python effects/build.py")?;
+        let explicit = settings
+            .neural_runtime_dir
+            .clone()
+            .or_else(|| std::env::var_os("VICE_CAPTURE_NR_DIR").map(PathBuf::from));
+        let neural = if explicit.is_some() {
+            explicit
+        } else {
+            [
+                folder.parent().map(|p| p.join("neural-rendering")),
+                settings
+                    .sdk_dir
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(|p| p.join("experimental/nr-original")),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|p| p.join("nvngx_dlssnr.dll").is_file())
+        };
+        let neural = neural.filter(|p| p.join("nvngx_dlssnr.dll").is_file());
+        if id == 4 && neural.is_none() {
+            bail!("Set neural_runtime_dir to the folder containing the original nvngx_dlssnr.dll");
+        }
         let cache = PathBuf::from(
             std::env::var_os("LOCALAPPDATA").context("Missing application cache directory")?,
         )
         .join("VIce Capture")
         .join("NGX");
-        let id = match engine {
-            Engine::Dlss => 1,
-            Engine::Fsr31 => 2,
-            Engine::Xess => 3,
-            _ => bail!("Unknown vendor engine"),
-        };
+        let modern = folder.join("VIceEffects2.dll").is_file();
+        if id == 4 && !modern {
+            bail!("Rebuild the optional effects pack for DLSS 5");
+        }
         unsafe {
             let library = Library::load_with_flags(
-                folder.join("VIceEffects.dll"),
+                folder.join(if modern {
+                    "VIceEffects2.dll"
+                } else {
+                    "VIceEffects.dll"
+                }),
                 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
             )
-            .context("Load VIceEffects.dll")?;
-            let create: Create = *library.get(b"vice_create_v1\0")?;
+            .context("Load the VIce Capture effects bridge")?;
             let frame = *library.get(b"vice_frame_v1\0")?;
             let destroy = *library.get(b"vice_destroy_v1\0")?;
             let mut err = [0; 512];
-            let handle = create(
-                id,
-                video.device.as_raw(),
-                video.window.0,
-                mode.width,
-                mode.height,
-                wide(&folder).as_ptr(),
-                wide(&cache).as_ptr(),
-                err.as_mut_ptr(),
-                err.len() as u32,
-            );
+            let dir = wide(&folder);
+            let cache = wide(&cache);
+            let handle = if modern {
+                let create: CreateV2 = *library.get(b"vice_create_v2\0")?;
+                let nr = neural.as_deref().map(wide);
+                create(
+                    id,
+                    video.device.as_raw(),
+                    video.window.0,
+                    mode.width,
+                    mode.height,
+                    dir.as_ptr(),
+                    cache.as_ptr(),
+                    nr.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
+                    err.as_mut_ptr(),
+                    err.len() as u32,
+                )
+            } else {
+                let create: Create = *library.get(b"vice_create_v1\0")?;
+                create(
+                    id,
+                    video.device.as_raw(),
+                    video.window.0,
+                    mode.width,
+                    mode.height,
+                    dir.as_ptr(),
+                    cache.as_ptr(),
+                    err.as_mut_ptr(),
+                    err.len() as u32,
+                )
+            };
             if handle.is_null() {
                 bail!("{}", message(&err));
             }
@@ -95,10 +152,52 @@ impl Vendor {
                 frame,
                 destroy,
                 _library: library,
-                engine,
-                last: None,
             })
         }
+    }
+    pub fn process(
+        &self,
+        color: &ID3D11Texture2D,
+        motion: &ID3D11Texture2D,
+        output: &ID3D11Texture2D,
+        options: Dispatch,
+    ) -> Result<u32> {
+        let mut err = [0; 512];
+        let result = unsafe {
+            (self.frame)(
+                self.handle,
+                color.as_raw(),
+                motion.as_raw(),
+                output.as_raw(),
+                options.reset,
+                options.delta.as_secs_f32() * 1000.,
+                options.interpolate,
+                options.vsync,
+                err.as_mut_ptr(),
+                err.len() as u32,
+            )
+        };
+        if result < 0 {
+            bail!("{}", message(&err));
+        }
+        Ok(result as u32)
+    }
+}
+impl Vendor {
+    pub fn new(video: &mut Video, mode: Mode, settings: &Settings) -> Result<Self> {
+        video.prepare_guidance(mode)?;
+        let engine = settings.engine;
+        let id = match engine {
+            Engine::Dlss => 1,
+            Engine::Fsr31 => 2,
+            Engine::Xess => 3,
+            _ => bail!("Unknown vendor engine"),
+        };
+        Ok(Self {
+            context: ContextHandle::new(video, mode, id, settings)?,
+            engine,
+            last: None,
+        })
     }
     pub fn label(&self) -> &'static str {
         match self.engine {
@@ -120,26 +219,11 @@ impl Vendor {
     ) -> Result<u32> {
         let motion = video.guidance(previous, current.index, quality)?;
         let tex = video.textures().context("Missing video frames")?;
-        let mut err = [0; 512];
-        let result = unsafe {
-            (self.frame)(
-                self.handle,
-                tex[current.index].as_raw(),
-                motion.as_raw(),
-                tex[2].as_raw(),
-                options.reset,
-                options.delta.as_secs_f32() * 1000.,
-                options.interpolate,
-                options.vsync,
-                err.as_mut_ptr(),
-                err.len() as u32,
-            )
-        };
-        if result < 0 {
-            bail!("{}", message(&err));
-        }
+        let count = self
+            .context
+            .process(tex[current.index], motion, tex[2], options)?;
         self.last = Some(current.input.sequence);
-        Ok(result as u32)
+        Ok(count)
     }
     pub fn generate(&mut self, video: &Video, pair: &Scheduled, quality: Quality) -> Result<()> {
         let mut opts = Dispatch {
@@ -181,7 +265,7 @@ pub struct Dispatch {
     pub interpolate: bool,
     pub vsync: bool,
 }
-impl Drop for Vendor {
+impl Drop for ContextHandle {
     fn drop(&mut self) {
         unsafe {
             (self.destroy)(self.handle);

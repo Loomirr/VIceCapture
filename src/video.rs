@@ -26,6 +26,8 @@ use crate::{
     config::{Quality, Scale},
 };
 
+pub mod neural;
+
 const SHADER: &str = include_str!("video.hlsl");
 const FSR_SHADER: &str = concat!(
     include_str!("video.hlsl"),

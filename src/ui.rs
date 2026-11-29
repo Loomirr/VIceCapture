@@ -155,6 +155,9 @@ impl Shared {
 pub struct Ui {
     pub window: HWND,
     pub video_window: HWND,
+    pub source_size: Option<(u32, u32)>,
+    video_clip: HWND,
+    picture_rect: RECT,
     pub panel: Option<panel::Panel>,
     _graphics: chrome::Graphics,
     toolbar: HWND,
@@ -179,6 +182,13 @@ pub struct Ui {
 
 impl Ui {
     pub fn new(settings: &Settings, activate: bool) -> Result<Self> {
+        Self::create(
+            settings,
+            Some(if activate { SW_SHOW } else { SW_SHOWNOACTIVATE }),
+        )
+    }
+
+    fn create(settings: &Settings, show: Option<SHOW_WINDOW_CMD>) -> Result<Self> {
         let graphics = chrome::Graphics::start()?;
         let shared = Box::new(Shared::new(settings));
         let data = ptr::from_ref(shared.as_ref()).cast::<c_void>();
@@ -212,13 +222,13 @@ impl Ui {
                     size_of::<COLORREF>() as u32,
                 );
             }
-            let child = |class, visible| {
+            let child = |parent, class, visible| {
                 CreateWindowExW(
                     WINDOW_EX_STYLE(0),
                     class,
                     w!(""),
                     if visible {
-                        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS
+                        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN
                     } else {
                         WS_CHILD | WS_CLIPSIBLINGS
                     },
@@ -226,7 +236,7 @@ impl Ui {
                     0,
                     1,
                     1,
-                    Some(window),
+                    Some(parent),
                     None,
                     Some(instance),
                     Some(data),
@@ -249,26 +259,33 @@ impl Ui {
                 )
             };
             let windows = (|| -> Result<_> {
+                let clip = child(window, VIDEO, true)?;
                 Ok((
                     popup(CONTROLS)?,
                     popup(HUD)?,
-                    child(VIDEO, true)?,
-                    child(CONTROLS, false)?,
-                    child(FOOTER, false)?,
+                    clip,
+                    child(clip, VIDEO, true)?,
+                    child(window, CONTROLS, false)?,
+                    child(window, FOOTER, false)?,
                 ))
             })();
-            let (toolbar, hud, video_window, dock, footer) = match windows {
+            let (toolbar, hud, video_clip, video_window, dock, footer) = match windows {
                 Ok(windows) => windows,
                 Err(error) => {
                     let _ = DestroyWindow(window);
                     return Err(error);
                 }
             };
-            let _ = ShowWindow(window, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
+            if let Some(command) = show {
+                let _ = ShowWindow(window, command);
+            }
             let hide_delay = Duration::from_millis(settings.overlay_timeout_ms);
             let mut ui = Self {
                 window,
                 video_window,
+                video_clip,
+                source_size: None,
+                picture_rect: RECT::default(),
                 panel: None,
                 _graphics: graphics,
                 toolbar,
@@ -531,19 +548,20 @@ impl Ui {
                 let _ = InvalidateRect(Some(self.footer), None, false);
             }
             let dock_height = footer.pixels(footer.height);
+            let footer_top = bounds.bottom - margin - dock_height;
             let video_bounds = if fullscreen {
                 bounds
             } else {
                 RECT {
-                    left: margin,
-                    top: margin,
-                    right: (bounds.right - margin).max(margin + 1),
-                    bottom: (bounds.bottom - dock_height - margin * 2).max(margin + 1),
+                    left: 0,
+                    top: 0,
+                    right: bounds.right.max(1),
+                    bottom: footer_top.max(1),
                 }
             };
             if self.video_rect != video_bounds {
                 SetWindowPos(
-                    self.video_window,
+                    self.video_clip,
                     None,
                     video_bounds.left,
                     video_bounds.top,
@@ -554,6 +572,24 @@ impl Ui {
                 self.video_rect = video_bounds;
                 self.shared.commands.borrow_mut().push(Command::Redraw);
                 let _ = InvalidateRect(Some(self.window), None, false);
+            }
+            let picture = picture_rect(
+                video_bounds,
+                self.source_size,
+                !fullscreen && settings.window_fill,
+            );
+            if self.picture_rect != picture {
+                SetWindowPos(
+                    self.video_window,
+                    None,
+                    picture.left,
+                    picture.top,
+                    picture.right - picture.left,
+                    picture.bottom - picture.top,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                )?;
+                self.picture_rect = picture;
+                self.shared.commands.borrow_mut().push(Command::Redraw);
             }
             if let Some(panel) = &mut self.panel {
                 panel.poll_devices();
@@ -578,7 +614,6 @@ impl Ui {
                 )?;
             }
             let dock_left = (bounds.right - width) / 2;
-            let footer_top = bounds.bottom - margin - dock_height;
             let dock_top = footer_top + footer.pixels(footer.control_y);
             position(
                 self.footer,
@@ -920,6 +955,29 @@ unsafe extern "system" fn main_proc(
             _ => {}
         }
         DefWindowProcW(window, message, wparam, lparam)
+    }
+}
+
+// The clip window also crops the SDK-owned XeSS presentation child.
+fn picture_rect(area: RECT, source: Option<(u32, u32)>, fill: bool) -> RECT {
+    let w = (area.right - area.left).max(1);
+    let h = (area.bottom - area.top).max(1);
+    let (mut width, mut height) = (w, h);
+    if let Some((sw, sh)) = source.filter(|&(sw, sh)| fill && sw > 0 && sh > 0) {
+        let ceil = |n: i64, d: u32| (n + i64::from(d) - 1) / i64::from(d);
+        let scaled_w = ceil(i64::from(h) * i64::from(sw), sh).max(i64::from(w));
+        let scaled_h = ceil(i64::from(w) * i64::from(sh), sw).max(i64::from(h));
+        // Keep the presentation surface within the D3D11 texture dimension limit.
+        if scaled_w <= 16384 && scaled_h <= 16384 {
+            (width, height) = (scaled_w as i32, scaled_h as i32);
+        }
+    }
+    let (left, top) = ((w - width) / 2, (h - height) / 2);
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
     }
 }
 
@@ -1310,5 +1368,75 @@ fn draw_hud(canvas: &Canvas, view: &View) {
             let y = bottom - 5 - 4 * (n - i);
             chrome::fill(canvas.surface, canvas.rect(x, y, x + 2, y + 2), MUTED);
         }
+    }
+}
+
+#[cfg(test)]
+mod framing_tests {
+    use super::*;
+
+    #[test]
+    fn hidden_window_clips_picture_at_footer_and_fits_on_request() -> Result<()> {
+        let mut settings = Settings {
+            window_width: 1280,
+            window_height: 630,
+            ..Default::default()
+        };
+        let mut ui = Ui::create(&settings, None)?;
+        ui.source_size = Some((1920, 1080));
+        let screen_rect = |window| -> Result<RECT> {
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(window, &mut r)? };
+            Ok(r)
+        };
+        for fill in [true, false, true] {
+            settings.window_fill = fill;
+            ui.update_popups(&settings, false)?;
+            assert!(!unsafe { IsWindowVisible(ui.window) }.as_bool());
+            let clip = screen_rect(ui.video_clip)?;
+            let image = screen_rect(ui.video_window)?;
+            let footer = screen_rect(ui.footer)?;
+            let mut origin = POINT::default();
+            let mut client = RECT::default();
+            unsafe {
+                let _ = ClientToScreen(ui.window, &mut origin);
+                GetClientRect(ui.window, &mut client)?;
+            }
+            assert_eq!(
+                (clip.left, clip.top, clip.right),
+                (origin.x, origin.y, origin.x + client.right)
+            );
+            assert_eq!(clip.bottom, footer.top);
+            if fill {
+                assert!(image.top < clip.top && image.bottom > clip.bottom);
+            } else {
+                assert_eq!(clip, image);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fill_crops_symmetrically_while_fit_leaves_the_renderer_its_full_box() {
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 2200,
+            bottom: 1000,
+        };
+        let fill = picture_rect(area, Some((1920, 1080)), true);
+        assert_eq!(
+            (fill.left, fill.right, fill.top, fill.bottom),
+            (0, 2200, -119, 1119)
+        );
+        assert_eq!(picture_rect(area, Some((1920, 1080)), false), area);
+        let narrow = RECT { right: 800, ..area };
+        let rect = picture_rect(narrow, Some((1920, 1080)), true);
+        assert_eq!(
+            (rect.left, rect.right, rect.top, rect.bottom),
+            (-489, 1289, 0, 1000)
+        );
+        assert_eq!(picture_rect(area, None, true), area);
+        assert_eq!(picture_rect(area, Some((16, 4320)), true), area);
     }
 }

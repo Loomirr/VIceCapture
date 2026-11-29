@@ -37,14 +37,14 @@ struct SharedTexture {
 struct Bridge;
 struct Provider {
     virtual ~Provider() = default;
-    // Offscreen providers record a single midpoint into output. XeSS owns its swap chain.
+    // Offscreen providers write their result to output. XeSS owns its swap chain.
     virtual void record(Bridge &, bool reset, float deltaMs) = 0;
     virtual int present(Bridge &, bool, bool) { return 0; }
 };
 struct Bridge {
     UINT width{}, height{};
     HWND parent{};
-    fs::path directory, cache;
+    fs::path directory, cache, neuralDirectory;
     ComPtr<ID3D11Device5> d11;
     ComPtr<ID3D11DeviceContext4> c11;
     ComPtr<ID3D12Device> device;
@@ -57,7 +57,7 @@ struct Bridge {
     UINT64 ticket{};
     SharedTexture color, motion, depth, output;
     std::unique_ptr<Provider> provider;
-    bool intel{}, interpolate{}, commandsOpen{};
+    bool intel{}, neural{}, interpolate{}, commandsOpen{};
     void init(ID3D11Device *input, int engine);
     SharedTexture texture(DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags);
     void begin();
@@ -68,6 +68,7 @@ struct Bridge {
               float deltaMs, bool interpolate, bool vsync);
     ~Bridge();
 };
+std::unique_ptr<Provider> makeNeural(Bridge &);
 std::unique_ptr<Provider> makeFsr(Bridge &);
 std::unique_ptr<Provider> makeDlss(Bridge &);
 std::unique_ptr<Provider> makeIntel(Bridge &);

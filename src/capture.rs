@@ -566,6 +566,19 @@ impl Drop for Lock<'_> {
 }
 
 impl Frame {
+    #[cfg(test)]
+    pub(crate) fn from_pattern(mode: Mode, bytes: Vec<u8>, sequence: u64) -> Self {
+        Self {
+            mode,
+            data: Data::Pattern(bytes),
+            sequence,
+            timestamp: 0,
+            received: Instant::now(),
+            signature: None,
+            unique_period: None,
+        }
+    }
+
     pub fn with_plane<T>(&self, use_plane: impl FnOnce(Plane<'_>) -> Result<T>) -> Result<T> {
         if let Data::Pattern(bytes) = &self.data {
             return use_plane(Plane {

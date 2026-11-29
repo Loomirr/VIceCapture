@@ -28,7 +28,6 @@ pub const TABS: [&str; 7] = [
 pub enum Input {
     Choices(&'static [&'static str]),
     Selector(&'static [&'static str]),
-    Notice(&'static str),
     Number,
     Device(super::devices::Kind),
     NativeMode,
@@ -265,10 +264,19 @@ pub const PAGES: [&[Field]; 7] = [
         ),
         action("RTX off", "Original receipt to Present", Input::Reading(1)),
         action("RTX on", "Original receipt to Present", Input::Reading(2)),
-        action(
+        toggle!(
             "DLSS 5 neural rendering",
-            "Picture enhancement",
-            Input::Notice("Research prototype · preview pending"),
+            "Experimental SDR enhancement before frame generation.",
+            neural
+        ),
+        choices!("DLSS 5 working size", "Higher resolutions use more GPU time.", neural_height,
+            ["Up to 720p" => 720, "Up to 1080p" => 1080]),
+        number!(
+            "DLSS 5 blend",
+            "Amount of the enhanced picture · 0–100%",
+            neural_strength,
+            |v| v <= 100,
+            "Enter a blend from 0 to 100%"
         ),
     ],
     &[
@@ -321,6 +329,8 @@ pub const PAGES: [&[Field]; 7] = [
             |v| (360..=4320).contains(&v),
             "Enter a height from 360 to 4320"
         ),
+        choices!("Windowed framing", "Fill crops the edges. Fit keeps the whole game HUD.", window_fill,
+            ["Fill window" => true, "Fit whole frame" => false]),
     ],
     &[
         choices!(

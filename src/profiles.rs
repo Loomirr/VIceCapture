@@ -16,6 +16,12 @@ pub struct Effects {
     duplicate_threshold: f32,
     fg_budget_percent: u32,
     fg_scene_detection: bool,
+    #[serde(default)]
+    neural: bool,
+    #[serde(default = "crate::config::default_neural_strength")]
+    neural_strength: u32,
+    #[serde(default = "crate::config::default_neural_height")]
+    neural_height: u32,
     rtx: bool,
     rtx_mode: RtxMode,
     rtx_strength: u32,
@@ -42,6 +48,9 @@ impl Effects {
             duplicate_threshold: settings.duplicate_threshold,
             fg_budget_percent: settings.fg_budget_percent,
             fg_scene_detection: settings.fg_scene_detection,
+            neural: settings.neural,
+            neural_strength: settings.neural_strength,
+            neural_height: settings.neural_height,
             rtx: settings.rtx,
             rtx_mode: settings.rtx_mode,
             rtx_strength: settings.rtx_strength,
@@ -62,6 +71,9 @@ impl Effects {
         settings.duplicate_threshold = self.duplicate_threshold;
         settings.fg_budget_percent = self.fg_budget_percent;
         settings.fg_scene_detection = self.fg_scene_detection;
+        settings.neural = self.neural;
+        settings.neural_strength = self.neural_strength;
+        settings.neural_height = self.neural_height;
         settings.rtx = self.rtx;
         settings.rtx_mode = self.rtx_mode;
         settings.rtx_strength = self.rtx_strength;
@@ -75,6 +87,8 @@ impl Effects {
             && (25..=100).contains(&self.fg_budget_percent)
             && (0.0..=8.0).contains(&self.duplicate_threshold)
             && self.fsr_sharpness <= 100
+            && self.neural_strength <= 100
+            && matches!(self.neural_height, 720 | 1080)
             && self.rtx_strength <= 100
             && (self.rtx_height == 0
                 || (360..=4320).contains(&self.rtx_height) && self.rtx_height.is_multiple_of(2))
@@ -97,6 +111,9 @@ pub fn defaults() -> [Profile; 3] {
         duplicate_threshold: 0.16,
         fg_budget_percent: 100,
         fg_scene_detection: true,
+        neural: false,
+        neural_strength: crate::config::default_neural_strength(),
+        neural_height: crate::config::default_neural_height(),
         rtx: false,
         rtx_mode: RtxMode::StreamingMedium,
         rtx_strength: 100,

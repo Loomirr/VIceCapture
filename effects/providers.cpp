@@ -105,24 +105,48 @@ void ngxCheck(NVSDK_NGX_Result r, const char *what) {
     if (NVSDK_NGX_FAILED(r))
         fail(what, r);
 }
-struct Dlss final : Provider {
+// NGX is initialized per D3D12 device. Both picture enhancement and DLSS FG
+// can be active on this same adapter and release their features independently.
+struct NgxSession {
     ComPtr<ID3D12Device> device;
-    NVSDK_NGX_Handle *feature{};
-    NVSDK_NGX_Parameter *params{};
-    bool initialized{};
-    unsigned long long frameId{};
-    void init(Bridge &b) {
-        device = b.device;
-        const wchar_t *path = b.directory.c_str();
+    explicit NgxSession(Bridge &b) : device(b.device) {
+        const wchar_t *paths[] = {b.directory.c_str(), b.neuralDirectory.c_str()};
         NVSDK_NGX_FeatureCommonInfo info{};
-        info.PathListInfo.Path = &path;
-        info.PathListInfo.Length = 1;
+        info.PathListInfo.Path = paths;
+        info.PathListInfo.Length = b.neuralDirectory.empty() ? 1 : 2;
         fs::create_directories(b.cache);
         ngxCheck(NVSDK_NGX_D3D12_Init_with_ProjectID("37362e40-df15-4982-9587-d8be16c87336",
                                                      NVSDK_NGX_ENGINE_TYPE_CUSTOM, "VIce Capture",
                                                      b.cache.c_str(), device.Get(), &info),
                  "Initialize NVIDIA NGX");
-        initialized = true;
+    }
+    ~NgxSession() { NVSDK_NGX_D3D12_Shutdown1(device.Get()); }
+};
+std::shared_ptr<NgxSession> ngxSession(Bridge &b) {
+    // Providers are constructed on the preview thread.
+    static std::weak_ptr<NgxSession> active;
+    auto session = active.lock();
+    if (!session || session->device.Get() != b.device.Get()) {
+        session = std::make_shared<NgxSession>(b);
+        active = session;
+    }
+    return session;
+}
+struct NgxProvider : Provider {
+    std::shared_ptr<NgxSession> session;
+    NVSDK_NGX_Handle *feature{};
+    NVSDK_NGX_Parameter *params{};
+    ~NgxProvider() override {
+        if (feature)
+            NVSDK_NGX_D3D12_ReleaseFeature(feature);
+        if (params)
+            NVSDK_NGX_D3D12_DestroyParameters(params);
+    }
+};
+struct Dlss final : NgxProvider {
+    unsigned long long frameId{};
+    void init(Bridge &b) {
+        session = ngxSession(b);
         ngxCheck(NVSDK_NGX_D3D12_GetCapabilityParameters(&params), "Query NVIDIA NGX capabilities");
         int available = 0;
         ngxCheck(params->Get(NVSDK_NGX_Parameter_FrameGeneration_Available, &available),
@@ -137,14 +161,6 @@ struct Dlss final : Provider {
         ngxCheck(NVSDK_NGX_D3D12_AllocateParameters(&params), "Allocate DLSS frame parameters");
         ngxCheck(NGX_D3D12_CREATE_DLSSG(b.list.Get(), 1, 1, &feature, params, &desc),
                  "Create NVIDIA DLSS FG");
-    }
-    ~Dlss() override {
-        if (feature)
-            NVSDK_NGX_D3D12_ReleaseFeature(feature);
-        if (params)
-            NVSDK_NGX_D3D12_DestroyParameters(params);
-        if (initialized)
-            NVSDK_NGX_D3D12_Shutdown1(device.Get());
     }
     void record(Bridge &b, bool reset, float) override {
         using namespace DirectX;
@@ -192,7 +208,65 @@ struct Dlss final : Provider {
                      D3D12_RESOURCE_STATE_COMMON);
     }
 };
+struct Neural final : NgxProvider {
+    void init(Bridge &b) {
+        if (!fs::is_regular_file(b.neuralDirectory / L"nvngx_dlssnr.dll"))
+            throw std::runtime_error("Missing local NVIDIA neural-rendering runtime");
+        session = ngxSession(b);
+        ngxCheck(NVSDK_NGX_D3D12_AllocateParameters(&params), "Allocate neural parameters");
+        for (auto key : {"Width","DLSSNR.Width","DLSSNR.InputWidth","DLSSNR.OutputWidth","DLSSNR.Output.Width"})
+            params->Set(key, b.width);
+        for (auto key : {"Height", "DLSSNR.Height", "DLSSNR.InputHeight", "DLSSNR.OutputHeight",
+                         "DLSSNR.Output.Height"})
+            params->Set(key, b.height);
+        params->Set("CreationNodeMask", 1u);
+        params->Set("VisibilityNodeMask", 1u);
+        params->Set("DLSSNR.Scale", 1.f);
+        params->Set("DLSSNR.ScalingRatio", 1.f);
+        params->Set("DLSSNR.Upscaling", 0u);
+        ngxCheck(NVSDK_NGX_D3D12_CreateFeature(b.list.Get(), NVSDK_NGX_Feature_Reserved18, params,
+                                               &feature),
+                 "Create experimental DLSS 5 renderer");
+        const char *names[] = {"DLSSNR.Color", "DLSSNR.MVec", "DLSSNR.Depth", "DLSSNR.Output"};
+        ID3D12Resource *textures[] = {b.color.gpu.Get(), b.motion.gpu.Get(), b.depth.gpu.Get(),
+                                      b.output.gpu.Get()};
+        for (size_t i = 0; i < 4; ++i) {
+            std::string name = names[i];
+            params->Set(names[i], textures[i]);
+            params->Set((name + "SubrectWidth").c_str(), b.width);
+            params->Set((name + "SubrectHeight").c_str(), b.height);
+            params->Set((name + "SubrectBaseX").c_str(), 0u);
+            params->Set((name + "SubrectBaseY").c_str(), 0u);
+        }
+        for (auto key :
+             {"DLSSNR.Intensity", "DLSSNR.LocalToneStrength", "DLSSNR.LocalStructureStrength",
+              "DLSSNR.SkinStructureStrength", "DLSSNR.MVecScaleX", "DLSSNR.MVecScaleY"})
+            params->Set(key, 1.f);
+        params->Set("DLSSNR.Enabled", 1u);
+        params->Set("DLSSNR.Style", 0);
+        params->Set("DLSSNR.DepthInverted", 0u);
+    }
+    void record(Bridge &b, bool reset, float) override {
+        auto common = D3D12_RESOURCE_STATE_COMMON;
+        auto input = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        auto output = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        for (auto r : {b.color.gpu.Get(), b.motion.gpu.Get(), b.depth.gpu.Get()})
+            b.transition(r, common, input);
+        b.transition(b.output.gpu.Get(), common, output);
+        params->Set("DLSSNR.Reset", unsigned(reset));
+        ngxCheck(NVSDK_NGX_D3D12_EvaluateFeature(b.list.Get(), feature, params, nullptr),
+                 "Evaluate experimental DLSS 5 renderer");
+        for (auto r : {b.color.gpu.Get(), b.motion.gpu.Get(), b.depth.gpu.Get()})
+            b.transition(r, input, common);
+        b.transition(b.output.gpu.Get(), output, common);
+    }
+};
 } // namespace
+std::unique_ptr<Provider> makeNeural(Bridge &b) {
+    auto provider = std::make_unique<Neural>();
+    provider->init(b);
+    return provider;
+}
 std::unique_ptr<Provider> makeFsr(Bridge &b) { return std::make_unique<Fsr>(b); }
 std::unique_ptr<Provider> makeDlss(Bridge &b) {
     auto p = std::make_unique<Dlss>();
