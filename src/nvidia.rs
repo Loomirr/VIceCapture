@@ -667,10 +667,11 @@ impl Drop for Vsr {
     }
 }
 
-pub fn find_sdk(explicit: Option<&Path>) -> Result<PathBuf> {
+pub fn find_sdk(explicit: Option<&Path>, discovered: Option<&Path>) -> Result<PathBuf> {
     let configured = explicit
         .map(Path::to_path_buf)
-        .or_else(|| std::env::var_os("VICE_CAPTURE_NVIDIA_SDK").map(PathBuf::from));
+        .or_else(|| std::env::var_os("VICE_CAPTURE_NVIDIA_SDK").map(PathBuf::from))
+        .or_else(|| discovered.map(Path::to_path_buf));
     if let Some(path) = configured {
         return Ok(path);
     }

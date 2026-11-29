@@ -46,12 +46,16 @@ type CompareFrame = unsafe extern "C" fn(
     *mut c_char,
     u32,
 ) -> i32;
+type CreateUpscale =
+    unsafe extern "C" fn(Ptr, u32, u32, u32, u32, *const u16, *mut c_char, u32) -> Ptr;
+type SetSharpness = unsafe extern "C" fn(Ptr, f32);
 type Destroy = unsafe extern "C" fn(Ptr);
 
 pub struct ContextHandle {
     handle: Ptr,
     frame: Frame,
     destroy: Destroy,
+    sharpen: Option<SetSharpness>,
     compare_frame: Option<CompareFrame>,
     _library: Library,
 }
@@ -70,6 +74,22 @@ fn message(buf: &[c_char]) -> String {
 }
 impl ContextHandle {
     pub fn new(video: &Video, mode: Mode, id: i32, settings: &Settings) -> Result<Self> {
+        Self::open(video, mode, id, Some(settings), None)
+    }
+    pub fn upscaler(video: &Video, mode: Mode, output: (u32, u32)) -> Result<Self> {
+        Self::open(video, mode, 5, None, Some(output))
+    }
+    fn open(
+        video: &Video,
+        mode: Mode,
+        id: i32,
+        settings: Option<&Settings>,
+        output: Option<(u32, u32)>,
+    ) -> Result<Self> {
+        let ngx = matches!(id, 1 | 4);
+        if ngx && video.vendor != 0x10de {
+            bail!("NVIDIA NGX requires an NVIDIA preview GPU");
+        }
         let bin = std::env::current_exe()?;
         let base = bin.parent().context("Missing executable directory")?;
         let workspace = base
@@ -81,15 +101,28 @@ impl ContextHandle {
             .chain(workspace)
             .map(|p| p.join("runtime/framegen"))
             .find_map(|dir| {
-                ["VIceEffects3.dll", "VIceEffects2.dll", "VIceEffects.dll"]
+                let bridges = [
+                    "VIceEffectsPortable.dll",
+                    "VIceEffects4.dll",
+                    "VIceEffects3.dll",
+                    "VIceEffects2.dll",
+                    "VIceEffects.dll",
+                ];
+                bridges
                     .into_iter()
+                    .filter(|name| !(ngx && *name == "VIceEffectsPortable.dll"))
                     .find(|name| dir.join(name).is_file())
                     .map(|name| (dir, name))
             })
-            .context("Install the optional effects pack with python effects/build.py")?;
+            .with_context(|| {
+                if matches!(id, 1 | 4) {
+                    "Restore the NVIDIA bridge from the VIce Capture release ZIP"
+                } else {
+                    "Install the effects pack beside the EXE"
+                }
+            })?;
         let explicit = settings
-            .neural_runtime_dir
-            .clone()
+            .and_then(|s| s.neural_runtime_dir.clone())
             .or_else(|| std::env::var_os("VICE_CAPTURE_NR_DIR").map(PathBuf::from));
         let neural = if explicit.is_some() {
             explicit
@@ -97,8 +130,7 @@ impl ContextHandle {
             [
                 folder.parent().map(|p| p.join("neural-rendering")),
                 settings
-                    .sdk_dir
-                    .as_deref()
+                    .and_then(|s| s.sdk_dir.as_deref())
                     .and_then(Path::parent)
                     .map(|p| p.join("experimental/nr-original")),
             ]
@@ -106,6 +138,8 @@ impl ContextHandle {
             .flatten()
             .find(|p| p.join("nvngx_dlssnr.dll").is_file())
         };
+        let found = settings.and_then(|s| s.nvidia_runtimes.as_ref());
+        let neural = neural.or_else(|| found.and_then(|r| r.neural.clone()));
         let neural = neural.filter(|p| p.join("nvngx_dlssnr.dll").is_file());
         if id == 4 && neural.is_none() {
             bail!("Set neural_runtime_dir to the folder containing the original nvngx_dlssnr.dll");
@@ -134,9 +168,37 @@ impl ContextHandle {
             let mut err = [0; 512];
             let dir = wide(&folder);
             let cache = wide(&cache);
-            let handle = if modern {
+            let sharpen = if output.is_some() {
+                Some(
+                    *library
+                        .get::<SetSharpness>(b"vice_upscale_sharpness_v1\0")
+                        .context("Rebuild the effects pack for FSR 3.1.6 upscaling")?,
+                )
+            } else {
+                None
+            };
+            let handle = if let Some((ow, oh)) = output {
+                let create: CreateUpscale = *library.get(b"vice_create_upscale_v1\0")?;
+                create(
+                    video.device.as_raw(),
+                    mode.width,
+                    mode.height,
+                    ow,
+                    oh,
+                    dir.as_ptr(),
+                    err.as_mut_ptr(),
+                    err.len() as u32,
+                )
+            } else if modern {
                 let create: CreateV2 = *library.get(b"vice_create_v2\0")?;
-                let nr = neural.as_deref().map(wide);
+                let feature_dir = if id == 1 {
+                    settings
+                        .and_then(|s| s.dlss_fg_runtime_dir.as_deref())
+                        .or_else(|| found.and_then(|r| r.dlss_fg.as_deref()))
+                } else {
+                    neural.as_deref()
+                };
+                let nr = feature_dir.map(wide);
                 create(
                     id,
                     video.device.as_raw(),
@@ -170,9 +232,15 @@ impl ContextHandle {
                 handle,
                 frame,
                 destroy,
+                sharpen,
                 compare_frame,
                 _library: library,
             })
+        }
+    }
+    pub fn set_sharpness(&self, value: u32) {
+        if let Some(set) = self.sharpen {
+            unsafe { set(self.handle, value.min(100) as f32 / 100.) }
         }
     }
     pub fn process(

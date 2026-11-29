@@ -6,6 +6,7 @@ mod chrome;
 mod config;
 mod experimental;
 mod nvidia;
+mod nvidia_discovery;
 mod pacing;
 mod platform;
 mod profiles;
@@ -158,7 +159,13 @@ impl Generation {
                 if video.vendor != 0x10de {
                     bail!("Direct3D selected a non-NVIDIA GPU");
                 }
-                let path = nvidia::find_sdk(settings.sdk_dir.as_deref())?;
+                let path = nvidia::find_sdk(
+                    settings.sdk_dir.as_deref(),
+                    settings
+                        .nvidia_runtimes
+                        .as_ref()
+                        .and_then(|r| r.vfg.as_deref()),
+                )?;
                 let working = rtx_vfg_size(mode, settings, display_height);
                 let (width, height) = working.unwrap_or((mode.width, mode.height));
                 nvidia::Vfg::new(
@@ -524,6 +531,7 @@ impl Playback {
     }
 
     fn reset_pacing(&mut self) {
+        self.video.reset_temporal_history();
         self.budget = Default::default();
         self.pending_quality = None;
         if let Generation::Vendor(v) = &mut self.generation {
@@ -572,6 +580,10 @@ impl Playback {
                     .rtx_sdk_dir
                     .as_deref()
                     .or(settings.sdk_dir.as_deref()),
+                settings
+                    .nvidia_runtimes
+                    .as_ref()
+                    .and_then(|r| r.vsr.as_deref()),
             )?;
             Ok(RtxConfig {
                 path,
@@ -802,14 +814,15 @@ impl Playback {
         } else {
             video::Picture::Capture
         };
+        self.video.fresh_presentation = input.is_some();
         let submitted = self.video.present(
             image,
             picture,
             self.preview_filter(settings),
-            if settings.scale == Scale::Nis {
-                settings.nis_sharpness
-            } else {
-                settings.fsr_sharpness
+            match settings.scale {
+                Scale::Nis => settings.nis_sharpness,
+                Scale::Fsr31 => settings.fsr31_sharpness,
+                _ => settings.fsr_sharpness,
             },
             settings.vsync,
             self.comparison(settings),
@@ -1014,14 +1027,18 @@ impl Playback {
         let mut cut = false;
         let mut sampled = frame.signature;
         let interpolate = self.interpolating(settings);
-        if interpolate && (dedup || (settings.engine.experimental() && settings.fg_scene_detection))
+        let temporal = self.preview_filter(settings) == Scale::Fsr31 && !self.owns_presentation();
+        if temporal
+            || (interpolate
+                && (dedup || (settings.engine.experimental() && settings.fg_scene_detection)))
         {
             let signature = match sampled {
                 Some(s) => s,
                 None => Video::signature(frame)?,
             };
             sampled = Some(signature);
-            if dedup
+            if interpolate
+                && dedup
                 && self.signature.is_some_and(|previous| {
                     signature.repeats(previous, settings.duplicate_threshold)
                 })
@@ -1029,11 +1046,14 @@ impl Playback {
                 metrics.duplicates += 1;
                 return Ok(false);
             }
-            cut = settings.engine.experimental()
-                && settings.fg_scene_detection
-                && self
-                    .signature
-                    .is_some_and(|prev| !signature.repeats(prev, 45.0));
+            let scene_change = self
+                .signature
+                .is_some_and(|prev| !signature.repeats(prev, 45.));
+            if temporal && (scene_change || gap > 1) {
+                self.video.reset_temporal_history();
+            }
+            cut = (settings.engine.experimental() && settings.fg_scene_detection || temporal)
+                && scene_change;
             self.signature = Some(signature);
         }
         let mut previous = self.previous;
@@ -1208,7 +1228,17 @@ fn update_panel_status(
 ) {
     if let Some(panel) = &ui.panel {
         let audio = monitor.map_or_else(|| "Audio off".into(), audio::Monitor::status);
+        let display = if playback.owns_presentation() && settings.scale == Scale::Fsr31 {
+            format!("XeSS-FG uses linear scaling · {audio}")
+        } else if playback.preview_filter(settings) == Scale::Fsr31
+            && playback.video.temporal_active()
+        {
+            format!("FSR 3.1.6 temporal · {audio}")
+        } else {
+            audio
+        };
         panel.show_trial(&playback.trial);
+        panel.show_runtimes(settings, playback.video.vendor == 0x10de);
         let current = crate::profiles::active(settings)
             .map_or("Custom", |i| settings.profiles[i].name.as_str());
         let capture = fault.map(str::to_owned).unwrap_or_else(|| {
@@ -1226,12 +1256,22 @@ fn update_panel_status(
             } else {
                 playback.rtx_status.clone()
             },
-            &audio,
+            playback.video.temporal_error().unwrap_or(&display),
             &capture,
             &format!("Active · {current}     |     1–9 to recall during playback"),
             &playback.video.adapter,
         );
     }
+}
+
+fn scan_nvidia(settings: &mut Settings, config_path: &Path, persist: bool) -> Result<String> {
+    let found = nvidia_discovery::scan(&std::env::current_exe()?, settings);
+    let summary = found.summary();
+    settings.nvidia_runtimes = Some(found.clone());
+    if persist {
+        config::save_runtime_scan(config_path, &found)?;
+    }
+    Ok(summary)
 }
 
 fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()> {
@@ -1247,6 +1287,18 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
         ui.video_window,
         settings.render_adapter.as_deref(),
     )?);
+    if playback.video.vendor == 0x10de
+        && settings.nvidia_runtimes.as_ref().is_none_or(|r| r.stale())
+    {
+        match scan_nvidia(
+            &mut settings,
+            config_path,
+            !args.background_test || args.save,
+        ) {
+            Ok(summary) => eprintln!("NVIDIA runtime scan · {summary}"),
+            Err(error) => eprintln!("Saving NVIDIA runtime scan · {error:#}"),
+        }
+    }
     playback.display_height = ui.monitor_height();
     println!("Direct3D: {}", playback.video.adapter);
     let mut inbox = Inbox::start(settings.clone(), args.pattern_repeat())?;
@@ -1321,6 +1373,30 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                         settings = next;
                         ui.reveal();
                         redraw = true;
+                    }
+                }
+                Command::ScanNvidia => {
+                    let message = if playback.video.vendor == 0x10de {
+                        let old = settings.nvidia_runtimes.clone();
+                        let result = scan_nvidia(&mut settings, config_path, true);
+                        if old != settings.nvidia_runtimes {
+                            if settings.framegen {
+                                playback.configure_generation(&settings);
+                            }
+                            if settings.neural {
+                                playback.configure_neural(&settings);
+                            }
+                            if settings.rtx {
+                                playback.configure_rtx(&settings);
+                            }
+                        }
+                        result.unwrap_or_else(|e| format!("Scan could not be saved · {e:#}"))
+                    } else {
+                        "Select an NVIDIA preview GPU to scan".into()
+                    };
+                    if let Some(panel) = &ui.panel {
+                        panel.note(&message);
+                        panel.show_runtimes(&settings, playback.video.vendor == 0x10de);
                     }
                 }
                 Command::Benchmark => {
@@ -1538,7 +1614,11 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
             ui.view(|view| {
                 view.framegen = playback.interpolating(&settings);
                 view.xess_presentation = playback.owns_presentation();
-                view.scale = playback.preview_filter(&settings);
+                view.scale = if playback.video.temporal_error().is_some() {
+                    Scale::Linear
+                } else {
+                    playback.preview_filter(&settings)
+                };
                 view.volume = settings.volume;
                 view.muted = muted;
                 view.profile = crate::profiles::active(&settings);
@@ -1789,6 +1869,15 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     {
                         rows.push(format!("GPU budget · up to {limit}×"));
                     }
+                    if playback.preview_filter(&settings) == Scale::Fsr31
+                        && !playback.owns_presentation()
+                    {
+                        if let Some(error) = playback.video.temporal_error() {
+                            rows.push(error.to_owned());
+                        } else if playback.video.temporal_active() {
+                            rows.push("FSR 3.1.6 temporal".into());
+                        }
+                    }
                     if playback.compare {
                         rows.push(format!("Split · {}", settings.compare_side.label()));
                     }
@@ -1863,6 +1952,15 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
     }
     metrics.finish(args.timing_csv.as_deref())?;
     if args.seconds.is_some() {
+        if settings.scale == Scale::Fsr31 && !playback.video.temporal_active() {
+            bail!(
+                "{}",
+                playback
+                    .video
+                    .temporal_error()
+                    .unwrap_or("FSR 3.1.6 did not process a frame on this presentation path")
+            );
+        }
         if let Some(error) = playback.fg_error {
             bail!("{error}");
         }

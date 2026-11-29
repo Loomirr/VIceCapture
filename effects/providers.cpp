@@ -2,8 +2,11 @@
 #include <api/include/dx12/ffx_api_dx12.h>
 #include <api/include/ffx_api_loader.h>
 #include <framegeneration/include/ffx_framegeneration.h>
+#include <upscalers/include/ffx_upscale.h>
+#if VICE_WITH_NGX
 #include <nvsdk_ngx_helpers_dlssg_d3d.h>
 #include <DirectXMath.h>
+#endif
 #include <vector>
 #include <cstring>
 
@@ -12,6 +15,85 @@ void ffxCheck(ffxReturnCode_t r, const char *what) {
     if (r != 0)
         fail(what, r);
 }
+uint64_t selectFsrVersion(ffxFunctions &api, ID3D12Device *device, uint64_t type, const char *requested) {
+    ffxQueryDescGetVersions q{};
+    q.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
+    q.createDescType = type;
+    q.device = device;
+    uint64_t count{};
+    q.outputCount = &count;
+    ffxCheck(api.Query(nullptr, &q.header), "Enumerate FidelityFX providers");
+    if (!count || count > 256)
+        throw std::runtime_error("No compatible FidelityFX provider on the selected adapter");
+    std::vector<uint64_t> ids(count);
+    std::vector<const char *> names(count);
+    q.versionIds = ids.data();
+    q.versionNames = names.data();
+    ffxCheck(api.Query(nullptr, &q.header), "Read FidelityFX provider versions");
+    std::string available;
+    for (size_t i = 0; i < count; ++i) {
+        if (!names[i])
+            continue;
+        if (std::strstr(names[i], requested))
+            return ids[i];
+        available += std::string(" ") + names[i];
+    }
+    throw std::runtime_error(std::string("FSR ") + requested + " unavailable. Providers:" + available);
+}
+struct Upscaler final : Provider {
+    Module loader;
+    ffxFunctions api{};
+    ffxContext context{};
+    explicit Upscaler(Bridge &b) : loader(b.directory / L"amd_fidelityfx_loader_dx12.dll") {
+        ffxLoadFunctions(&api, loader.handle);
+        if (!api.CreateContext || !api.Query || !api.DestroyContext || !api.Dispatch)
+            throw std::runtime_error("Incomplete FidelityFX upscaling runtime");
+        ffxCreateBackendDX12Desc backend{};
+        backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
+        backend.device = b.device.Get();
+        ffxOverrideVersion version{};
+        version.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
+        version.header.pNext = &backend.header;
+        version.versionId = selectFsrVersion(api, b.device.Get(), FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE, "3.1.6");
+        ffxCreateContextDescUpscale create{};
+        create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+        create.header.pNext = &version.header;
+        create.maxRenderSize = {b.width, b.height};
+        create.maxUpscaleSize = {b.outputWidth, b.outputHeight};
+        create.flags = FFX_UPSCALE_ENABLE_AUTO_EXPOSURE | FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE;
+        ffxCheck(api.CreateContext(&context, &create.header, nullptr), "Create FSR 3.1.6 upscaling context");
+        ffxQueryGetProviderVersion active{};
+        active.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
+        if (api.Query(&context, &active.header) != 0 || active.versionId != version.versionId) {
+            api.DestroyContext(&context, nullptr);
+            throw std::runtime_error("Cannot verify the active FSR 3.1.6 upscaling provider");
+        }
+    }
+    ~Upscaler() override { if (context) api.DestroyContext(&context, nullptr); }
+    void record(Bridge &b, bool reset, float ms) override {
+        ffxDispatchDescUpscale p{};
+        p.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
+        p.commandList = b.list.Get();
+        p.color = ffxApiGetResourceDX12(b.color.gpu.Get(), FFX_API_RESOURCE_STATE_COMMON);
+        p.depth = ffxApiGetResourceDX12(b.depth.gpu.Get(), FFX_API_RESOURCE_STATE_COMMON);
+        p.motionVectors = ffxApiGetResourceDX12(b.motion.gpu.Get(), FFX_API_RESOURCE_STATE_COMMON);
+        p.output = ffxApiGetResourceDX12(b.output.gpu.Get(), FFX_API_RESOURCE_STATE_COMMON);
+        p.renderSize = {b.width, b.height};
+        p.upscaleSize = {b.outputWidth, b.outputHeight};
+        p.motionVectorScale = {1, 1};
+        p.reset = reset;
+        p.frameTimeDelta = ms;
+        p.preExposure = 1;
+        p.viewSpaceToMetersFactor = 1;
+        p.cameraNear = 0.1f;
+        p.cameraFar = 1000;
+        p.cameraFovAngleVertical = 1.0472f;
+        p.flags = FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
+        p.sharpness = b.upscaleSharpness;
+        p.enableSharpening = p.sharpness > 0;
+        ffxCheck(api.Dispatch(&context, &p.header), "Dispatch FSR 3.1.6 temporal upscaling");
+    }
+};
 struct Fsr final : Provider {
     Module loader;
     ffxFunctions api{};
@@ -31,28 +113,7 @@ struct Fsr final : Provider {
         create.displaySize = create.maxRenderSize = {b.width, b.height};
         create.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
         create.flags = FFX_FRAMEGENERATION_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS;
-        ffxQueryDescGetVersions q{};
-        q.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
-        q.createDescType = create.header.type;
-        q.device = backend.device;
-        uint64_t count = 0;
-        q.outputCount = &count;
-        ffxCheck(api.Query(nullptr, &q.header), "Enumerate FidelityFX FG providers");
-        if (!count || count > 256)
-            throw std::runtime_error("No FidelityFX FG provider on the selected adapter");
-        std::vector<uint64_t> ids(count);
-        std::vector<const char *> names(count);
-        q.versionIds = ids.data();
-        q.versionNames = names.data();
-        ffxCheck(api.Query(nullptr, &q.header), "Read FidelityFX FG versions");
-        for (size_t i = 0; i < count; ++i) {
-            if (names[i] && std::strstr(names[i], "3.1")) {
-                version.versionId = ids[i];
-                break;
-            }
-        }
-        if (!version.versionId)
-            throw std::runtime_error("FSR 3.1 frame generation provider unavailable");
+        version.versionId = selectFsrVersion(api, b.device.Get(), create.header.type, "3.1");
         version.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
         version.header.pNext = &backend.header;
         create.header.pNext = &version.header;
@@ -101,6 +162,7 @@ struct Fsr final : Provider {
     }
 };
 
+#if VICE_WITH_NGX
 void ngxCheck(NVSDK_NGX_Result r, const char *what) {
     if (NVSDK_NGX_FAILED(r))
         fail(what, r);
@@ -261,15 +323,22 @@ struct Neural final : NgxProvider {
         b.transition(b.output.gpu.Get(), output, common);
     }
 };
+#endif
 } // namespace
+std::unique_ptr<Provider> makeFsr(Bridge &b) { return std::make_unique<Fsr>(b); }
+std::unique_ptr<Provider> makeUpscaler(Bridge &b) { return std::make_unique<Upscaler>(b); }
+#if VICE_WITH_NGX
 std::unique_ptr<Provider> makeNeural(Bridge &b) {
     auto provider = std::make_unique<Neural>();
     provider->init(b);
     return provider;
 }
-std::unique_ptr<Provider> makeFsr(Bridge &b) { return std::make_unique<Fsr>(b); }
 std::unique_ptr<Provider> makeDlss(Bridge &b) {
     auto p = std::make_unique<Dlss>();
     p->init(b);
     return p;
 }
+#else
+std::unique_ptr<Provider> makeNeural(Bridge &) { throw std::runtime_error("Install the optional NGX effects build for DLSS neural rendering"); }
+std::unique_ptr<Provider> makeDlss(Bridge &) { throw std::runtime_error("Install the optional NGX effects build for DLSS frame generation"); }
+#endif

@@ -57,29 +57,34 @@ def fetch(name, existing):
                 stdout=subprocess.PIPE, text=True).stdout.splitlines()
     for path in paths:
         if name == "amd" and not any(path.startswith(directory+"/"+part) for part in
-                ("api/include/", "framegeneration/include/")):
+                ("api/include/", "framegeneration/include/", "upscalers/include/")):
             continue
         if path.endswith(".h"):
             materialize(path, sdk / name / (path.removeprefix(directory+"/") if name=="amd" else path))
     binaries = {"ngx":["lib/Windows_x86_64/rel/nvngx_dlssg.dll"],
-                "amd":["Kits/FidelityFX/signedbin/amd_fidelityfx_"+s+"_dx12.dll" for s in ("loader","framegeneration")],
+                "amd":["Kits/FidelityFX/signedbin/amd_fidelityfx_"+s+"_dx12.dll" for s in ("loader","framegeneration","upscaler")],
                 "intel":["bin/libxess_fg.dll", "bin/libxell.dll"]}[name]
     for path in binaries:
         materialize(path, runtime / Path(path).name)
     if name == "ngx":
         materialize("lib/Windows_x86_64/x64/nvsdk_ngx_s.lib", sdk / "ngx/lib/nvsdk_ngx_s.lib")
+    notices = {"ngx": ["LICENSE.txt"], "amd": ["Kits/FidelityFX/docs/license.md", "3rdpartynotice.md"],
+               "intel": ["LICENSE.txt", "third-party-programs.txt"]}
+    for path in notices.get(name, []):
+        materialize(path, target / "licenses" / name / Path(path).name)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true", help="use previously fetched SDKs and runtimes")
+    parser.add_argument("--portable", action="store_true", help="build the AMD/Intel release bridge without NGX")
     for vendor in sources:
         parser.add_argument("--"+vendor+"-checkout", type=Path)
     args = parser.parse_args()
     target.mkdir(parents=True, exist_ok=True)
     runtime.mkdir(parents=True, exist_ok=True)
     if not args.offline:
-        for vendor in sources:
+        for vendor in (("amd", "intel") if args.portable else sources):
             fetch(vendor, getattr(args,vendor+"_checkout"))
     cmake = shutil.which("cmake")
     if not cmake:
@@ -89,7 +94,9 @@ if __name__ == "__main__":
                     stdout=subprocess.PIPE,text=True).stdout.strip()
     if not cmake:
         raise SystemExit("Install CMake and the Visual Studio C++ build tools.")
-    build = target / "build"
-    run(cmake, "-S", root/"effects", "-B", build, "-A", "x64", "-DSDK_ROOT="+str(sdk))
+    build = target / ("portable-build" if args.portable else "build")
+    run(cmake, "-S", root/"effects", "-B", build, "-A", "x64", "-DSDK_ROOT="+str(sdk),
+        "-DVICE_WITH_NGX="+("OFF" if args.portable else "ON"))
     run(cmake, "--build", build, "--config", "Release")
-    shutil.copy2(build/"Release/VIceEffects3.dll",runtime/"VIceEffects3.dll")
+    library = "VIceEffectsPortable.dll" if args.portable else "VIceEffects4.dll"
+    shutil.copy2(build / "Release" / library, runtime / library)

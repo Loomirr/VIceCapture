@@ -1,0 +1,50 @@
+VIce Capture for Windows x64
+
+Extract the whole ZIP into a folder you can write to. Double-click VIce Capture.exe.
+Keep the runtime folder beside the EXE. Windows 10 or 11, a current graphics
+driver and a Windows-compatible USB capture device are required for live play.
+
+First launch
+  1. Connect your console to the card's HDMI IN and the card to a USB 3 port.
+  2. Press F10 and open Capture. The app starts with an HD60 X at 1080p60.
+     For another card, select its video input and apply. Then pick a USB
+     capture mode reported by that card, its HDMI audio input, and your speakers.
+  3. Start with frame generation off. Press F11 for fullscreen. Move the
+     pointer to the bottom edge for controls. Press O for input and output FPS.
+
+Picture and motion
+  Display > Preview filter offers FSR 1, NVIDIA Image Scaling and experimental
+  AMD FSR 3.1.6. Each has a sharpness slider and a number box. Hold C for a
+  split comparison. HDMI motion and depth guidance are approximations.
+  In Frame gen, Auto can use the built-in GPU optical-flow engine. AMD FSR
+  and Intel XeSS frame generation are included for supported DX12 hardware.
+  Those effects require Microsoft's x64 Visual C++ v14 Redistributable. If
+  an effect reports a missing runtime, install the x64 package from Microsoft:
+  https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist
+  Pick a fixed multiplier or a target. At 30 FPS input, 3x targets 90 total FPS.
+  The AMD and Intel frame generation integrations support up to 2x.
+
+Optional NVIDIA features
+  On first launch with an NVIDIA preview GPU, the app checks its runtime
+  folders and standard NVIDIA installation directories for VFG, RTX VSR,
+  DLSS frame generation, and DLSS 5. Open Picture > NVIDIA runtimes to see
+  the result. Choose Scan again after installing another compatible runtime.
+  Your own paths take priority. For portable setups, use these folders:
+    runtime\nvidia-vfg         Your NVIDIA Maxine Video Effects runtime
+    runtime\framegen           Your original nvngx_dlssg.dll for DLSS FG
+    runtime\neural-rendering   Your original nvngx_dlssnr.dll for DLSS 5
+  The app includes its NVIDIA integration bridge. NVIDIA model files and
+  Maxine feature libraries come from your own installation. The embedded
+  NVIDIA NGX SDK portions are supplied under licenses/NVIDIA-RTX-SDK.txt.
+  This software contains source code provided by NVIDIA Corporation.
+  NVIDIA RTX is a trademark of NVIDIA Corporation.
+
+Settings and support
+  Apply & save stores the settings and profiles on your PC under
+  %LOCALAPPDATA%\ViceCapture\settings.json. F10 opens Settings even without
+  a signal. Supported capture modes depend on the card and its USB connection.
+  For a moving demo without a card, run this in PowerShell in the extracted folder:
+    & '.\VIce Capture.exe' --test-pattern --no-audio
+
+  Project and releases: https://github.com/Loomirr/VIceCapture
+  The licenses folder contains the third-party notices for this distribution.

@@ -12,6 +12,7 @@ pub enum Scale {
     Sharp,
     Fsr1,
     Nis,
+    Fsr31,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -46,6 +47,7 @@ impl Scale {
             Self::Sharp => "Sharp",
             Self::Fsr1 => "FSR 1",
             Self::Nis => "NIS",
+            Self::Fsr31 => "FSR 3.1.6",
         }
     }
 
@@ -55,7 +57,8 @@ impl Scale {
             Self::Linear => Self::Sharp,
             Self::Sharp => Self::Fsr1,
             Self::Fsr1 => Self::Nis,
-            Self::Nis => Self::Nearest,
+            Self::Nis => Self::Fsr31,
+            Self::Fsr31 => Self::Nearest,
         }
     }
 }
@@ -247,10 +250,13 @@ pub struct Settings {
     pub neural_strength: u32,
     pub neural_height: u32,
     pub neural_runtime_dir: Option<PathBuf>,
+    pub dlss_fg_runtime_dir: Option<PathBuf>,
+    pub nvidia_runtimes: Option<crate::nvidia_discovery::Runtimes>,
     pub vsync: bool,
     pub scale: Scale,
     pub fsr_sharpness: u32,
     pub nis_sharpness: u32,
+    pub fsr31_sharpness: u32,
     pub framegen: bool,
     pub cadence: Cadence,
     pub quality: Quality,
@@ -329,10 +335,13 @@ impl Default for Settings {
             neural_strength: default_neural_strength(),
             neural_height: default_neural_height(),
             neural_runtime_dir: None,
+            dlss_fg_runtime_dir: None,
+            nvidia_runtimes: None,
             vsync: true,
             scale: Scale::Linear,
             fsr_sharpness: default_fsr_sharpness(),
             nis_sharpness: default_nis_sharpness(),
+            fsr31_sharpness: default_fsr_sharpness(),
             framegen: false,
             cadence: Cadence::Deduplicate,
             quality: Quality::Low,
@@ -436,6 +445,9 @@ pub struct Args {
     /// NVIDIA Image Scaling sharpness, from 0 to 100.
     #[arg(long, value_parser = clap::value_parser!(u32).range(0..=100))]
     pub nis_sharpness: Option<u32>,
+    /// Sharpen the FSR 3.1.6 temporal output from 0 (off) to 100.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(0..=100))]
+    pub fsr31_sharpness: Option<u32>,
     #[arg(long, conflicts_with = "no_framegen")]
     pub framegen: bool,
     #[arg(long)]
@@ -585,6 +597,13 @@ impl Args {
             settings.nis_sharpness <= 100,
             "NIS sharpness must be 0–100%"
         );
+        if let Some(sharpness) = self.fsr31_sharpness {
+            settings.fsr31_sharpness = sharpness;
+        }
+        ensure!(
+            settings.fsr31_sharpness <= 100,
+            "FSR 3.1.6 sharpness must be 0–100%"
+        );
         if let Some(scale) = self.scale {
             settings.scale = scale;
         }
@@ -728,6 +747,15 @@ fn read(path: &std::path::Path) -> Result<Settings> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
         Err(error) => Err(error).with_context(|| format!("Reading {}", path.display())),
     }
+}
+
+pub fn save_runtime_scan(
+    path: &std::path::Path,
+    runtimes: &crate::nvidia_discovery::Runtimes,
+) -> Result<()> {
+    let mut saved = read(path)?;
+    saved.nvidia_runtimes = Some(runtimes.clone());
+    save(path, &saved)
 }
 
 // Update only placement so moving the panel cannot persist unrelated session overrides.

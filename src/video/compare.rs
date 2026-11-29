@@ -409,6 +409,94 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the FSR 3.1.6 effects pack and an explicitly selected GPU"]
+    fn hidden_temporal_upscale_pixels_history_and_redraw() -> Result<()> {
+        hidden_video(|mut video| {
+            let mode = Mode::pattern(&Settings {
+                width: 640,
+                height: 360,
+                ..Default::default()
+            });
+            video.set_mode(mode)?;
+            let draw = |v: &mut Video, filter, strength| -> Result<Vec<u8>> {
+                v.render(
+                    Some(Image::Anchor(0)),
+                    Picture::Capture,
+                    filter,
+                    strength,
+                    None,
+                )?;
+                let back = unsafe { v.swap_chain.GetBuffer::<ID3D11Texture2D>(0)? };
+                readback(v, &back)
+            };
+            let frame = |shift: u32| {
+                let mut pixels = Vec::with_capacity((mode.width * mode.height * 4) as usize);
+                for y in 0..mode.height {
+                    for x in 0..mode.width {
+                        let gray = if x < 40 {
+                            64
+                        } else if x > 590 {
+                            192
+                        } else {
+                            (128. + 60. * (((x + shift) as f32 + 0.3 * y as f32) * 0.65).sin())
+                                as u8
+                        };
+                        pixels.extend_from_slice(&[gray, gray, gray, 255]);
+                    }
+                }
+                Frame::from_pattern(mode, pixels, u64::from(shift))
+            };
+            video.upload(&frame(0), 0)?;
+            let linear = draw(&mut video, Scale::Linear, 0)?;
+            let first = draw(&mut video, Scale::Fsr31, 0)?;
+            anyhow::ensure!(video.temporal_active(), "{:?}", video.temporal_error());
+            let check_flats = |p: &[u8]| {
+                let sample = |x| p[(360usize * 1280 + x) * 4usize];
+                assert!(
+                    sample(32usize).abs_diff(64) <= 5 && sample(1220usize).abs_diff(192) <= 5,
+                    "FSR flat regions read {} and {}",
+                    sample(32),
+                    sample(1220)
+                );
+            };
+            check_flats(&first);
+            let changed = |a: &[u8], b: &[u8]| {
+                a.chunks_exact(4)
+                    .zip(b.chunks_exact(4))
+                    .filter(|(p, q)| p[0].abs_diff(q[0]) >= 2)
+                    .count()
+            };
+            assert!(
+                changed(&first, &linear) > 9000,
+                "Expected real temporal reconstruction at zero sharpness"
+            );
+            video.reset_temporal_history();
+            let sharp = draw(&mut video, Scale::Fsr31, 100)?;
+            assert!(
+                changed(&sharp, &first) > 9000,
+                "RCAS sharpness should change textured regions"
+            );
+            video.upload(&frame(3), 0)?;
+            video.fresh_presentation = false;
+            let redraw = draw(&mut video, Scale::Fsr31, 100)?;
+            assert!(
+                redraw == sharp,
+                "A UI redraw must reuse the last processed sample"
+            );
+            video.fresh_presentation = true;
+            let moved = draw(&mut video, Scale::Fsr31, 100)?;
+            check_flats(&moved);
+            assert!(
+                changed(&moved, &sharp) > 9000,
+                "A new moving sample should update the output"
+            );
+            draw(&mut video, Scale::Linear, 0)?;
+            assert!(!video.temporal_active());
+            Ok(())
+        })
+    }
+
+    #[test]
     #[ignore = "requires an explicitly selected hardware adapter"]
     fn hidden_nis_scales_and_sharpens_edges_across_preview_sizes() -> Result<()> {
         hidden_video(|mut video| {

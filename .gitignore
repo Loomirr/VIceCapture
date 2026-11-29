@@ -3,3 +3,4 @@
 /settings.local.json
 *.csv
 /VIce Capture.exe
+__pycache__/

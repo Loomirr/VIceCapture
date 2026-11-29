@@ -6,7 +6,11 @@ I built VIce Capture to play console games through a capture card on my PC. I wa
 
 ## Start playing
 
-On Windows, double-click **VIceCapture.exe**. It opens a small preview with controls underneath. Press **F11** for fullscreen and move the pointer to the bottom edge to bring the controls back. Press **F10** or right-click for Settings.
+Download the **Windows x64 ZIP** on the releases page and extract the entire folder. Double-click **VIce Capture.exe**. It opens a small preview with controls underneath. Press **F11** for fullscreen and move the pointer to the bottom edge to bring the controls back. Press **F10** or right-click for Settings. [Download VIce Capture](https://github.com/Loomirr/VIceCapture/releases/latest)
+
+The ZIP includes the AMD and Intel effects, the NVIDIA integration bridge, a quick-start guide and third-party notices. The AMD and Intel effects use the x64 Visual C++ v14 Redistributable. [Microsoft runtime download](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)
+
+When the preview first opens on an NVIDIA GPU, VIce Capture checks its app-local runtime folders, configured SDK paths, the NVIDIA Video Effects environment path, and standard NVIDIA product folders under Program Files. It looks for each feature’s required files and saves the result on your PC. Open **Settings → Picture → NVIDIA runtimes → Scan again** after installing more components. Feature initialization verifies driver and model compatibility when you turn an effect on. Maxine’s current SDK can be installed in a custom folder. Set `sdk_dir` or `rtx_sdk_dir` for that location. [NVIDIA Video Effects installation](https://docs.nvidia.com/maxine/vfx/latest/WindowsVFXSDK/InstalltheVFXSDK.html)
 
 Drag the **Settings** header to move the panel anywhere inside the app, including in fullscreen. Its position is saved when you release the mouse. **Center** restores the default placement, and **Esc** cancels a drag in progress.
 
@@ -69,6 +73,8 @@ In **Settings → Frame gen → Engine**, choose **NVIDIA DLSS FG**, **AMD FSR 3
 
 HDMI gives us the finished picture. VIce Capture estimates motion from successive captures and supplies a flat depth plane. Fine HUD text, disocclusions, and fast pans are good places to look for artifacts. **Generation quality** changes the motion estimator’s search range. **Scene-cut detection** can skip interpolation across a cut. DLSS and FSR feed the existing preview filters and RTX Video Super Resolution. XeSS-FG uses Intel’s own presentation and timing, with linear scaling and RTX video enhancement off. Its split view composites the original as an opaque layer over the interpolated scene. Rebuild an older optional effects pack to enable XeSS comparison. [Intel’s UI composition guide](https://github.com/intel/xess/blob/main/doc/xess_fg_developer_guide_english.md#ui-composition-modes)
 
+The optional effects pack uses AMD FSR SDK 2.4.0. On the RTX 5070 Ti it supports FSR 3.1.6 temporal upscaling and frame generation. AMD's newer FSR 4.1.2 upscaler requires supported Radeon hardware, and the FSR 4.0.2 frame generator requires an RX 9000-series GPU or later. [AMD GPU support](https://gpuopen.com/amd-fsr-sdk/)
+
 To build the optional effects pack on Windows x64, install Git with Git LFS, Python 3.9+, and the Visual Studio C++ desktop tools with CMake and a Windows SDK. Run the following commands in the repository root. The installer fetches pinned SDK revisions from the vendors and places the native bridge and runtimes in `runtime/framegen`. For a portable setup, keep that folder beside the EXE. Once fetched, `python effects/build.py --offline` rebuilds the bridge locally. [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS) · [AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) · [Intel XeSS SDK](https://github.com/intel/xess)
 
 ```powershell
@@ -97,7 +103,7 @@ Open **Settings → Picture → DLSS 5 neural rendering** and select **Apply & s
 
 VIce Capture sends a downsampled SDR picture, estimated motion and flat depth to Direct3D 12 on the selected NVIDIA GPU. It blends the returned enhancement into the original-resolution capture before frame generation. A repeated picture can reuse the previous result. Scene cuts and long gaps reset the model's history.
 
-Build the optional effects pack above. Supply an original, compatible NVIDIA `nvngx_dlssnr.dll` in `runtime/neural-rendering`, or set `neural_runtime_dir` in your settings file or `VICE_CAPTURE_NR_DIR` in your environment to its folder. An existing Veyra 2.2.1 installation can supply the original if your configured `sdk_dir` points to its sibling `runtime/nvidia-vfg`. The Picture tab shows initialization and runtime errors. The app continues showing the capture if enhancement becomes unavailable.
+The release includes VIce Capture’s NGX bridge. Supply a compatible NVIDIA `nvngx_dlssnr.dll` in `runtime/neural-rendering`, or set `neural_runtime_dir` or `VICE_CAPTURE_NR_DIR` to its folder. For DLSS frame generation, place your `nvngx_dlssg.dll` under `runtime/framegen` or set `dlss_fg_runtime_dir`. The Picture tab shows neural runtime errors. VIce continues showing the capture if enhancement becomes unavailable.
 
 Veyra 2.2.1 encodes its working picture into a color texture, supplies motion and depth guidance to NVIDIA's neural renderer, then decodes and blends the result. Frame generation can follow that stage. Veyra can also reuse the previous enhancement on some preview frames and align it to the current picture with optical flow. HDMI supplies finished pixels, so our capture path has to estimate the motion guidance a game integration would normally get from the engine. [Veyra processing pipeline](https://github.com/Likely7/Veyra-NRVideo/blob/b9cc86aa9f68462ea740afe6104db4d5ce227aeb/src/pipeline/NrInstance.cpp) · [Veyra's preview reuse](https://github.com/Likely7/Veyra-NRVideo/blob/b9cc86aa9f68462ea740afe6104db4d5ce227aeb/docs/NR_INFERENCE_REUSE_2026-11-07.md) · [Veyra parameter bindings](https://github.com/Likely7/Veyra-NRVideo/blob/b9cc86aa9f68462ea740afe6104db4d5ce227aeb/include/veyra/ngx/DlssNrParameters.h) · [NVIDIA's technical overview](https://developer.nvidia.com/blog/whats-new-for-game-developers-dlss-5-with-3d-guided-neural-rendering-nvidia-ace-updates-and-new-rtx-kit-capabilities/)
 
@@ -118,6 +124,7 @@ These are isolated model timings. A separate hidden test sends synthetic capture
 | --- | --- |
 | RTX Video Super Resolution | Press **R** to toggle. Hold **C** to compare the original capture and processed output. Set model, strength, and output height in **Picture**. **Compare latency** measures RTX off and on using the current feed. |
 | Spatial upscaling | In **Display → Preview filter**, choose **AMD FSR 1** or **NVIDIA Image Scaling (NIS)**. Each has its own 0–100% sharpness slider and number box, saved with your quick profiles. Press **S** to cycle filters or hold **C** to compare the processed image with the original. |
+| Temporal upscaling | Choose **AMD FSR 3.1.6 (experimental)** in the same menu. The optional effects pack runs it on the selected preview GPU. It has its own sharpness slider, number box and profile setting. |
 | Frame generation tuning | Choose the engine, quality, duplicate sensitivity, inference budget, and NVIDIA scene-cut detection in **Frame gen**. |
 | Quick profiles | Press **P** to create a named preset from your current picture and frame generation settings. Use, update, rename, delete, or reorder saved profiles here. **1–9** recall the first nine in list order. |
 | Audio and overlay | Drag the volume slider or click its number and type a level. **M** mutes. **↑ / ↓** use the step you set under **Controls**. Set audio delay under **Display**. **HUD** selects timing, CPU, RAM, GPU load, and VRAM. |
@@ -129,6 +136,12 @@ NIS runs on the final picture, including generated frames. It uses NVIDIA’s sp
 NVIDIA VFG and RTX Video Super Resolution require a compatible Maxine Video Effects runtime installed separately. Set `sdk_dir` in the settings file or pass `--sdk-dir`. Use `rtx_sdk_dir` if your VSR runtime lives elsewhere. FSR 1 and the built-in optical-flow engine work without a Maxine installation. [NVIDIA VFG documentation](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html) · [AMD FSR 1 source](https://github.com/GPUOpen-Effects/FidelityFX-FSR/tree/a21ffb8f6c13233ba336352bdff293894c706575) · [FSR license](third_party/fsr1/license.txt)
 
 **Settings → HUD** shows the GPU driving the preview. To require a specific adapter, set `render_adapter` to its full name, such as `NVIDIA GeForce RTX 5070 Ti`. The app reads `settings.local.json` beside the EXE, or at the repository root for a standard source build. With no local file it uses `%LOCALAPPDATA%\ViceCapture\settings.json`. An explicit `--config` takes precedence.
+
+### Experimental FSR 3.1.6 on HDMI
+
+FSR processes each presented picture, including frames made by NVIDIA VFG. A 1440p capture can be reconstructed at 4K. When the preview is smaller than the capture, VIce downsamples first and runs FSR at the preview resolution. The app estimates motion between pictures, supplies a flat depth plane and uses zero camera jitter. Fast pans, transparent effects and fine HUD text can show ghosting. Hold **C** for a split comparison. [AMD’s temporal upscaling guide](https://gpuopen.com/manuals/fsr_sdk/techniques/super-resolution-upscaler/)
+
+Use `--scale fsr31 --fsr31-sharpness 50` for a repeatable run. If the optional provider is missing, live playback uses linear scaling and shows the reason under **Display**. Timed tests report the failure.
 
 ## NIS and FSR 1 at 3× on the RTX 5070 Ti
 
@@ -148,6 +161,17 @@ To compare filters with your saved effects, run the same command once with `--sc
 ```powershell
 & '.\VIce Capture.exe' --background-test --test-pattern --test-output-size 3840x2160 --seconds 18 --size 3840x2160 --fps 30 --framegen --engine nvidia --fg-multiplier 3 --scale nis --nis-sharpness 50 --fsr-sharpness 50 --no-audio --timing-csv nis-run.csv
 ```
+
+### DLSS 5 and fixed 3× with RTX Video Super Resolution off
+
+With DLSS 5 at 1080p and 100% blend, NVIDIA VFG fixed at 3×, and each filter at 50% sharpness, these were the results on the RTX 5070 Ti. Each cell combines two hidden 18-second moving-pattern runs after a four-second warm-up. Latency is original-frame receipt to Present return at p95. All six combinations retained 30 original FPS.
+
+| Capture → preview | FSR 1 | NIS | FSR 3.1.6 temporal |
+| --- | ---: | ---: | ---: |
+| 4K30 → 1440p | 86.4 FPS / 22.8 ms | 80.5 FPS / 22.8 ms | 82.1 FPS / 24.3 ms |
+| 1440p30 → 4K | 89.5 FPS / 22.8 ms | 89.8 FPS / 22.8 ms | 89.6 FPS / 24.2 ms |
+
+At 4K input on a 1440p display, FSR 1 uses linear downsampling, NIS sharpens the reduced image, and FSR 3.1.6 runs temporal reconstruction at 1440p. The 1440p-to-4K row measures enlargement for all three.
 
 ## Earlier live measurements
 

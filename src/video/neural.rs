@@ -8,15 +8,10 @@ use std::time::{Duration, Instant};
 pub struct NeuralPicture {
     runtime: ContextHandle,
     mode: Mode,
-    source: [Texture; 2],
-    field: Texture,
-    motion: Texture,
+    history: temporal::MotionHistory,
     response: Texture,
     composite: Texture,
-    estimate: ID3D11PixelShader,
-    export: ID3D11PixelShader,
     blend: ID3D11PixelShader,
-    current: usize,
     last: Option<(Signature, Instant)>,
 }
 
@@ -49,22 +44,10 @@ impl NeuralPicture {
             Ok(Self {
                 runtime,
                 mode,
-                source: [
-                    texture(width, height, COLOR)?,
-                    texture(width, height, COLOR)?,
-                ],
-                field: texture(
-                    width.div_ceil(16),
-                    height.div_ceil(16),
-                    DXGI_FORMAT_R16G16B16A16_FLOAT,
-                )?,
-                motion: texture(width, height, DXGI_FORMAT_R16G16_FLOAT)?,
+                history: temporal::MotionHistory::new(video, mode)?,
                 response: texture(width, height, COLOR)?,
                 composite: texture(source_mode.width, source_mode.height, COLOR)?,
-                estimate: pixel(&video.device, s!("estimate"))?,
-                export: pixel(&video.device, s!("exportMotion"))?,
                 blend: pixel(&video.device, s!("neuralBlend"))?,
-                current: 0,
                 last: None,
             })
         }
@@ -84,7 +67,6 @@ impl NeuralPicture {
     ) -> Result<()> {
         let frames = video.frames.as_ref().context("Missing capture textures")?;
         let anchor = &frames.anchors[index];
-        let mode = self.mode;
         let gap = self
             .last
             .map_or(Duration::ZERO, |(_, t)| now.saturating_duration_since(t));
@@ -93,38 +75,10 @@ impl NeuralPicture {
         let repeat = !reset && self.last.is_some_and(|(prev, _)| sig.repeats(prev, 0.));
         unsafe {
             if !repeat {
-                let prev = self.current;
-                self.current = 1 - prev;
-                let current = &self.source[self.current];
-                video.set_constants(frames.mode, 0, 1);
-                video.draw(
-                    &video.blit,
-                    &current.target,
-                    std::slice::from_ref(&anchor.view),
-                    full_view(mode.width, mode.height),
-                );
-                if reset {
-                    video
-                        .context
-                        .ClearRenderTargetView(self.motion.target.as_ref().unwrap(), &[0.; 4]);
-                } else {
-                    video.set_constants(mode, 0, Quality::Low as u32);
-                    video.draw(
-                        &self.estimate,
-                        &self.field.target,
-                        &[self.source[prev].view.clone(), current.view.clone()],
-                        full_view(mode.width.div_ceil(16), mode.height.div_ceil(16)),
-                    );
-                    video.draw(
-                        &self.export,
-                        &self.motion.target,
-                        &[None, None, self.field.view.clone()],
-                        full_view(mode.width, mode.height),
-                    );
-                }
+                self.history.advance(video, anchor, frames.mode, reset);
                 self.runtime.process(
-                    &current.raw,
-                    &self.motion.raw,
+                    &self.history.current().raw,
+                    self.history.motion(),
                     &self.response.raw,
                     Dispatch {
                         reset,
@@ -141,7 +95,7 @@ impl NeuralPicture {
                 &self.composite.target,
                 &[
                     anchor.view.clone(),
-                    self.source[self.current].view.clone(),
+                    self.history.current().view.clone(),
                     self.response.view.clone(),
                 ],
                 full_view(frames.mode.width, frames.mode.height),

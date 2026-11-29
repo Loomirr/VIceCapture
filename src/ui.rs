@@ -54,6 +54,7 @@ const MUTED: COLORREF = rgb(181, 171, 197);
 pub enum Command {
     Compare(bool),
     Benchmark,
+    ScanNvidia,
     Profiles,
     UseProfile(usize),
     Fullscreen,

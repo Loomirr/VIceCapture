@@ -39,6 +39,7 @@ pub enum Input {
     NewProfile,
     Slider(u32, u32),
     Benchmark,
+    ScanNvidia,
     Reading(usize),
 }
 pub struct Field {
@@ -293,11 +294,16 @@ pub const PAGES: [&[Field]; 8] = [
             0,
             100
         ),
+        action(
+            "NVIDIA runtimes",
+            "Look for installed NVIDIA effects.",
+            Input::ScanNvidia,
+        ),
     ],
     &[
         dropdown(choices!(
             "Preview filter", "Resample the final image for the window.", scale,
-            ["Nearest" => Scale::Nearest, "Linear" => Scale::Linear, "Sharp" => Scale::Sharp, "AMD FSR 1" => Scale::Fsr1, "NVIDIA Image Scaling (NIS)" => Scale::Nis]
+            ["Nearest" => Scale::Nearest, "Linear" => Scale::Linear, "Sharp" => Scale::Sharp, "AMD FSR 1" => Scale::Fsr1, "NVIDIA Image Scaling (NIS)" => Scale::Nis, "AMD FSR 3.1.6 (experimental)" => Scale::Fsr31]
         )),
         slider!(
             "FSR 1 sharpness",
@@ -317,6 +323,13 @@ pub const PAGES: [&[Field]; 8] = [
             "Vertical sync",
             "Sync presentation to the display refresh.",
             vsync
+        ),
+        slider!(
+            "FSR 3.1.6 sharpness",
+            "Sharpen the temporal output · 0 turns sharpening off.",
+            fsr31_sharpness,
+            0,
+            100
         ),
         slider!("HDMI volume", "Playback volume · 0–100%", volume, 0, 100),
         number!(
@@ -600,6 +613,33 @@ mod tests {
         assert_eq!(
             (saved.scale, saved.nis_sharpness, saved.fsr_sharpness),
             (Scale::Nis, 87, 31)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn temporal_filter_and_sharpness_survive_profile_recall() -> Result<()> {
+        let mut settings = Settings::default();
+        let selector = &PAGES[2][0];
+        let strength = PAGES[2]
+            .iter()
+            .find(|f| f.label == "FSR 3.1.6 sharpness")
+            .unwrap();
+        let selected = Settings {
+            scale: Scale::Fsr31,
+            ..Default::default()
+        };
+        (selector.write)(&mut settings, &(selector.read)(&selected))?;
+        (strength.write)(&mut settings, "18")?;
+        assert!((strength.write)(&mut settings, "101").is_err());
+        settings.profiles[0].effects = crate::profiles::Effects::capture(&settings);
+        let mut saved: Settings = serde_json::from_str(&serde_json::to_string(&settings)?)?;
+        saved.scale = Scale::Linear;
+        saved.fsr31_sharpness = 0;
+        assert!(crate::profiles::recall(&mut saved, 0));
+        assert_eq!(
+            (saved.scale, saved.fsr31_sharpness, saved.fsr_sharpness),
+            (Scale::Fsr31, 18, crate::config::default_fsr_sharpness())
         );
         Ok(())
     }

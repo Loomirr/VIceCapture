@@ -42,7 +42,8 @@ struct Provider {
     virtual int present(Bridge &, bool, bool) { return 0; }
 };
 struct Bridge {
-    UINT width{}, height{};
+    UINT width{}, height{}, outputWidth{}, outputHeight{};
+    float upscaleSharpness{};
     HWND parent{};
     D3D12_BOX referenceBox{};
     fs::path directory, cache, neuralDirectory;
@@ -60,7 +61,7 @@ struct Bridge {
     std::unique_ptr<Provider> provider;
     bool intel{}, neural{}, interpolate{}, commandsOpen{};
     void init(ID3D11Device *input, int engine);
-    SharedTexture texture(DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags);
+    SharedTexture texture(DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags, UINT w = 0, UINT h = 0);
     void begin();
     void execute();
     void drain();
@@ -72,5 +73,6 @@ struct Bridge {
 };
 std::unique_ptr<Provider> makeNeural(Bridge &);
 std::unique_ptr<Provider> makeFsr(Bridge &);
+std::unique_ptr<Provider> makeUpscaler(Bridge &);
 std::unique_ptr<Provider> makeDlss(Bridge &);
 std::unique_ptr<Provider> makeIntel(Bridge &);

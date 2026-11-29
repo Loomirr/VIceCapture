@@ -451,6 +451,28 @@ impl Panel {
             }
         }
     }
+    pub fn show_runtimes(&self, settings: &Settings, nvidia: bool) {
+        if self.page != 1 {
+            return;
+        }
+        if let Some((_, row)) = PAGES[self.page]
+            .iter()
+            .zip(&self.rows)
+            .find(|(field, _)| matches!(field.input, Input::ScanNvidia))
+        {
+            let text = if !nvidia {
+                "Select an NVIDIA preview GPU".to_owned()
+            } else {
+                settings.nvidia_runtimes.as_ref().map_or_else(
+                    || "Look for installed NVIDIA effects".into(),
+                    |r| r.summary(),
+                )
+            };
+            if caption(row.hint) != text {
+                set_text(row.hint, &text);
+            }
+        }
+    }
     pub fn show_trial(&self, trial: &crate::trial::Trial) {
         if self.page != RTX {
             return;
@@ -572,6 +594,7 @@ impl Panel {
                         controls.push(combo);
                     }
                     Input::Benchmark => controls.push(button(self.body, "Compare latency", base)?),
+                    Input::ScanNvidia => controls.push(button(self.body, "Scan again", base)?),
                     Input::Reading(_) => controls.push(label(self.body, "—", false)?),
                     Input::ProfileName | Input::NewProfile => {
                         let existing = matches!(f.input, Input::ProfileName);
@@ -1211,11 +1234,16 @@ impl Panel {
             Event::Click(id) if id >= FIELD => {
                 let i = ((id - FIELD) / STRIDE) as usize;
                 let index = ((id - FIELD) % STRIDE) as usize;
-                if self.rows.get(i).is_some()
-                    && matches!(PAGES[self.page][i].input, Input::Benchmark)
-                {
-                    shared.commands.borrow_mut().push(Command::Benchmark);
-                    return Ok(None);
+                if self.rows.get(i).is_some() {
+                    let command = match PAGES[self.page][i].input {
+                        Input::Benchmark => Some(Command::Benchmark),
+                        Input::ScanNvidia => Some(Command::ScanNvidia),
+                        _ => None,
+                    };
+                    if let Some(command) = command {
+                        shared.commands.borrow_mut().push(command);
+                        return Ok(None);
+                    }
                 }
                 if let Some(row) = self.rows.get(i)
                     && matches!(PAGES[self.page][i].input, Input::Choices(_))

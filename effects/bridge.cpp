@@ -17,11 +17,11 @@ Module::Module(const fs::path &path) {
     if (!handle)
         fail(path.filename().string().c_str(), GetLastError());
 }
-SharedTexture Bridge::texture(DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags) {
+SharedTexture Bridge::texture(DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags, UINT w, UINT h) {
     D3D12_RESOURCE_DESC desc{};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    desc.Width = width;
-    desc.Height = height;
+    desc.Width = w ? w : width;
+    desc.Height = h ? h : height;
     desc.DepthOrArraySize = desc.MipLevels = 1;
     desc.Format = format;
     desc.SampleDesc.Count = 1;
@@ -35,11 +35,11 @@ SharedTexture Bridge::texture(DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags) {
                                           D3D12_RESOURCE_STATE_COMMON, nullptr,
                                           IID_PPV_ARGS(&tex.gpu)),
           "Create shared GPU texture");
-    HANDLE h{};
-    check(device->CreateSharedHandle(tex.gpu.Get(), nullptr, GENERIC_ALL, nullptr, &h),
+    HANDLE shared{};
+    check(device->CreateSharedHandle(tex.gpu.Get(), nullptr, GENERIC_ALL, nullptr, &shared),
           "Share texture");
-    auto hr = d11->OpenSharedResource1(h, IID_PPV_ARGS(&tex.video));
-    CloseHandle(h);
+    auto hr = d11->OpenSharedResource1(shared, IID_PPV_ARGS(&tex.video));
+    CloseHandle(shared);
     if (FAILED(hr))
         fail(("Open shared texture format " + std::to_string(format)).c_str(), hr);
     return tex;
@@ -76,7 +76,8 @@ void Bridge::init(ID3D11Device *input, int engine) {
     color = texture(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
     motion = texture(DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE);
     depth = texture(DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
-    output = texture(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    output = texture(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                     outputWidth, outputHeight);
     ComPtr<ID3D11RenderTargetView> rtv;
     check(d11->CreateRenderTargetView(depth.video.Get(), nullptr, &rtv),
           "Create neutral depth plane");
@@ -91,6 +92,8 @@ void Bridge::init(ID3D11Device *input, int engine) {
         provider = makeFsr(*this);
     else if (neural)
         provider = makeNeural(*this);
+    else if (engine == 5)
+        provider = makeUpscaler(*this);
     else if (intel)
         provider = makeIntel(*this);
     else
@@ -147,9 +150,10 @@ int Bridge::frame(ID3D11Texture2D *src, ID3D11Texture2D *mv, ID3D11Texture2D *ds
     execute();
     if (intel)
         return provider->present(*this, interpolate, vsync);
-    if (neural || !reset)
-        c11->CopyResource(dst, output.video.Get());
-    return (neural || !reset) ? 1 : 0;
+    if (!neural && !outputWidth && reset)
+        return 0;
+    c11->CopyResource(dst, output.video.Get());
+    return 1;
 }
 Bridge::~Bridge() {
     if (commandsOpen && list)
@@ -205,5 +209,24 @@ extern "C" __declspec(dllexport) int vice_xess_compare_v1(Bridge *b, ID3D11Textu
         std::snprintf(error, capacity, "%s", e.what());
         return -1;
     }
+}
+extern "C" __declspec(dllexport) Bridge *vice_create_upscale_v1(ID3D11Device *d11, UINT w, UINT h,
+    UINT ow, UINT oh, const wchar_t *directory, char *error, UINT capacity) noexcept {
+    try {
+        auto b = std::make_unique<Bridge>();
+        b->width = w;
+        b->height = h;
+        b->outputWidth = ow;
+        b->outputHeight = oh;
+        b->directory = directory;
+        b->init(d11, 5);
+        return b.release();
+    } catch (const std::exception &e) {
+        std::snprintf(error, capacity, "%s", e.what());
+        return nullptr;
+    }
+}
+extern "C" __declspec(dllexport) void vice_upscale_sharpness_v1(Bridge *b, float sharpness) noexcept {
+    b->upscaleSharpness = sharpness;
 }
 extern "C" __declspec(dllexport) void vice_destroy_v1(Bridge *b) noexcept { delete b; }

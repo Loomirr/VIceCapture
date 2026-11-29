@@ -28,6 +28,7 @@ use crate::{
 
 mod compare;
 mod nis;
+mod temporal;
 pub use compare::Comparison;
 pub mod neural;
 
@@ -117,6 +118,10 @@ pub struct Video {
     fsr: Option<(ID3D11PixelShader, ID3D11PixelShader)>,
     fsr_target: Option<(Texture, (u32, u32))>,
     nis: Option<nis::Nis>,
+    temporal: Option<temporal::Upscaler>,
+    temporal_failure: Option<String>,
+    temporal_logged: bool,
+    pub fresh_presentation: bool,
     convert: ID3D11PixelShader,
     flow: Option<(ID3D11PixelShader, ID3D11PixelShader)>,
     guidance: Option<(ID3D11PixelShader, Texture)>,
@@ -387,6 +392,10 @@ impl Video {
                 fsr: None,
                 fsr_target: None,
                 nis: None,
+                temporal: None,
+                temporal_failure: None,
+                temporal_logged: false,
+                fresh_presentation: true,
                 convert,
                 flow: None,
                 guidance: None,
@@ -415,6 +424,9 @@ impl Video {
     }
 
     pub fn set_mode(&mut self, mode: Mode) -> Result<()> {
+        self.temporal = None;
+        self.temporal_failure = None;
+        self.temporal_logged = false;
         self.comparison = None;
         self.last_upload = None;
         unsafe {
@@ -818,6 +830,11 @@ impl Video {
                 .context("Swap chain backbuffer is unavailable")?;
             self.context
                 .ClearRenderTargetView(target, &[0.025, 0.018, 0.034, 1.0]);
+            if scale != Scale::Fsr31 {
+                self.temporal = None;
+                self.temporal_failure = None;
+                self.temporal_logged = false;
+            }
             if scale != Scale::Nis {
                 self.nis = None;
             }
@@ -848,10 +865,16 @@ impl Video {
                     && (output.0 > texture_size.width || output.1 > texture_size.height);
                 let options = match scale {
                     Scale::Nearest => 0,
-                    Scale::Linear | Scale::Fsr1 | Scale::Nis => 1,
+                    Scale::Linear | Scale::Fsr1 | Scale::Fsr31 | Scale::Nis => 1,
                     Scale::Sharp => 2,
                 };
-                let (shader, source) = if scale == Scale::Nis {
+                let (shader, source) = if scale == Scale::Fsr31 {
+                    self.fsr_target = None;
+                    let source = texture.clone();
+                    let view =
+                        self.temporal_image(&source, texture_size, frames.mode, output, sharpness);
+                    (&self.blit, view)
+                } else if scale == Scale::Nis {
                     self.fsr_target = None;
                     let texture = texture.clone();
                     let source = self.nis_image(&texture, texture_size, output, sharpness)?;
