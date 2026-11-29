@@ -552,11 +552,12 @@ impl Ui {
             let video_bounds = if fullscreen {
                 bounds
             } else {
+                let inset = if settings.window_fill { 0 } else { margin };
                 RECT {
-                    left: 0,
-                    top: 0,
-                    right: bounds.right.max(1),
-                    bottom: footer_top.max(1),
+                    left: inset,
+                    top: inset,
+                    right: (bounds.right - inset).max(inset + 1),
+                    bottom: (footer_top - inset).max(inset + 1),
                 }
             };
             if self.video_rect != video_bounds {
@@ -1376,7 +1377,7 @@ mod framing_tests {
     use super::*;
 
     #[test]
-    fn hidden_window_clips_picture_at_footer_and_fits_on_request() -> Result<()> {
+    fn window_defaults_to_inset_fit_and_can_switch_to_fill_and_back() -> Result<()> {
         let mut settings = Settings {
             window_width: 1280,
             window_height: 630,
@@ -1389,7 +1390,8 @@ mod framing_tests {
             unsafe { GetWindowRect(window, &mut r)? };
             Ok(r)
         };
-        for fill in [true, false, true] {
+        assert!(!settings.window_fill);
+        for fill in [settings.window_fill, true, false] {
             settings.window_fill = fill;
             ui.update_popups(&settings, false)?;
             assert!(!unsafe { IsWindowVisible(ui.window) }.as_bool());
@@ -1402,11 +1404,20 @@ mod framing_tests {
                 let _ = ClientToScreen(ui.window, &mut origin);
                 GetClientRect(ui.window, &mut client)?;
             }
+            let inset = if fill {
+                0
+            } else {
+                18 * unsafe { GetDpiForWindow(ui.window) }.max(96) as i32 / 96
+            };
             assert_eq!(
-                (clip.left, clip.top, clip.right),
-                (origin.x, origin.y, origin.x + client.right)
+                (clip.left, clip.top, clip.right, clip.bottom),
+                (
+                    origin.x + inset,
+                    origin.y + inset,
+                    origin.x + client.right - inset,
+                    footer.top - inset
+                )
             );
-            assert_eq!(clip.bottom, footer.top);
             if fill {
                 assert!(image.top < clip.top && image.bottom > clip.bottom);
             } else {

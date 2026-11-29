@@ -8,7 +8,7 @@ I built VIce Capture to play console games through a capture card on my PC. I wa
 
 On Windows, double-click **VIceCapture.exe**. It opens a small preview with controls underneath. Press **F11** for fullscreen and move the pointer to the bottom edge to bring the controls back. Press **F10** or right-click for Settings.
 
-The windowed picture fills the space above the controls. **Settings → Display → Windowed framing** lets you choose **Fill window** for a centered crop or **Fit whole frame** to keep every HUD element visible. Both preserve the game's proportions. Fullscreen fits the whole feed. Cinematic bars included in the HDMI picture may still be visible.
+The windowed preview defaults to **Fit whole frame**, with a small margin above the controls. The entire capture stays visible as you resize the window. For a centered crop that reaches the window edges, choose **Settings → Display → Windowed framing → Fill window**. Fullscreen fits the whole feed. Cinematic bars included in the HDMI picture may still be visible.
 
 The windowed control bar shows keyboard shortcuts on the left. To put FPS, latency, and system usage on the right side of the bar, choose **Settings → HUD → Windowed performance → Right dock**, enable **Performance overlay**, and select **Apply & save**. Press **O** to show or hide performance. Fullscreen uses your saved floating HUD position. Smaller windows put the shortcuts and readings below the controls. You can hide the shortcut legend under **Settings → Controls → Keyboard shortcuts**.
 

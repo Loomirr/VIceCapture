@@ -266,7 +266,7 @@ pub const PAGES: [&[Field]; 7] = [
         action("RTX on", "Original receipt to Present", Input::Reading(2)),
         toggle!(
             "DLSS 5 neural rendering",
-            "Experimental SDR enhancement before frame generation.",
+            "Experimental SDR effect before frame gen.",
             neural
         ),
         choices!("DLSS 5 working size", "Higher resolutions use more GPU time.", neural_height,
@@ -330,7 +330,7 @@ pub const PAGES: [&[Field]; 7] = [
             "Enter a height from 360 to 4320"
         ),
         choices!("Windowed framing", "Fill crops the edges. Fit keeps the whole game HUD.", window_fill,
-            ["Fill window" => true, "Fit whole frame" => false]),
+            ["Fit whole frame" => false, "Fill window" => true]),
     ],
     &[
         choices!(

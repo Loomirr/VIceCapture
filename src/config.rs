@@ -274,7 +274,7 @@ impl Default for Settings {
             audio_delay_ms: 0,
             volume: 70,
             fullscreen: false,
-            window_fill: true,
+            window_fill: false,
             neural: false,
             neural_strength: default_neural_strength(),
             neural_height: default_neural_height(),

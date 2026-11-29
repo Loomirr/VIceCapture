@@ -60,7 +60,7 @@ fn ctrl(parent: HWND, class: PCWSTR, label: &str, id: u16, bits: u32) -> Result<
             WINDOW_EX_STYLE(0),
             class,
             PCWSTR(wide(label).as_ptr()),
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(bits),
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WINDOW_STYLE(bits),
             0,
             0,
             1,
@@ -639,7 +639,7 @@ impl Panel {
                 self.px(y),
                 self.px(w.max(1)),
                 self.px(height.max(1)),
-                SWP_NOZORDER | SWP_NOACTIVATE,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW,
             );
         }
     }
@@ -662,7 +662,7 @@ impl Panel {
                 bounds.top,
                 bounds.right - bounds.left,
                 bounds.bottom - bounds.top,
-                SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOCOPYBITS,
             )?;
         }
         self.layout();
@@ -754,8 +754,14 @@ impl Panel {
             }
         }
         unsafe {
-            let _ = InvalidateRect(Some(self.body), None, false);
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
+            // The panel and body clip their children. Moving rows can expose pixels
+            // under a different control, including after rebuilding at a saved scroll offset.
+            let _ = RedrawWindow(
+                Some(self.hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+            );
         }
     }
     fn capture(&mut self) -> bool {
@@ -1180,8 +1186,10 @@ mod tests {
         let shared = Shared::new(&settings);
         let _graphics = chrome::Graphics::start()?;
         unsafe {
+            // USER32 tracks child paint regions only while their ancestors are shown.
+            // Use a fully transparent, click-through, nonactivating test host.
             let owner = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
+                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                 w!("STATIC"),
                 w!(""),
                 WS_POPUP,
@@ -1194,6 +1202,8 @@ mod tests {
                 None,
                 None,
             )?;
+            SetLayeredWindowAttributes(owner, COLORREF(0), 0, LWA_ALPHA)?;
+            let _ = ShowWindow(owner, SW_SHOWNOACTIVATE);
             let mut panel = Panel::new(owner, &shared, &settings)?;
             let bounds = |h| {
                 let mut r = RECT::default();
@@ -1201,7 +1211,13 @@ mod tests {
                 r
             };
             for dpi in [96, 120, 144, 192] {
-                for (width, height) in [(600, 290), (720, 620)] {
+                for (width, height, page) in [
+                    (600, 290, 0),
+                    (720, 620, 0),
+                    (600, 290, RTX),
+                    (720, 620, RTX),
+                ] {
+                    panel.event(Event::Click(TAB + page as u16), &settings, &shared)?;
                     panel.position(
                         RECT {
                             left: 0,
@@ -1224,9 +1240,73 @@ mod tests {
                         }
                     }
                     panel.reveal_row(panel.rows.len() - 1);
+                    let scroll = panel.scroll;
+                    panel.saved(&settings)?;
+                    assert_eq!(panel.scroll, scroll);
                     let body = bounds(panel.body);
                     let last = bounds(panel.rows.last().unwrap().controls[0]);
                     assert!(last.bottom <= body.bottom && last.top >= body.top);
+                    if page != RTX {
+                        continue;
+                    }
+                    let visible: Vec<_> = panel
+                        .rows
+                        .iter()
+                        .flat_map(|row| row.controls.iter().copied())
+                        .filter(|&hwnd| {
+                            let r = bounds(hwnd);
+                            r.top >= body.top && r.bottom <= body.bottom
+                        })
+                        .collect();
+                    assert!(!visible.is_empty());
+                    for &hwnd in &visible {
+                        let _ = ValidateRect(Some(hwnd), None);
+                    }
+                    panel.scroll_to(scroll - 3);
+                    for hwnd in visible {
+                        let mut client = RECT::default();
+                        GetClientRect(hwnd, &mut client)?;
+                        let mut dirty = RECT::default();
+                        assert!(
+                            GetUpdateRect(hwnd, Some(&mut dirty), false).as_bool(),
+                            "missing repaint for {}",
+                            caption(hwnd)
+                        );
+                        assert_eq!(dirty, client, "partial repaint for {}", caption(hwnd));
+                    }
+                    // Flush pending paints, without adding any invalidation of our own.
+                    let _ = RedrawWindow(
+                        Some(panel.hwnd),
+                        None,
+                        None,
+                        RDW_UPDATENOW | RDW_ALLCHILDREN,
+                    );
+                    for (i, row) in panel.rows.iter().enumerate() {
+                        for &hwnd in &row.controls {
+                            let face = match PAGES[RTX][i].input {
+                                Input::Reading(_) => BLACK,
+                                Input::Choices(_)
+                                    if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 1 =>
+                                {
+                                    rgb(52, 45, 64)
+                                }
+                                Input::Choices(_) => BUTTON,
+                                _ => continue,
+                            };
+                            let rect = bounds(hwnd);
+                            if rect.top < body.top || rect.bottom > body.bottom {
+                                continue;
+                            }
+                            let dc = GetDC(Some(hwnd));
+                            let color = GetPixel(
+                                dc,
+                                rect.right - rect.left - 6,
+                                (rect.bottom - rect.top) / 2,
+                            );
+                            ReleaseDC(Some(hwnd), dc);
+                            assert_eq!(color, face, "stale pixels in {}", PAGES[RTX][i].label);
+                        }
+                    }
                 }
             }
             drop(panel);
