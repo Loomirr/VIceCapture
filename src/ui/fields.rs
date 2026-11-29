@@ -208,6 +208,10 @@ pub const PAGES: [&[Field]; 7] = [
             "Reset interpolation across abrupt cuts.",
             fg_scene_detection
         ),
+        choices!(
+            "VFG rate priority", "Lower the model quality if VFG misses its target.", vfg_rate_priority,
+            ["Frame rate" => true, "Keep quality" => false]
+        ),
     ],
     &[
         toggle!(
@@ -261,7 +265,7 @@ pub const PAGES: [&[Field]; 7] = [
         action(
             "DLSS 5 neural rendering",
             "Picture enhancement",
-            Input::Notice("Unavailable · NVIDIA SDK required"),
+            Input::Notice("Research prototype · preview pending"),
         ),
     ],
     &[

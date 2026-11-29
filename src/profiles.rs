@@ -7,6 +7,8 @@ pub struct Effects {
     framegen: bool,
     engine: Engine,
     quality: Quality,
+    #[serde(default = "default_rate_priority")]
+    vfg_rate_priority: bool,
     #[serde(default)]
     target_fps: FrameTarget,
     fg_multiplier: u32,
@@ -23,12 +25,17 @@ pub struct Effects {
     fsr_sharpness: u32,
     vsync: bool,
 }
+fn default_rate_priority() -> bool {
+    true
+}
+
 impl Effects {
     pub fn capture(settings: &Settings) -> Self {
         Self {
             framegen: settings.framegen,
             engine: settings.engine,
             quality: settings.quality,
+            vfg_rate_priority: settings.vfg_rate_priority,
             target_fps: settings.target_fps,
             fg_multiplier: settings.fg_multiplier,
             cadence: settings.cadence,
@@ -48,6 +55,7 @@ impl Effects {
         settings.framegen = self.framegen;
         settings.engine = self.engine;
         settings.quality = self.quality;
+        settings.vfg_rate_priority = self.vfg_rate_priority;
         settings.target_fps = self.target_fps;
         settings.fg_multiplier = self.fg_multiplier;
         settings.cadence = self.cadence;
@@ -82,6 +90,7 @@ pub fn defaults() -> [Profile; 3] {
         framegen: false,
         engine: Engine::Auto,
         quality: Quality::Low,
+        vfg_rate_priority: true,
         target_fps: FrameTarget::Fixed,
         fg_multiplier: 2,
         cadence: Cadence::Deduplicate,

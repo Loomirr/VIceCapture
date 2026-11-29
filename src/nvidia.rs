@@ -68,6 +68,7 @@ pub struct Vfg {
     mapped: [NvImage; 3],
     images: [NvImage; 3],
     textures: [ID3D11Texture2D; 3],
+    pub quality: Quality,
     copied: Option<(usize, u64)>,
     multiplier: u32,
 }
@@ -336,6 +337,7 @@ impl Vfg {
             mapped: Default::default(),
             images: Default::default(),
             textures: textures.map(Clone::clone),
+            quality,
             copied: None,
             multiplier,
         });

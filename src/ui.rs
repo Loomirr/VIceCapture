@@ -68,11 +68,15 @@ pub enum Command {
     Redraw,
 }
 
+const HUD_WIDTH: i32 = 320;
+const HUD_HEADER: i32 = 70;
+
 pub struct View {
     pub source: String,
     pub signal: String,
     pub warning: bool,
     pub stats: Vec<String>,
+    pub rates: Option<crate::timing::FrameRates>,
     pub fullscreen: bool,
     pub framegen: bool,
     pub target: crate::config::FrameTarget,
@@ -88,11 +92,15 @@ pub struct View {
 }
 
 impl View {
+    fn hud_height(&self) -> i32 {
+        16 + 21 * self.stats.len().max(1) as i32 + if self.rates.is_some() { HUD_HEADER } else { 0 }
+    }
     pub fn new(settings: &Settings) -> Self {
         Self {
             source: settings.device.clone(),
             signal: "Opening capture…".into(),
             warning: false,
+            rates: None,
             stats: vec!["Waiting for frames".into()],
             fullscreen: false,
             framegen: false,
@@ -277,11 +285,21 @@ impl Ui {
         }
     }
 
-    pub fn set_stats(&self, rows: Vec<String>) {
+    pub fn set_stats(&self, rows: Vec<String>, rates: Option<crate::timing::FrameRates>) {
+        let mut caption = rates.map_or_else(String::new, |r| {
+            format!(
+                "Input {:.1} FPS · Unique {:.1} FPS · Output {:.1} FPS · ",
+                r.input, r.unique, r.output
+            )
+        });
+        caption.push_str(&rows.join(" · "));
         unsafe {
-            let _ = SetWindowTextW(self.hud, PCWSTR(wide(&rows.join(" · ")).as_ptr()));
+            let _ = SetWindowTextW(self.hud, PCWSTR(wide(&caption).as_ptr()));
         }
-        self.view(|view| view.stats = rows);
+        self.view(|view| {
+            view.stats = rows;
+            view.rates = rates;
+        });
     }
 
     pub fn commands(&self) -> Vec<Command> {
@@ -567,13 +585,13 @@ impl Ui {
             } else {
                 0
             };
-            let height_units = 18 + 21 * (self.shared.view.borrow().stats.len() as i32).max(1);
+            let height_units = self.shared.view.borrow().hud_height();
             let free_w = (video_bounds.right - video_bounds.left - 2 * margin).max(1);
             let free_h = (video_bounds.bottom - video_bounds.top - 2 * margin - bar_offset).max(1);
             let factor = (f64::from(dpi) * f64::from(settings.hud_scale_percent) / 9600.0)
-                .min(f64::from(free_w) / 300.0)
+                .min(f64::from(free_w) / f64::from(HUD_WIDTH))
                 .min(f64::from(free_h) / f64::from(height_units));
-            let hw = (300.0 * factor).round().max(1.) as i32;
+            let hw = (f64::from(HUD_WIDTH) * factor).round().max(1.) as i32;
             let hh = (f64::from(height_units) * factor).round().max(1.) as i32;
             let x = origin.x
                 + match settings.stats_corner {
@@ -1138,19 +1156,71 @@ fn draw_toolbar(canvas: &Canvas, view: &View) {
 
 fn draw_hud(canvas: &Canvas, view: &View) {
     let canvas = Canvas {
-        base_width: 300,
-        base_height: 18 + 21 * (view.stats.len() as i32).max(1),
+        base_width: HUD_WIDTH,
+        base_height: view.hud_height(),
         ..*canvas
     };
-    let outer = canvas.rect(0, 0, 300, canvas.base_height);
+    let outer = canvas.rect(0, 0, HUD_WIDTH, canvas.base_height);
     chrome::fill(canvas.surface, outer, STROKE);
     chrome::fill(canvas.surface, chrome::inset(outer, 1), BLACK);
+    let mut details_top = 7;
+    if let Some(rates) = view.rates {
+        let destination = if !view.framegen {
+            "Frame gen off".to_owned()
+        } else if let Some(fps) = view.target.fps() {
+            format!("Target {fps} FPS")
+        } else {
+            format!("Fixed {}×", view.fg_multiplier)
+        };
+        for (left, label, rate, detail, color) in [
+            (
+                14,
+                "INPUT",
+                rates.input,
+                format!("{:.1} unique FPS", rates.unique),
+                BLUE,
+            ),
+            (170, "OUTPUT", rates.output, destination, PINK),
+        ] {
+            let right = left + 144;
+            canvas.text(
+                canvas.rect(left, 6, right, 22),
+                label,
+                color,
+                11,
+                700,
+                false,
+            );
+            canvas.text(
+                canvas.rect(left, 21, right, 48),
+                &format!("{rate:.1} FPS"),
+                color,
+                21,
+                700,
+                false,
+            );
+            canvas.text(
+                canvas.rect(left, 48, right, 65),
+                &detail,
+                MUTED,
+                12,
+                500,
+                false,
+            );
+        }
+        chrome::fill(
+            canvas.surface,
+            canvas.rect(14, 70, HUD_WIDTH - 14, 71),
+            STROKE,
+        );
+        details_top += HUD_HEADER;
+    }
     for (row, text) in view.stats.iter().enumerate() {
-        let top = 7 + row as i32 * 21;
+        let top = details_top + row as i32 * 21;
         canvas.text(
-            canvas.rect(14, top, 291, top + 21),
+            canvas.rect(14, top, HUD_WIDTH - 9, top + 21),
             text,
-            if row == 0 { BLUE } else { MUTED },
+            MUTED,
             12,
             600,
             false,

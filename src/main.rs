@@ -24,7 +24,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use capture::{Frame, Inbox, Mode, Update};
 use clap::Parser;
-use config::{Args, Cadence, Engine, Overlay, Settings};
+use config::{Args, Cadence, Engine, Overlay, Quality, Settings};
 use platform::{Com, Timer};
 use timing::Input;
 use ui::{Command, Ui};
@@ -194,6 +194,7 @@ impl Generation {
                 settings.quality,
                 pair.index,
                 pair.slots,
+                !pair.flow_ready,
             ),
             Self::Off => Ok(()),
         }
@@ -213,6 +214,9 @@ struct Scheduled {
     step: Duration,
     slots: u32,
     index: u32,
+    missed: bool,
+    flow_ready: bool,
+    peak_cost: Duration,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -238,6 +242,8 @@ struct Playback {
     previous: Option<Anchor>,
     scheduled: Option<Scheduled>,
     pacing: pacing::TargetPacing,
+    budget: pacing::InferenceBudget,
+    pending_quality: Option<Quality>,
     signature: Option<Signature>,
     last_image: Option<Image>,
     last_enhanced: bool,
@@ -264,6 +270,8 @@ impl Playback {
             previous: None,
             scheduled: None,
             pacing: Default::default(),
+            budget: Default::default(),
+            pending_quality: None,
             signature: None,
             last_image: None,
             last_enhanced: false,
@@ -281,22 +289,12 @@ impl Playback {
     }
 
     fn generation_status(&self, settings: &Settings) -> String {
-        let engine = self.generation.label();
-        match (settings.target_fps.fps(), &self.generation) {
-            (
-                Some(target),
-                Generation::Nvidia(_) | Generation::OpticalFlow | Generation::Vendor(_),
-            ) => {
-                if settings.vsync && self.refresh > 0 && self.refresh < target {
-                    format!(
-                        "{engine} · Target {target} FPS · Display limit {} Hz",
-                        self.refresh
-                    )
-                } else {
-                    format!("{engine} · Target {target} FPS")
-                }
+        match &self.generation {
+            Generation::Nvidia(vfg) if vfg.quality != settings.quality => {
+                format!("VFG {:?} · auto from {:?}", vfg.quality, settings.quality)
             }
-            _ => engine.to_owned(),
+            Generation::Nvidia(vfg) => format!("NVIDIA VFG {:?}", vfg.quality),
+            _ => self.generation.label().to_owned(),
         }
     }
 
@@ -321,7 +319,12 @@ impl Playback {
             next.engine,
             next.quality,
             next.fg_scene_detection,
-        ) || (next.engine == Engine::Xess && before.rtx != next.rtx)
+        ) || (matches!(&self.generation, Generation::Nvidia(v) if v.quality != next.quality)
+            && (before.fg_multiplier != next.fg_multiplier
+                || before.fg_budget_percent != next.fg_budget_percent
+                || before.target_fps != next.target_fps
+                || before.vfg_rate_priority != next.vfg_rate_priority))
+            || (next.engine == Engine::Xess && before.rtx != next.rtx)
         {
             self.configure_generation(next);
         } else if (
@@ -329,11 +332,15 @@ impl Playback {
             before.target_fps,
             before.fg_multiplier,
             before.duplicate_threshold,
+            before.fg_budget_percent,
+            before.vfg_rate_priority,
         ) != (
             next.cadence,
             next.target_fps,
             next.fg_multiplier,
             next.duplicate_threshold,
+            next.fg_budget_percent,
+            next.vfg_rate_priority,
         ) {
             self.reset_pacing();
         }
@@ -376,6 +383,8 @@ impl Playback {
     }
 
     fn reset_pacing(&mut self) {
+        self.budget = Default::default();
+        self.pending_quality = None;
         if let Generation::Vendor(v) = &mut self.generation {
             v.reset();
         }
@@ -576,10 +585,17 @@ impl Playback {
     ) -> Result<bool> {
         let multiplier = pair.slots;
         if pair.index < multiplier && !matches!(self.generation, Generation::Off) {
-            let cutoff = pair.when + pair.step * settings.fg_budget_percent / 100;
-            if Instant::now() < cutoff {
-                match self.generation.generate(&self.video, &pair, settings) {
+            let budget = pair.step * settings.fg_budget_percent / 100;
+            let cutoff = pair.when + budget;
+            let start = Instant::now();
+            let mut cost = Duration::ZERO;
+            if start < cutoff {
+                let result = self.generation.generate(&self.video, &pair, settings);
+                cost = start.elapsed();
+                pair.peak_cost = pair.peak_cost.max(cost);
+                match result {
                     Ok(()) if Instant::now() < cutoff => {
+                        pair.flow_ready = true;
                         if self.present(
                             Some(Image::Generated),
                             Some(pair.anchor.input),
@@ -592,8 +608,11 @@ impl Playback {
                             return Ok(true);
                         }
                     }
-                    Ok(()) => {}
+                    Ok(()) => {
+                        pair.flow_ready = true;
+                    }
                     Err(error) => {
+                        pair.flow_ready = false;
                         eprintln!("{} failed. {error:#}", self.generation.label());
                         self.fg_error = Some(format!("Frame generation interrupted · {error:#}"));
                         self.generation = Generation::Off;
@@ -606,7 +625,42 @@ impl Playback {
                     }
                 }
             }
-            metrics.skipped += u64::from(multiplier - pair.index);
+            if !pair.missed
+                && !pair.peak_cost.is_zero()
+                && self.budget.overloaded(pair.peak_cost, budget)
+            {
+                self.pending_quality = match &self.generation {
+                    Generation::Nvidia(vfg) if settings.vfg_rate_priority => match vfg.quality {
+                        Quality::High => Some(Quality::Medium),
+                        Quality::Medium => Some(Quality::Low),
+                        Quality::Low => None,
+                    },
+                    _ => None,
+                };
+                if self.pending_quality.is_none() {
+                    self.budget
+                        .back_off(multiplier, budget, pair.peak_cost, Instant::now());
+                }
+            }
+            pair.missed = true;
+            // One slow wake or an expensive first dispatch need not cancel the whole batch.
+            // Only retry a later timestep when it can still fit ahead of the original.
+            let now = Instant::now();
+            while pair.index < multiplier {
+                metrics.skipped += 1;
+                pair.index += 1;
+                pair.when += pair.step;
+                if pair.index < multiplier
+                    && self.pending_quality.is_none()
+                    && !matches!(self.generation, Generation::Off)
+                    && now.max(pair.when) + cost < pair.when + budget
+                {
+                    self.scheduled = Some(pair);
+                    return Ok(false);
+                }
+            }
+        } else if !pair.missed {
+            self.budget.completed();
         }
         self.present(
             Some(Image::Anchor(pair.anchor.index)),
@@ -662,6 +716,16 @@ impl Playback {
         settings: &Settings,
         metrics: &mut timing::Stats,
     ) -> Result<bool> {
+        if let Some(quality) = self.pending_quality.take() {
+            let mut effective = settings.clone();
+            effective.quality = quality;
+            eprintln!("VFG rate priority: using {quality:?} after repeated missed deadlines");
+            self.configure_generation(&effective);
+            self.previous = None;
+            self.scheduled = None;
+            // The newest capture after model loading starts the new interpolation history.
+            return Ok(false);
+        }
         let sequence = frame.sequence;
         let gap = sequence.saturating_sub(self.last_sequence);
         metrics.captured += gap;
@@ -715,11 +779,6 @@ impl Playback {
                     .received
                     .saturating_duration_since(previous.input.arrival)
             };
-            let min_slot = if self.refresh > 0 && settings.vsync {
-                Duration::from_secs_f64(0.96 / self.refresh as f64)
-            } else {
-                Duration::ZERO
-            };
             let (slots, interval_ok) = if let Some(requested) = settings.target_fps.fps() {
                 let target = if settings.vsync && self.refresh > 0 {
                     requested.min(self.refresh)
@@ -737,8 +796,14 @@ impl Playback {
                 }
                 (slots, true)
             } else {
-                (
+                let slots = self.pacing.fixed_slots(
                     settings.fg_multiplier,
+                    if settings.vsync { self.refresh } else { 0 },
+                    period,
+                    nominal,
+                );
+                (
+                    slots,
                     period >= nominal.mul_f32(0.7) && period <= nominal.mul_f32(2.75),
                 )
             };
@@ -747,8 +812,9 @@ impl Playback {
             } else {
                 slots
             };
+            let slots = self.budget.limit(slots, Instant::now());
             let step = period / slots;
-            let available = slots > 1 && interval_ok && step >= min_slot;
+            let available = slots > 1 && interval_ok;
             if self.owns_presentation() {
                 return self.present_xess(
                     Some(previous),
@@ -772,6 +838,9 @@ impl Playback {
                         step,
                         slots,
                         index: 1,
+                        missed: false,
+                        flow_ready: false,
+                        peak_cost: Duration::ZERO,
                     },
                     settings,
                     metrics,
@@ -1269,7 +1338,11 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 redraw = true;
             }
         }
-        if let Some([input_fps, fps, age]) = metrics.update(inbox.counts()) {
+        if let Some((rates, age)) = metrics.update(inbox.counts()) {
+            ui.view(|v| {
+                v.framegen = !matches!(playback.generation, Generation::Off);
+                v.xess_presentation = playback.owns_presentation();
+            });
             update_panel_status(
                 &ui,
                 &playback,
@@ -1292,7 +1365,28 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
             if settings.stats {
                 let mut rows = vec![];
                 if settings.hud_timing {
-                    rows.extend([input_fps, fps, age, playback.generation_status(&settings)]);
+                    let mut generation = format!("Generated {:.1} FPS", rates.generated);
+                    if rates.skipped >= 0.5 {
+                        generation.push_str(&format!("  ·  Skipped {:.0}/s", rates.skipped));
+                    }
+                    rows.extend([generation, age, playback.generation_status(&settings)]);
+                    let requested_rate = settings
+                        .target_fps
+                        .fps()
+                        .map(f64::from)
+                        .unwrap_or(rates.unique * f64::from(settings.fg_multiplier));
+                    if settings.vsync
+                        && playback.refresh > 0
+                        && requested_rate > f64::from(playback.refresh) + 1.0
+                        && !matches!(playback.generation, Generation::Off)
+                    {
+                        rows.push(format!("V-Sync display limit · {} Hz", playback.refresh));
+                    }
+                    if let Some((limit, until)) = playback.budget.current_limit()
+                        && Instant::now() < until
+                    {
+                        rows.push(format!("GPU budget · up to {limit}×"));
+                    }
                     if settings.rtx {
                         rows.push(if playback.compare {
                             "RTX bypassed · original preview".into()
@@ -1313,7 +1407,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 if rows.is_empty() {
                     rows.push("No HUD metrics selected".into());
                 }
-                ui.set_stats(rows);
+                ui.set_stats(rows, settings.hud_timing.then_some(rates));
             }
         }
         if Instant::now() >= next_overlay {

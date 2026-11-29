@@ -553,6 +553,7 @@ impl Video {
         quality: Quality,
         index: u32,
         multiplier: u32,
+        estimate_motion: bool,
     ) -> Result<()> {
         let frames = self
             .frames
@@ -566,7 +567,7 @@ impl Video {
         let a = frames.anchors[previous].view.clone();
         let b = frames.anchors[current].view.clone();
         unsafe {
-            if index == 1 {
+            if estimate_motion {
                 self.estimate_motion(frames, previous, current, quality)?;
             }
             self.set_constants(mode, (index as f32 / multiplier as f32).to_bits(), 0);

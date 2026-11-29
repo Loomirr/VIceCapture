@@ -12,7 +12,7 @@ If you're building from source, use stable Rust with the MSVC toolchain, Visual 
 
 1. In **Settings → Capture**, choose your video input and audio devices. Select **USB capture mode** to pick a resolution, frame rate, and pixel format reported by the active card. Choose **Apply & save** to switch the live preview. When changing to a different video device, apply that device first to load its list. You can also enter dimensions and fractional rates by hand. The tab shows the native USB mode negotiated with the driver.
 2. In **Frame gen → Output mode**, pick **60 FPS**, **120 FPS**, or **Fixed**. Select **Apply & save**. Press **G** during play to toggle frame generation.
-3. Press **O** for the performance overlay. **Capture** counts samples from the card, **Unique** estimates how many contain a new picture, and **Output** counts frames submitted to Windows. A still scene can show very low unique FPS.
+3. Press **O** for the performance overlay. The baby-blue **Input** shows frames received from the card, with distinct pictures per second underneath. The hot-pink **Output** shows frames submitted to Windows, with your selected target or fixed multiplier underneath. The timing rows show generated FPS, skipped interpolation slots, and original-frame latency.
 
 The console can send **4K60 over HDMI** to an HD60 X and its passthrough display. For the PC preview, this card offers **3840 × 2160 at 25 or 30 FPS** and **2560 × 1440 at up to 60 FPS** over USB. For a 4K preview with 60 FPS output, choose **3840 × 2160 · 30 FPS · NV12** and set the frame generation target to **60 FPS**. A card that advertises a VIce Capture-compatible 4K60 USB mode will show it in the picker. To inspect the driver modes from the command line, run `VIceCapture.exe --list-devices` and `--device "your card" --list-modes`. [Elgato specifications](https://help.elgato.com/hc/en-us/articles/5293216945805-Elgato-Game-Capture-HD60-X-Technical-Specifications)
 
@@ -25,7 +25,11 @@ A console can send 60 HDMI frames a second while the game draws 30. Target mode 
 | 30 FPS on a 60 Hz feed | One generated frame between originals | Three generated frames with Maxine or built-in flow |
 | 60 FPS on a 60 Hz feed | Present each original immediately | One generated frame between originals |
 
-With V-Sync on, the display's refresh rate limits the target. A 120 Hz or faster display can show all 120 frames. When a generated frame misses its deadline, the viewer prioritizes the original. You can switch output modes while the NVIDIA model stays loaded. **Fixed** gives you the usual 2×–8× multiplier and your choice of native cadence or repeat detection. **Auto** tries NVIDIA Maxine VFG on a compatible GPU, then the built-in optical-flow shader.
+With V-Sync on, the preview fits both targets and fixed multipliers to the display's refresh rate. Choose **Fixed** for a 2×–8× multiplier with native cadence or repeat detection. **Auto** tries NVIDIA Maxine VFG on a compatible GPU, then the built-in optical-flow shader.
+
+**Frame gen → VFG rate priority** defaults to **Frame rate**. After repeated missed inference deadlines, VFG can step from High to Medium or Low. Switching models can briefly pause the picture. The overlay shows the active model, and your profile keeps the quality you picked. Choose **Keep quality** to hold that model. If the GPU still runs over budget, VIce Capture can reduce the number of intermediate frames temporarily and retry. A single late frame can skip its slot while later frames in the same pair still get a chance.
+
+On my 5070 Ti, a moving 4K30 pattern with V-Sync on reproduced the old 120-target issue at **29.7 FPS**. With rate priority enabled, VFG went from High to Medium and submitted **118–119 FPS** after warm-up. On the same input, a 120 target with DLSS FG, FSR 3.1 FG or XeSS-FG delivers around 60 FPS because each currently generates one intermediate frame per pair.
 
 ### What it costs on an RTX 5070 Ti
 
@@ -73,7 +77,20 @@ Intel’s proxy returns while presentation continues. The desktop observation gi
 
 To repeat the software timing run for one engine, pass `-Engine dlss`, `fsr31`, or `xess` to the benchmark. For example, `& '.\Measure Frame Generation.ps1' -Engine fsr31 -Size 3840x2160 -InputFps 30 -PatternRepeat 1` tests a moving 4K30 picture.
 
-**DLSS 5 neural rendering** has a status entry under **Picture**. The public NVIDIA SDKs checked for this build lack the neural-rendering integration interface. RTX Video Super Resolution remains available for picture enhancement. [NVIDIA’s technical overview](https://developer.nvidia.com/blog/whats-new-for-game-developers-dlss-5-with-3d-guided-neural-rendering-nvidia-ace-updates-and-new-rtx-kit-capabilities/)
+### DLSS 5 neural rendering research
+
+Veyra 2.2.1 encodes its working picture into a color texture, supplies motion and depth guidance to NVIDIA's neural renderer, then decodes and blends the result. Frame generation can follow that stage. Veyra can also reuse the previous enhancement on some preview frames and align it to the current picture with optical flow. HDMI supplies finished pixels, so our capture path has to estimate the motion guidance a game integration would normally get from the engine. [Veyra processing pipeline](https://github.com/Likely7/Veyra-NRVideo/blob/b9cc86aa9f68462ea740afe6104db4d5ce227aeb/src/pipeline/NrInstance.cpp) · [Veyra's preview reuse](https://github.com/Likely7/Veyra-NRVideo/blob/b9cc86aa9f68462ea740afe6104db4d5ce227aeb/docs/NR_INFERENCE_REUSE_2026-11-07.md) · [Veyra parameter bindings](https://github.com/Likely7/Veyra-NRVideo/blob/b9cc86aa9f68462ea740afe6104db4d5ce227aeb/include/veyra/ngx/DlssNrParameters.h) · [NVIDIA's technical overview](https://developer.nvidia.com/blog/whats-new-for-game-developers-dlss-5-with-3d-guided-neural-rendering-nvidia-ace-updates-and-new-rtx-kit-capabilities/)
+
+A standalone Direct3D 12 test on the 5070 Ti loaded the original NVIDIA-signed DLSSNR 310.8.0.0 runtime from the local Veyra installation and created NGX feature 18 with VIce Capture's own project ID. It evaluated a synthetic color pattern with zero motion and flat depth. Readback confirmed changed RGB pixels at every resolution. The timer covers the evaluate call through GPU completion. Each row uses 30 samples after four warm-ups.
+
+| Working resolution | Median | p95 |
+| --- | ---: | ---: |
+| 720p | 3.21 ms | 3.89 ms |
+| 1080p | 4.90 ms | 5.62 ms |
+| 1440p | 7.37 ms | 8.37 ms |
+| 4K | 17.08 ms | 17.73 ms |
+
+The preview's **Picture** tab reports research status. For a live integration, I’d start with 1080p processing once per distinct capture, before frame generation, and compare HUD clarity, motion trails, and original-frame latency with the effect on and off. This test measured the isolated effect. Capture, guidance, color conversion, frame generation, and display add their own costs.
 
 ## Picture, audio, and controls
 

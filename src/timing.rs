@@ -33,11 +33,21 @@ struct Entry {
     rtx: Option<Duration>,
 }
 
+#[derive(Clone, Copy)]
+pub struct FrameRates {
+    pub input: f64,
+    pub unique: f64,
+    pub output: f64,
+    pub generated: f64,
+    pub skipped: f64,
+}
+
 pub struct Stats {
     start: Instant,
     start_qpc: Option<f64>,
     window: Instant,
     last_counts: (u64, u64),
+    last_skipped: u64,
     all: Option<Vec<Entry>>,
     window_entries: Vec<Entry>,
     pub captured: u64,
@@ -62,6 +72,7 @@ impl Stats {
             start_qpc: csv.then(qpc_seconds).flatten(),
             window: now,
             last_counts: (0, 0),
+            last_skipped: 0,
             all: csv.then(Vec::new),
             window_entries: Vec::with_capacity(256),
             captured: 0,
@@ -118,7 +129,7 @@ impl Stats {
         }
     }
 
-    pub fn update(&mut self, counts: (u64, u64)) -> Option<[String; 3]> {
+    pub fn update(&mut self, counts: (u64, u64)) -> Option<(FrameRates, String)> {
         let elapsed = self.window.elapsed();
         if elapsed < Duration::from_secs(1) {
             return None;
@@ -146,18 +157,26 @@ impl Stats {
         let seconds = elapsed.as_secs_f64();
         let capture = counts.0.saturating_sub(self.last_counts.0) as f64 / seconds;
         let unique = counts.1.saturating_sub(self.last_counts.1) as f64 / seconds;
+        let skipped = self.skipped.saturating_sub(self.last_skipped) as f64 / seconds;
+        self.last_skipped = self.skipped;
         self.last_counts = counts;
         self.window_entries.clear();
         self.window = Instant::now();
-        Some([
-            format!("Capture {capture:.1}  ·  Unique {unique:.1} FPS"),
-            format!("Output {fps:.1} FPS  ·  {generated} generated"),
+        Some((
+            FrameRates {
+                input: capture,
+                unique,
+                output: fps,
+                generated: generated as f64 / seconds,
+                skipped,
+            },
             format!("Receive → Present p95 {lag}"),
-        ])
+        ))
     }
 
     pub fn reset_rates(&mut self, counts: (u64, u64)) {
         self.sdk_window = 0;
+        self.last_skipped = self.skipped;
         self.last_counts = counts;
         self.window = Instant::now();
         self.window_entries.clear();
