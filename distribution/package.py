@@ -120,6 +120,7 @@ def package():
     rust_docs = Path(command("rustc", "--print", "sysroot")) / "share/doc/rust"
     files = {
         "VIce Capture.exe": build(),
+        "LICENSE": ROOT / "LICENSE",
         "START-HERE.txt": ROOT / "distribution/START-HERE.txt",
         "runtime/framegen/VIceEffectsPortable.dll": runtime / "VIceEffectsPortable.dll",
         "runtime/framegen/VIceEffects4.dll": runtime / "VIceEffects4.dll",

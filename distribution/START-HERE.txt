@@ -56,4 +56,5 @@ Settings and support
     & '.\VIce Capture.exe' --test-pattern --no-audio
 
   Project and releases: https://github.com/Loomirr/VIceCapture
+  VIce Capture's original code uses GPL-3.0-only. See LICENSE in this folder.
   The licenses folder contains the third-party notices for this distribution.

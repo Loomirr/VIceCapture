@@ -2,13 +2,19 @@
 
 # VIce Capture
 
-VIce Capture is a low-latency Windows app for playing console games through a capture card. It includes HDMI audio, optional GPU upscaling and frame generation. I test it with an Elgato HD60 X and an RTX 5070 Ti.
+VIce Capture is a low-latency Windows app written in Rust for playing console games through a capture card. You can play with the original picture and HDMI audio, then turn on upscaling or frame generation as you like. I test it with an Elgato HD60 X and an RTX 5070 Ti.
 
 ## Start playing
 
 1. Download the Windows x64 ZIP and extract the whole folder. [GitHub releases](https://github.com/Loomirr/VIceCapture/releases/latest)
 2. Open **VIce Capture.exe**. Press **F10 → Capture**, choose your card and audio devices, then select **Apply & save**.
 3. Press **F11** for fullscreen. Hold **C** to compare the original picture with your effects.
+
+## Picture and motion
+
+- **Frame generation.** Pick a fixed multiplier or an output target in **Settings → Frame gen**. For a 30 FPS game on an RTX card, try **NVIDIA VFG → Fixed → 3×** for around 90 FPS. Starting with v0.1.2, **Target 90** adjusts as the game’s frame rate changes. The experimental DLSS, FSR and XeSS frame generators support 2×.
+- **Upscaling.** Press **R** to toggle RTX Video Super Resolution. Adjust its strength in **Picture**, or select NVIDIA Image Scaling or AMD FSR under **Display → Preview filter**. **Picture → Compare latency** measures how much time RTX adds on your setup.
+- **Profiles.** Press **P** to save your settings and **1–9** to recall them. In v0.1.2 you can save the card mode and audio devices too, so one key can switch between a 1440p60 setup and a 4K30 setup.
 
 ## Read the FPS overlay
 
@@ -23,3 +29,7 @@ Press **O** to show the overlay. Here’s how a 30 FPS game can look on a 60 Hz 
 Older builds label the estimate **Unique FPS**. HDMI carries the finished picture. In a still scene, the game can keep rendering identical frames, so the estimate is most useful during motion.
 
 For supported effects, optional DLSS 5 setup and troubleshooting, see the [quick-start guide](distribution/START-HERE.txt).
+
+## License
+
+VIce Capture’s original code is licensed under the GNU General Public License, version 3 only (`GPL-3.0-only`). Third-party shaders, SDKs and runtimes retain their own licenses. The Windows ZIP includes their notices in the `licenses` folder. [Project license](LICENSE)
