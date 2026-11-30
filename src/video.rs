@@ -163,6 +163,23 @@ struct Frames {
     anchors: [Texture; 2],
     generated: Texture,
     motion: Texture,
+    native: Option<hdr::NativeFrames>,
+}
+
+impl Frames {
+    fn fg_anchor(&self, index: usize) -> &Texture {
+        self.native
+            .as_ref()
+            .and_then(|n| n.engine.as_ref())
+            .map_or(&self.anchors[index], |textures| &textures[index])
+    }
+
+    fn fg_output(&self) -> &Texture {
+        self.native
+            .as_ref()
+            .and_then(|n| n.engine.as_ref())
+            .map_or(&self.generated, |textures| &textures[2])
+    }
 }
 
 /// Direct3D bindings for rate-priority VFG. Enhanced inputs go directly from VSR to CUDA.
@@ -495,6 +512,7 @@ impl Video {
             self.frames = Some(Frames {
                 mode,
                 source,
+                native: None,
                 anchors: [rgb()?, rgb()?],
                 generated: rgb()?,
                 motion: make(
@@ -568,6 +586,17 @@ impl Video {
                 .as_ref()
                 .map_or(&frames.anchors[index], |t| &t.raw[index]);
             self.draw_capture(frames, raw, format, options);
+            if let Some(native) = &frames.native {
+                self.draw_capture(frames, &native.originals[index], 6, options);
+                if let Some(engine) = &native.engine {
+                    self.scale_texture(
+                        &native.originals[index],
+                        frames.mode,
+                        &engine[index],
+                        (frames.mode.width, frames.mode.height),
+                    );
+                }
+            }
             if let Some(split) = &self.comparison {
                 self.context.CopyResource(&split.raw[index].raw, &raw.raw);
             }
@@ -691,8 +720,8 @@ impl Video {
                 estimate,
                 &frames.motion.target,
                 &[
-                    frames.anchors[previous].view.clone(),
-                    frames.anchors[current].view.clone(),
+                    frames.fg_anchor(previous).view.clone(),
+                    frames.fg_anchor(current).view.clone(),
                 ],
                 full_view(mode.width.div_ceil(16), mode.height.div_ceil(16)),
             );
@@ -718,8 +747,8 @@ impl Video {
             .as_ref()
             .context("Frame generation is not initialized")?;
         let mode = frames.mode;
-        let a = frames.anchors[previous].view.clone();
-        let b = frames.anchors[current].view.clone();
+        let a = frames.fg_anchor(previous).view.clone();
+        let b = frames.fg_anchor(current).view.clone();
         unsafe {
             if estimate_motion {
                 self.estimate_motion(frames, previous, current, quality)?;
@@ -727,7 +756,7 @@ impl Video {
             self.set_constants(mode, (index as f32 / multiplier as f32).to_bits(), 0);
             self.draw(
                 synthesize,
-                &frames.generated.target,
+                &frames.fg_output().target,
                 &[a, b, frames.motion.view.clone()],
                 full_view(mode.width, mode.height),
             );
@@ -773,9 +802,9 @@ impl Video {
     pub fn textures(&self) -> Option<[&ID3D11Texture2D; 3]> {
         self.frames.as_ref().map(|frames| {
             [
-                &frames.anchors[0].raw,
-                &frames.anchors[1].raw,
-                &frames.generated.raw,
+                &frames.fg_anchor(0).raw,
+                &frames.fg_anchor(1).raw,
+                &frames.fg_output().raw,
             ]
         })
     }
@@ -910,12 +939,26 @@ impl Video {
         }
         unsafe {
             self.refresh_output(size)?;
-            let target = self
-                .back_buffer
+            let native = self.hdr.active == crate::config::Hdr::Native;
+            let surface = if native {
+                &self.hdr.target
+            } else {
+                &self.back_buffer
+            }
+            .clone();
+            let requested_scale = scale;
+            let scale = self.output_filter(scale);
+            let target = surface
                 .as_ref()
                 .context("Swap chain backbuffer is unavailable")?;
-            self.context
-                .ClearRenderTargetView(target, &[0.025, 0.018, 0.034, 1.0]);
+            self.context.ClearRenderTargetView(
+                target,
+                if native {
+                    &[0., 0., 0., 1.]
+                } else {
+                    &[0.025, 0.018, 0.034, 1.]
+                },
+            );
             if scale != Scale::Fsr31 {
                 self.temporal = None;
                 self.temporal_failure = None;
@@ -927,6 +970,24 @@ impl Video {
             if let (Some(image), Some(frames)) = (image, &self.frames) {
                 let mut texture_size = frames.mode;
                 let texture = match (picture, image) {
+                    (_, Image::Anchor(i)) if native => {
+                        &frames
+                            .native
+                            .as_ref()
+                            .context("Missing HDR originals")?
+                            .originals[i]
+                    }
+                    (_, Image::Generated) if native => frames.fg_output(),
+                    (_, Image::Generated) if frames.native.is_some() => {
+                        // Windows HDR can change while the engine is still processing PQ inputs.
+                        self.pq_to_sdr(
+                            &frames.fg_output().view,
+                            &frames.generated.target,
+                            frames.mode,
+                            (frames.mode.width, frames.mode.height),
+                        );
+                        &frames.generated
+                    }
                     (Picture::Enhanced, _) => {
                         let (texture, (width, height)) = self
                             .enhanced
@@ -978,7 +1039,17 @@ impl Video {
                         .is_none_or(|(_, size)| *size != output)
                     {
                         self.fsr_target = Some((
-                            Texture::create(&self.device, output.0, output.1, COLOR, true)?,
+                            Texture::create(
+                                &self.device,
+                                output.0,
+                                output.1,
+                                if native {
+                                    DXGI_FORMAT_R10G10B10A2_UNORM
+                                } else {
+                                    COLOR
+                                },
+                                true,
+                            )?,
                             output,
                         ));
                     }
@@ -999,7 +1070,8 @@ impl Video {
                     self.fsr_target = None;
                     (&self.blit, texture.view.clone())
                 };
-                let shader = if scale == Scale::Linear
+                let shader = if !native
+                    && scale == Scale::Linear
                     && (output.0 > texture_size.width || output.1 > texture_size.height)
                     && let Some(t) = &self.treatment
                     && t.smart(self)
@@ -1017,8 +1089,10 @@ impl Video {
                     MinDepth: 0.0,
                     MaxDepth: 1.0,
                 };
-                if let Some((post, strength, options)) =
-                    self.sharpening.as_ref().filter(|_| !self.bypass_sharpen)
+                if let Some((post, strength, options)) = self
+                    .sharpening
+                    .as_ref()
+                    .filter(|_| !native && !self.bypass_sharpen)
                 {
                     if self
                         .sharpen_target
@@ -1048,24 +1122,23 @@ impl Video {
                     );
                     self.draw(
                         post,
-                        &self.back_buffer,
+                        &surface,
                         std::slice::from_ref(&scratch.view),
                         viewport,
                     );
                 } else {
-                    self.draw(
-                        shader,
-                        &self.back_buffer,
-                        std::slice::from_ref(&source),
-                        viewport,
-                    );
+                    self.draw(shader, &surface, std::slice::from_ref(&source), viewport);
                 }
-                if let Some((latest, _, _)) = self.last_upload {
+                if !native && let Some((latest, _, _)) = self.last_upload {
                     let i = match image {
                         Image::Anchor(i) => i,
                         Image::Generated => 1 - latest,
                     };
                     self.retain_hud(i, &self.back_buffer, viewport);
+                }
+                if native {
+                    self.stage_native_replay();
+                    self.update_native_status(output, requested_scale, scale);
                 }
                 self.queue_replay(
                     std::time::Instant::now(),
@@ -1079,9 +1152,21 @@ impl Video {
                         Image::Anchor(i) => i,
                         Image::Generated => 1 - latest,
                     };
-                    self.draw_reference(split, reference, &self.back_buffer, viewport);
+                    if native {
+                        let anchor = &self
+                            .frames
+                            .as_ref()
+                            .unwrap()
+                            .native
+                            .as_ref()
+                            .unwrap()
+                            .originals[reference];
+                        self.draw_wipe(split, &anchor.view, &surface, viewport);
+                    } else {
+                        self.draw_reference(split, reference, &surface, viewport);
+                    }
                 }
-                self.show_hdr(viewport)?;
+                self.finish_rtx_hdr()?;
             } else if let Some(target) = &self.hdr.target {
                 self.context
                     .ClearRenderTargetView(target, &[0., 0., 0., 1.]);
@@ -1097,6 +1182,9 @@ impl Video {
             self.hdr.processor = None;
             self.hdr.stage = None;
             self.hdr.target = None;
+            self.hdr.read_view = None;
+            self.hdr.last_scale = None;
+            self.fsr_target = None;
             self.replay_view = None;
             self.context.Flush();
             self.swap_chain.ResizeBuffers(

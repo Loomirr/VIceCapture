@@ -37,6 +37,7 @@ float3 hdrToSdr(float3 pq) {
 float4 convert(Vertex vertex) : SV_Target {
     float2 uv = vertex.uv;
     if (options & 4) uv.y = 1 - uv.y;
+    if (inputFormat == 7) return float4(hdrToSdr(image0.SampleLevel(pointSampler, uv, 0).rgb), 1);
     if (inputFormat == 0) return float4(image0.SampleLevel(pointSampler, uv, 0).rgb, 1);
 
     float luma;

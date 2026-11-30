@@ -257,7 +257,7 @@ pub const PAGES: [&[Field]; 8] = [
     &[
         choices!("HDR preview","Native uses console HDR. RTX turns SDR into HDR.",hdr,["Off"=>crate::config::Hdr::Off,"Native HDR"=>crate::config::Hdr::Native,"RTX Video HDR"=>crate::config::Hdr::Rtx]),
         dropdown(choices!(
-            "Upscaling filter", "Choose how the picture scales to your window.", scale,
+            "Upscaling filter", "F11 scales the input to your monitor’s resolution.", scale,
             ["Nearest" => Scale::Nearest, "Linear" => Scale::Linear, "Sharp" => Scale::Sharp, "AMD FSR 1" => Scale::Fsr1, "NVIDIA Image Scaling (NIS)" => Scale::Nis, "AMD FSR 3.1.6 (experimental)" => Scale::Fsr31]
         )),
         slider!(

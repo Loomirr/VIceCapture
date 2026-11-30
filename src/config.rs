@@ -513,6 +513,9 @@ pub struct Args {
     /// Add a banded sky to the moving HUD scene for debanding comparisons.
     #[arg(long, requires = "test_pattern_hud")]
     pub test_pattern_fog: bool,
+    /// Generate a moving 10-bit PQ signal without opening a capture card.
+    #[arg(long, requires = "test_pattern", conflicts_with_all = ["test_pattern_hud","test_pattern_dropout","test_pattern_cadence"])]
+    pub test_pattern_hdr: bool,
     /// Generate separate game and mic test tones without opening audio endpoints.
     #[arg(long, requires = "test_pattern")]
     pub test_pattern_audio: bool,
@@ -658,7 +661,9 @@ fn parse_test_output(text: &str) -> Result<(u32, u32)> {
 impl Args {
     pub fn pattern(&self) -> Option<crate::capture::Pattern> {
         self.test_pattern.then(|| {
-            if self.test_pattern_hud {
+            if self.test_pattern_hdr {
+                crate::capture::Pattern::Hdr(self.test_pattern_repeat.unwrap_or(1))
+            } else if self.test_pattern_hud {
                 crate::capture::Pattern::Hud {
                     repeat: self.test_pattern_repeat.unwrap_or(2),
                     banded_sky: self.test_pattern_fog,

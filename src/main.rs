@@ -73,8 +73,8 @@ fn diagnostics(args: &Args, settings: Settings) -> Result<()> {
         audio::list()?;
     }
     if args.list_modes || args.probe {
-        if args.test_pattern {
-            println!("Test pattern: {}", Mode::pattern(&settings));
+        if let Some(pattern) = args.pattern() {
+            println!("Test pattern: {}", pattern.mode(&settings));
         } else {
             let source = capture::Source::open(&settings)?;
             if args.list_modes {
@@ -293,7 +293,10 @@ fn rtx_output_size(mode: Mode, settings: &Settings, display_height: u32) -> (u32
 }
 
 fn rtx_vfg_size(mode: Mode, settings: &Settings, display_height: u32) -> Option<(u32, u32)> {
-    if settings.rtx && settings.vfg_rate_priority {
+    if settings.rtx
+        && settings.vfg_rate_priority
+        && !(mode.hdr10 && settings.hdr != config::Hdr::Off)
+    {
         let output = rtx_output_size(mode, settings, display_height);
         if (360..=mode.height).contains(&output.1) {
             return Some(output);
@@ -386,9 +389,6 @@ impl Playback {
     }
 
     fn generation_status(&self, settings: &Settings) -> String {
-        if self.native_hdr(settings) {
-            return "Native HDR · original frames".into();
-        }
         if self.compare && !settings.compare_fg {
             return "Frame generation off in split view".into();
         }
@@ -418,7 +418,7 @@ impl Playback {
         self.scheduled = None;
         self.last_image = None;
         self.video.set_mode(mode)?;
-        self.video.configure_hdr(settings.hdr);
+        self.video.configure_hdr(settings.hdr)?;
         self.configure_picture(settings);
         if self.compare {
             self.video.begin_comparison()?;
@@ -607,7 +607,26 @@ impl Playback {
         self.fg_error = None;
         self.generation = Generation::Off;
         if self.native_hdr(settings) {
-            return;
+            self.previous = None;
+            self.scheduled = None;
+            self.last_image = None;
+            self.reset_pacing();
+            let supported = matches!(
+                settings.engine,
+                Engine::Auto | Engine::Nvidia | Engine::OpticalFlow | Engine::Nvoffruc
+            );
+            if let Err(e) = self
+                .video
+                .configure_hdr_generation(settings.framegen && supported)
+            {
+                self.fg_error = Some(format!("HDR frame generation unavailable · {e:#}"));
+                return;
+            }
+            if settings.framegen && !supported {
+                self.fg_error =
+                    Some("For HDR choose NVIDIA VFG, GPU optical flow or NvOFFRUC".into());
+                return;
+            }
         }
         if settings.hdr != crate::config::Hdr::Off
             && settings.framegen
@@ -1932,7 +1951,9 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 view.scale = if playback.video.temporal_error().is_some() {
                     Scale::Linear
                 } else {
-                    playback.preview_filter(&settings)
+                    playback
+                        .video
+                        .output_filter(playback.preview_filter(&settings))
                 };
                 view.volume = settings.volume;
                 view.muted = muted;
@@ -2023,7 +2044,9 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                         } else {
                             settings.fg_multiplier
                         };
-                        view.scale = playback.preview_filter(&settings);
+                        view.scale = playback
+                            .video
+                            .output_filter(playback.preview_filter(&settings));
                         view.profile = profiles::active(&settings);
                         view.signal = signal.clone();
                         view.warning = false;
@@ -2278,6 +2301,13 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
             ui.view(|v| {
                 v.framegen = playback.interpolating(&settings);
                 v.xess_presentation = playback.owns_presentation();
+                v.scale = if playback.video.temporal_error().is_some() {
+                    Scale::Linear
+                } else {
+                    playback
+                        .video
+                        .output_filter(playback.preview_filter(&settings))
+                };
             });
             update_panel_status(
                 &ui,
@@ -2427,7 +2457,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
             "Hidden output: {}×{} · {}",
             actual.0,
             actual.1,
-            settings.scale.label()
+            playback.video.output_filter(settings.scale).label()
         );
     }
     if let Some(Ok(clip)) = replay.take_clip(Instant::now(), true) {
@@ -2441,7 +2471,10 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
     }
     metrics.finish(args.timing_csv.as_deref())?;
     if args.seconds.is_some() {
-        if settings.scale == Scale::Fsr31 && !playback.video.temporal_active() {
+        if settings.scale == Scale::Fsr31
+            && !playback.video.native_hdr_active()
+            && !playback.video.temporal_active()
+        {
             bail!(
                 "{}",
                 playback

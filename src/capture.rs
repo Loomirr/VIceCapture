@@ -723,16 +723,30 @@ pub fn reconnect_due(
 #[derive(Clone, Copy)]
 pub enum Pattern {
     Motion(u32),
+    Hdr(u32),
     Hud { repeat: u32, banded_sky: bool },
     VariableCadence,
     Dropout,
 }
 
 impl Pattern {
+    pub fn mode(self, settings: &Settings) -> Mode {
+        let mut mode = Mode::pattern(settings);
+        if matches!(self, Self::Hdr(_)) {
+            mode.format = Format::P010;
+            mode.stride = (mode.width * 2) as i32;
+            mode.hdr10 = true;
+            mode.full_range = false;
+        }
+        mode
+    }
+
     fn picture(self, tick: u64) -> u64 {
         match self {
             Self::Dropout => tick / 2,
-            Self::Motion(repeat) | Self::Hud { repeat, .. } => tick / u64::from(repeat),
+            Self::Motion(repeat) | Self::Hdr(repeat) | Self::Hud { repeat, .. } => {
+                tick / u64::from(repeat)
+            }
             Self::VariableCadence => {
                 // Each phase is 180 HDMI samples. At 60 Hz that is three seconds per phase.
                 let offset = tick % 180;
@@ -978,39 +992,50 @@ impl Inbox {
     }
 
     fn pattern(&self, settings: &Settings, pattern: Pattern) -> Result<()> {
-        let mode = Mode::pattern(settings);
+        let mode = pattern.mode(settings);
         let mut deadline = Instant::now();
         let mut sequence = 0;
         let mut previous = None;
         self.post(Update::Ready("Test pattern".into(), mode, mode));
         let width = mode.width as usize;
         let height = mode.height as usize;
-        let mut base = vec![0; width * height * 4];
+        let hdr = matches!(pattern, Pattern::Hdr(_));
+        anyhow::ensure!(
+            !hdr || width.is_multiple_of(2) && height.is_multiple_of(2),
+            "P010 test dimensions must be even"
+        );
+        let mut base = if hdr {
+            pq_pattern_background(width, height)
+        } else {
+            vec![0; width * height * 4]
+        };
         let colors = [
             [33, 14, 21, 255],
             [50, 29, 37, 255],
             [75, 41, 61, 255],
             [89, 64, 76, 255],
         ];
-        for (y, row) in base.chunks_exact_mut(width * 4).enumerate() {
-            if matches!(
-                pattern,
-                Pattern::Hud {
-                    banded_sky: true,
-                    ..
+        if !hdr {
+            for (y, row) in base.chunks_exact_mut(width * 4).enumerate() {
+                if matches!(
+                    pattern,
+                    Pattern::Hud {
+                        banded_sky: true,
+                        ..
+                    }
+                ) && y < height / 2
+                {
+                    // A shallow six-code-value staircase from the sky down to a hazy horizon.
+                    let step = (y * 32 / height * 6) as u8;
+                    for pixel in row.chunks_exact_mut(4) {
+                        pixel.copy_from_slice(&[110 + step, 83 + step, 63 + step, 255]);
+                    }
+                    continue;
                 }
-            ) && y < height / 2
-            {
-                // A shallow six-code-value staircase from the sky down to a hazy horizon.
-                let step = (y * 32 / height * 6) as u8;
-                for pixel in row.chunks_exact_mut(4) {
-                    pixel.copy_from_slice(&[110 + step, 83 + step, 63 + step, 255]);
+                for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+                    let section = (x.div_ceil(48) + y.div_ceil(48)) % 2 + (2 * y / height) * 2;
+                    pixel.copy_from_slice(&colors[section]);
                 }
-                continue;
-            }
-            for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
-                let section = (x.div_ceil(48) + y.div_ceil(48)) % 2 + (2 * y / height) * 2;
-                pixel.copy_from_slice(&colors[section]);
             }
         }
         while !self.stop.load(Ordering::Relaxed) {
@@ -1025,19 +1050,23 @@ impl Inbox {
             }
             let mut bytes = base.clone();
             let picture = pattern.picture(sequence);
-            for (y, row) in bytes.chunks_exact_mut(width * 4).enumerate() {
-                let bar = (picture as usize * 19 + y / 2) % width;
-                let end = (bar + width / 8).min(width);
-                for pixel in row[bar * 4..end * 4].chunks_exact_mut(4) {
-                    pixel.copy_from_slice(if y < height / 2 {
-                        &[255, 207, 133, 255]
-                    } else {
-                        &[157, 53, 255, 255]
-                    });
+            if hdr {
+                pq_pattern_motion(&mut bytes, width, height, picture);
+            } else {
+                for (y, row) in bytes.chunks_exact_mut(width * 4).enumerate() {
+                    let bar = (picture as usize * 19 + y / 2) % width;
+                    let end = (bar + width / 8).min(width);
+                    for pixel in row[bar * 4..end * 4].chunks_exact_mut(4) {
+                        pixel.copy_from_slice(if y < height / 2 {
+                            &[255, 207, 133, 255]
+                        } else {
+                            &[157, 53, 255, 255]
+                        });
+                    }
                 }
-            }
-            if matches!(pattern, Pattern::Hud { .. }) {
-                game_hud(&mut bytes, width, height, picture);
+                if matches!(pattern, Pattern::Hud { .. }) {
+                    game_hud(&mut bytes, width, height, picture);
+                }
             }
             self.deliver(
                 Frame {
@@ -1055,6 +1084,44 @@ impl Inbox {
             deadline = (deadline + mode.period()).max(Instant::now());
         }
         Ok(())
+    }
+}
+
+// P010 limited-range PQ. The lower band includes one-code steps and colored patches.
+pub(crate) fn pq_pattern_background(width: usize, height: usize) -> Vec<u8> {
+    let mut data = Vec::with_capacity(width * height * 3);
+    let mut code = |v: usize| data.extend_from_slice(&((v as u16) << 6).to_le_bytes());
+    for y in 0..height {
+        for x in 0..width {
+            code(if y >= height * 3 / 4 {
+                180 + x % 512
+            } else {
+                150 + 48 * ((x / 32 + y / 24) % 2)
+            });
+        }
+    }
+    for y in 0..height / 2 {
+        for x in 0..width / 2 {
+            let tint = y >= height * 3 / 8 && x >= width / 4;
+            code(if tint { 472 } else { 512 });
+            code(if tint { 576 } else { 512 });
+        }
+    }
+    data
+}
+
+pub(crate) fn pq_pattern_motion(data: &mut [u8], width: usize, height: usize, picture: u64) {
+    let span = (width / 5).max(1);
+    let left = (width / 8 + picture as usize * 18) % (width - span).max(1);
+    for y in height / 4..height / 2 {
+        let start = (y * width + left) * 2;
+        for (x, p) in data[start..start + span * 2]
+            .chunks_exact_mut(2)
+            .enumerate()
+        {
+            let y_code = 650 + ((x / 11 + y / 9) % 4) as u16 * 35;
+            p.copy_from_slice(&(y_code << 6).to_le_bytes());
+        }
     }
 }
 

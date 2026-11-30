@@ -84,11 +84,21 @@ impl Video {
         target: &Option<ID3D11RenderTargetView>,
         viewport: D3D11_VIEWPORT,
     ) -> u32 {
+        let raw = &self.comparison.as_ref().unwrap().raw[index].view;
+        self.draw_wipe(split, raw, target, viewport)
+    }
+
+    pub(super) fn draw_wipe(
+        &self,
+        split: Comparison,
+        reference: &Option<ID3D11ShaderResourceView>,
+        target: &Option<ID3D11RenderTargetView>,
+        viewport: D3D11_VIEWPORT,
+    ) -> u32 {
         let width = viewport.Width.round().max(1.) as u32;
         let height = viewport.Height.round().max(1.) as u32;
         let cut = self.split_pixel(split, width, height);
         let frames = self.frames.as_ref().unwrap();
-        let reference = &self.comparison.as_ref().unwrap().raw[index];
         unsafe {
             self.set_constants(
                 Mode {
@@ -102,7 +112,7 @@ impl Video {
             self.draw(
                 self.split_shader.as_ref().unwrap(),
                 target,
-                std::slice::from_ref(&reference.view),
+                std::slice::from_ref(reference),
                 viewport,
             );
         }
@@ -758,6 +768,105 @@ mod tests {
             }
             let sdr = readback(&v, &frames.anchors[0].raw)?;
             assert!(sdr[4 * 630] > sdr[4 * 100] && sdr[0] == 0);
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA VFG and an HDR-enabled display"]
+    fn native_hdr_generates_two_distinct_pq_frames_and_upscales_to_1440p() -> Result<()> {
+        use crate::capture::{Pattern, pq_pattern_background, pq_pattern_motion};
+        hidden_video(|video| {
+            let (w, h) = (1920, 1080);
+            unsafe {
+                SetWindowPos(
+                    video.window,
+                    None,
+                    0,
+                    0,
+                    2560,
+                    1440,
+                    SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+                )?;
+            }
+            let mut s = Settings {
+                width: w,
+                height: h,
+                fps: 60.,
+                hdr: crate::config::Hdr::Native,
+                engine: Engine::Nvidia,
+                fg_multiplier: 3,
+                framegen: false,
+                ..Default::default()
+            };
+            let mode = Pattern::Hdr(2).mode(&s);
+            let mut p = Playback::new(video);
+            p.set_mode(mode, &s)?;
+            let before = s.clone();
+            s.framegen = true;
+            p.effects_changed(&before, &s);
+            let base = pq_pattern_background(w as usize, h as usize);
+            for i in 0..2 {
+                let mut bytes = base.clone();
+                pq_pattern_motion(&mut bytes, w as usize, h as usize, i as u64);
+                p.video
+                    .upload(&Frame::from_pattern(mode, bytes, i as u64), i)?;
+            }
+            let display = |v: &mut Video, image| -> Result<Vec<u8>> {
+                v.render(Some(image), Picture::Capture, Scale::Fsr1, 45, None)?;
+                assert!(v.native_hdr_active(), "{:?}", v.hdr_status());
+                let back: ID3D11Texture2D = unsafe { v.swap_chain.GetBuffer(0)? };
+                readback(v, &back)
+            };
+            let originals = [
+                display(&mut p.video, Image::Anchor(0))?,
+                display(&mut p.video, Image::Anchor(1))?,
+            ];
+            let read = |bytes: &[u8], x: usize, y: usize| {
+                let offset = 4 * (y * 2560 + x);
+                u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+            };
+            let position = |bytes: &[u8]| -> f64 {
+                let (mut n, mut sum) = (0, 0);
+                for x in 220..1150 {
+                    if read(bytes, x, 490) & 1023 > 500 {
+                        n += 1;
+                        sum += x;
+                    }
+                }
+                assert!(n > 100);
+                sum as f64 / n as f64
+            };
+            let prev = position(&originals[0]);
+            let next = position(&originals[1]);
+            assert!(next - prev > 20.);
+            let mut positions = vec![prev];
+            let crate::Generation::Nvidia(engine) = &mut p.generation else {
+                anyhow::bail!("HDR VFG failed to start: {:?}", p.fg_error)
+            };
+            for index in 1..=2 {
+                engine.generate(&p.video, (0, 0), (1, 1), index, 3, false)?;
+                let generated = display(&mut p.video, Image::Generated)?;
+                let position_now = position(&generated);
+                assert!(
+                    (position_now - (prev + (next - prev) * index as f64 / 3.)).abs() < 4.,
+                    "HDR intermediate {index}: {position_now}, endpoints {prev} and {next}"
+                );
+                positions.push(position_now);
+                // Flat tinted patch away from movement must stay in the same HDR color space.
+                for bit in [0, 10, 20] {
+                    let a = (read(&originals[0], 1850, 1200) >> bit) & 1023u32;
+                    let b = (read(&generated, 1850, 1200) >> bit) & 1023u32;
+                    assert!(a.abs_diff(b) <= 8, "HDR channel changed from {a} to {b}");
+                }
+            }
+            positions.push(next);
+            assert!(positions.windows(2).all(|t| t[1] > t[0] + 2.));
+            let status = p.video.hdr_status().unwrap();
+            assert!(status.contains("1920×1080 → 2560×1440") && status.contains("FSR 1"));
+            eprintln!("{status}, moving edge centers {positions:.1?}");
+            p.effects_changed(&s, &before);
+            assert!(matches!(p.generation, crate::Generation::Off));
             Ok(())
         })
     }

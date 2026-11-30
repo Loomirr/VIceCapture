@@ -46,7 +46,15 @@ impl Processor {
         Ok(())
     }
 }
+pub(super) struct NativeFrames {
+    // Preserve original PQ values independently of the 8-bit RGB interface to VFG.
+    pub originals: [Texture; 2],
+    pub engine: Option<[Texture; 3]>,
+}
+
 pub(super) struct Output {
+    pub read_view: Option<ID3D11ShaderResourceView>,
+    pub last_scale: Option<((u32, u32), Scale)>,
     pub request: Hdr,
     pub active: Hdr,
     pub stage: Option<Texture>,
@@ -59,6 +67,8 @@ pub(super) struct Output {
 impl Default for Output {
     fn default() -> Self {
         Self {
+            read_view: None,
+            last_scale: None,
             request: Hdr::Off,
             active: Hdr::Off,
             stage: None,
@@ -71,10 +81,109 @@ impl Default for Output {
     }
 }
 impl Video {
-    pub fn configure_hdr(&mut self, request: Hdr) {
+    pub fn configure_hdr(&mut self, request: Hdr) -> Result<()> {
+        let frames = self.frames.as_mut().context("Missing capture mode")?;
+        frames.native = if request != Hdr::Off && frames.mode.hdr10 {
+            let tex = || unsafe {
+                Texture::create(
+                    &self.device,
+                    frames.mode.width,
+                    frames.mode.height,
+                    DXGI_FORMAT_R10G10B10A2_UNORM,
+                    true,
+                )
+            };
+            Some(NativeFrames {
+                originals: [tex()?, tex()?],
+                engine: None,
+            })
+        } else {
+            None
+        };
         self.hdr.request = request;
         self.hdr.checked = None;
         self.hdr.display = None;
+        self.hdr.last_scale = None;
+        Ok(())
+    }
+
+    pub fn configure_hdr_generation(&mut self, enabled: bool) -> Result<()> {
+        if let Some(f) = &mut self.frames
+            && let Some(n) = &mut f.native
+        {
+            if enabled && n.engine.is_none() {
+                let tex = || unsafe {
+                    Texture::create(&self.device, f.mode.width, f.mode.height, COLOR, true)
+                };
+                n.engine = Some([tex()?, tex()?, tex()?]);
+            } else if !enabled {
+                n.engine = None;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn pq_to_sdr(
+        &self,
+        view: &Option<ID3D11ShaderResourceView>,
+        target: &Option<ID3D11RenderTargetView>,
+        mode: Mode,
+        size: (u32, u32),
+    ) {
+        unsafe {
+            self.set_constants(mode, 7, 0);
+            self.draw(
+                &self.convert,
+                target,
+                std::slice::from_ref(view),
+                full_view(size.0, size.1),
+            );
+        }
+    }
+
+    pub(super) fn stage_native_replay(&self) {
+        if self.replay_options.gpu() && self.replay_options.effects {
+            self.pq_to_sdr(
+                &self.hdr.read_view,
+                &self.back_buffer,
+                self.frames.as_ref().unwrap().mode,
+                self.size,
+            );
+        }
+    }
+
+    pub(super) fn update_native_status(
+        &mut self,
+        size: (u32, u32),
+        selected: Scale,
+        active: Scale,
+    ) {
+        if self.hdr.last_scale == Some((size, selected)) {
+            return;
+        }
+        let mode = self.frames.as_ref().unwrap().mode;
+        let filter = if selected == active {
+            active.label().to_string()
+        } else {
+            format!("{} ({} is SDR only)", active.label(), selected.label())
+        };
+        let status = format!(
+            "Native HDR10 · {}×{} → {}×{} · {filter}",
+            mode.width, mode.height, size.0, size.1
+        );
+        eprintln!("{status}");
+        self.hdr.status = Some(status);
+        self.hdr.last_scale = Some((size, selected));
+    }
+    pub fn output_filter(&self, selected: Scale) -> Scale {
+        if self.native_hdr_active() && matches!(selected, Scale::Nis | Scale::Fsr31) {
+            Scale::Fsr1
+        } else {
+            selected
+        }
+    }
+    pub fn native_hdr_active(&self) -> bool {
+        self.hdr.active == Hdr::Native
     }
     pub fn hdr_status(&self) -> Option<&str> {
         self.hdr.status.as_deref()
@@ -139,7 +248,7 @@ impl Video {
             format!("HDR unavailable · {err:#} · SDR preview")
         } else {
             match want {
-                Hdr::Native => "Native HDR10 · original capture frames · SDR clips".into(),
+                Hdr::Native => "Native HDR10".into(),
                 Hdr::Rtx => "RTX Video HDR · SDR clips".into(),
                 Hdr::Off if self.hdr.request == Hdr::Off => return Ok(()),
                 Hdr::Off if !display.is_some_and(|(_, enabled)| enabled) => {
@@ -202,37 +311,29 @@ impl Video {
                     .context("NVIDIA TrueHDR driver or output format unsupported")?,
             );
         }
+        if self.hdr.active == Hdr::Native {
+            let back: ID3D11Texture2D = unsafe { chain.GetBuffer(0)? };
+            unsafe {
+                self.device
+                    .CreateShaderResourceView(&back, None, Some(&mut self.hdr.read_view))?;
+            }
+        }
         self.back_buffer = stage.target.clone();
         self.hdr.stage = Some(stage);
         self.hdr.target = Some(rtv);
         Ok(())
     }
-    pub(super) fn show_hdr(&mut self, viewport: D3D11_VIEWPORT) -> Result<()> {
-        if let Some(processor) = &self.hdr.processor {
-            if let Err(err) = processor.render() {
-                let size = self.size;
-                self.hdr.active = Hdr::Off;
-                unsafe {
-                    self.resize(size)?;
-                }
-                self.hdr.status = Some(format!("RTX Video HDR stopped · {err:#} · SDR preview"));
-                eprintln!("{}", self.hdr.status.as_ref().unwrap());
-                return Ok(());
-            }
-        } else if self.hdr.active == Hdr::Native
-            && let Some(f) = &self.frames
+    pub(super) fn finish_rtx_hdr(&mut self) -> Result<()> {
+        if let Some(processor) = &self.hdr.processor
+            && let Err(err) = processor.render()
         {
+            let size = self.size;
+            self.hdr.active = Hdr::Off;
             unsafe {
-                self.context
-                    .ClearRenderTargetView(self.hdr.target.as_ref().unwrap(), &[0., 0., 0., 1.]);
-                self.set_constants(f.mode, 6, self.last_upload.map_or(0, |(_, _, opts)| opts));
-                self.draw(
-                    &self.convert,
-                    &self.hdr.target,
-                    &[f.source[0].view.clone(), f.source[1].view.clone()],
-                    viewport,
-                );
+                self.resize(size)?;
             }
+            self.hdr.status = Some(format!("RTX Video HDR stopped · {err:#} · SDR preview"));
+            eprintln!("{}", self.hdr.status.as_ref().unwrap());
         }
         Ok(())
     }
