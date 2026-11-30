@@ -26,6 +26,7 @@ const APPLY: u16 = 111;
 const ADVANCED: u16 = 112;
 const WORDMARK: u16 = 113;
 const CENTER: u16 = 114;
+const DETAILS: u16 = 115;
 const TITLE_HEIGHT: i32 = 64;
 const ROW: i32 = 51;
 const FIELD: u16 = 1000;
@@ -167,6 +168,7 @@ fn fill_device_combo(combo: HWND, choices: Choices, value: &str) -> Vec<String> 
 }
 
 struct Row {
+    visible: bool,
     keys: Vec<String>,
     name: HWND,
     hint: HWND,
@@ -187,6 +189,9 @@ pub struct Panel {
     center: HWND,
     apply: HWND,
     advanced: HWND,
+    details: HWND,
+    show_details: bool,
+    applied: Settings,
     note: HWND,
     rows: Vec<Row>,
     profile_names: Vec<String>,
@@ -262,6 +267,7 @@ impl Panel {
                 let _ = SetWindowTheme(body, w!("DarkMode_Explorer"), PCWSTR::null());
                 let note = label(hwnd, "", true)?;
                 let advanced = button(hwnd, "Open JSON", ADVANCED)?;
+                let details = button(hwnd, "Advanced", DETAILS)?;
                 let apply = button(hwnd, "Apply & save", APPLY)?;
                 style(apply, 2);
                 let dpi = GetDpiForWindow(owner).max(96) as i32;
@@ -283,6 +289,9 @@ impl Panel {
                     center,
                     apply,
                     advanced,
+                    details,
+                    show_details: false,
+                    applied: s.clone(),
                     note,
                     rows: vec![],
                     profile_names: s.profiles.iter().map(|p| p.name.clone()).collect(),
@@ -684,6 +693,7 @@ impl Panel {
                     }
                 }
                 self.rows.push(Row {
+                    visible: true,
                     keys,
                     name,
                     hint,
@@ -694,10 +704,51 @@ impl Panel {
             self.refresh_tiers();
             self.refresh_fixed_controls();
             self.apply_fonts();
-            self.layout();
+            self.refresh_visibility();
         }
         Ok(())
     }
+    fn refresh_visibility(&mut self) {
+        let fields = PAGES[self.page];
+        let mut draft = self.applied.clone();
+        for (i, field) in fields.iter().enumerate() {
+            if self.values[self.page][i] != self.baseline[self.page][i]
+                && matches!(
+                    field.input,
+                    Input::Choices(_) | Input::Selector(_) | Input::Device(_)
+                )
+            {
+                let _ = (field.write)(&mut draft, &self.values[self.page][i]);
+            }
+        }
+        for (row, field) in self.rows.iter_mut().zip(fields) {
+            let visible = (self.show_details || !field.detail) && (field.applies)(&draft);
+            if row.visible != visible {
+                row.visible = visible;
+                for h in [row.name, row.hint]
+                    .into_iter()
+                    .chain(row.controls.iter().copied())
+                {
+                    unsafe {
+                        let _ = ShowWindow(h, if visible { SW_SHOWNA } else { SW_HIDE });
+                    }
+                }
+            }
+        }
+        unsafe {
+            let _ = ShowWindow(
+                self.advanced,
+                if self.show_details {
+                    SW_SHOWNA
+                } else {
+                    SW_HIDE
+                },
+            );
+        }
+        style(self.details, isize::from(self.show_details));
+        self.layout();
+    }
+
     fn refresh_fixed_controls(&self) {
         use super::fields::{FG_CADENCE, FG_MULTIPLIER, FG_OUTPUT};
         if self.page == 0 {
@@ -743,11 +794,13 @@ impl Panel {
         font(self.heading, self.fonts.heading);
         font(self.subtitle, self.fonts.small);
         font(self.note, self.fonts.small);
-        for &h in self
-            .tabs
-            .iter()
-            .chain([&self.center, &self.close, &self.advanced, &self.apply])
-        {
+        for &h in self.tabs.iter().chain([
+            &self.center,
+            &self.close,
+            &self.details,
+            &self.advanced,
+            &self.apply,
+        ]) {
             font(h, self.fonts.strong);
         }
         for row in &self.rows {
@@ -829,10 +882,13 @@ impl Panel {
         }
         self.body_height = (h - HEAD - FOOT).max(1);
         self.place(self.body, 1, HEAD, w - 2, self.body_height);
-        self.place(self.note, 20, h - 36, w - 258, 24);
+        let detail_left = if self.show_details { w - 333 } else { w - 232 };
+        self.place(self.note, 20, h - 36, detail_left - 30, 24);
+        self.place(self.details, detail_left, h - 43, 92, 31);
         self.place(self.advanced, w - 232, h - 43, 92, 31);
         self.place(self.apply, w - 132, h - 43, 112, 31);
-        self.limit = (self.rows.len() as i32 * ROW + 8 - self.body_height).max(0);
+        let count = self.rows.iter().filter(|row| row.visible).count() as i32;
+        self.limit = (count * ROW + 8 - self.body_height).max(0);
         self.scroll = self.scroll.clamp(0, self.limit);
         unsafe {
             SetScrollInfo(
@@ -842,7 +898,7 @@ impl Panel {
                     cbSize: size_of::<SCROLLINFO>() as u32,
                     fMask: SIF_PAGE | SIF_RANGE | SIF_POS,
                     nMin: 0,
-                    nMax: self.rows.len() as i32 * ROW + 7,
+                    nMax: count * ROW + 7,
                     nPage: self.body_height as u32,
                     nPos: self.scroll,
                     ..Default::default()
@@ -856,8 +912,14 @@ impl Panel {
         }
         let bw = area.right * 96 / self.dpi;
         let split = (bw * 47 / 100).max(225);
-        for (i, row) in self.rows.iter().enumerate() {
-            let top = 5 + i as i32 * ROW - self.scroll;
+        for (position, (i, row)) in self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.visible)
+            .enumerate()
+        {
+            let top = 5 + position as i32 * ROW - self.scroll;
             self.place(row.name, 20, top + 3, split - 30, 19);
             self.place(row.hint, 20, top + 23, split - 25, 18);
             let n = row.controls.len() as i32;
@@ -990,6 +1052,7 @@ impl Panel {
     }
 
     pub fn saved(&mut self, s: &Settings) -> Result<()> {
+        self.applied = s.clone();
         self.baseline = PAGES
             .iter()
             .map(|p| p.iter().map(|f| (f.read)(s)).collect())
@@ -1094,7 +1157,10 @@ impl Panel {
         }
     }
     fn reveal_row(&mut self, i: usize) {
-        let y = i as i32 * ROW;
+        if !self.rows.get(i).is_some_and(|r| r.visible) {
+            return;
+        }
+        let y = self.rows[..i].iter().filter(|r| r.visible).count() as i32 * ROW;
         if y < self.scroll {
             self.scroll_to(y)
         } else if y + ROW > self.scroll + self.body_height {
@@ -1163,7 +1229,12 @@ impl Panel {
                 } else if old_device != self.values[CAPTURE][0] {
                     self.refresh_mode_list();
                 }
+                self.refresh_visibility();
                 self.dirty();
+            }
+            Event::Click(DETAILS) => {
+                self.show_details = !self.show_details;
+                self.refresh_visibility();
             }
             Event::Click(CLOSE) => shared.commands.borrow_mut().push(Command::Settings),
             Event::Click(CENTER) => {
@@ -1190,10 +1261,15 @@ impl Panel {
                             continue;
                         }
                         if let Err(error) = (f.write)(&mut next, &self.values[p][i]) {
+                            if !(f.applies)(&next) {
+                                continue;
+                            }
+                            self.show_details |= f.detail;
                             if self.page != p {
                                 self.page = p;
                                 self.build_page()?;
                             }
+                            self.refresh_visibility();
                             self.reveal_row(i);
                             unsafe {
                                 let _ = SetFocus(self.rows[i].controls.last().copied());
@@ -1296,6 +1372,7 @@ impl Panel {
                         style(h, isize::from(j == index));
                     }
                     self.sync_mode_selection();
+                    self.refresh_visibility();
                     self.dirty();
                 }
             }
@@ -1623,15 +1700,90 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
 mod tests {
     use super::*;
     #[test]
+    fn filter_choices_keep_each_draft_and_only_show_relevant_controls() -> Result<()> {
+        let mut s = Settings {
+            scale: crate::config::Scale::Fsr1,
+            ..Settings::default()
+        };
+        let ui = Ui::create(&s, None)?;
+        let shared = &ui.shared;
+        let mut panel = Panel::new(ui.window, shared, &s)?;
+        panel.event(Event::Click(TAB + RTX as u16), &s, shared)?;
+        let sharpness = |p: &Panel| {
+            p.rows
+                .iter()
+                .zip(PAGES[RTX])
+                .filter(|(r, f)| r.visible && f.label == "Filter sharpness")
+                .map(|(r, _)| r.controls[1])
+                .collect::<Vec<_>>()
+        };
+        let selector = PAGES[RTX]
+            .iter()
+            .position(|f| f.label == "Upscaling filter")
+            .unwrap();
+        let pick = |p: &mut Panel, choice: usize| -> Result<()> {
+            unsafe {
+                SendMessageW(
+                    p.rows[selector].controls[0],
+                    CB_SETCURSEL,
+                    Some(WPARAM(choice)),
+                    None,
+                );
+            }
+            p.event(
+                Event::Selection(FIELD + selector as u16 * STRIDE, choice as isize),
+                &s,
+                shared,
+            )?;
+            Ok(())
+        };
+        assert_eq!(sharpness(&panel).len(), 1);
+        set_text(sharpness(&panel)[0], "23");
+        pick(&mut panel, 5)?;
+        assert_eq!(sharpness(&panel).len(), 1);
+        set_text(sharpness(&panel)[0], "76");
+        pick(&mut panel, 1)?;
+        assert!(sharpness(&panel).is_empty());
+        pick(&mut panel, 3)?;
+        assert_eq!(caption(sharpness(&panel)[0]), "23");
+        pick(&mut panel, 4)?;
+        set_text(sharpness(&panel)[0], "41");
+        let applied = panel.event(Event::Click(APPLY), &s, shared)?.unwrap();
+        assert_eq!(
+            (
+                applied.fsr_sharpness,
+                applied.fsr31_sharpness,
+                applied.nis_sharpness
+            ),
+            (23, 76, 41)
+        );
+        s = applied;
+        panel.saved(&s)?;
+        let advanced = |p: &Panel| {
+            p.rows
+                .iter()
+                .zip(PAGES[RTX])
+                .any(|(r, f)| r.visible && f.detail)
+        };
+        assert!(!advanced(&panel));
+        panel.event(Event::Click(DETAILS), &s, shared)?;
+        assert!(advanced(&panel));
+        Ok(())
+    }
+
+    #[test]
     fn sliders_and_profile_library_use_real_controls() -> Result<()> {
-        let mut s = Settings::default();
+        let mut s = Settings {
+            rtx: true,
+            ..Settings::default()
+        };
         let ui = Ui::create(&s, None)?;
         let shared = &ui.shared;
         let mut p = Panel::new(ui.window, shared, &s)?;
         p.event(Event::Click(TAB + RTX as u16), &s, shared)?;
         let index = PAGES[RTX]
             .iter()
-            .position(|f| f.label == "Strength")
+            .position(|f| f.label == "RTX strength")
             .unwrap();
         let (bar, edit) = (p.rows[index].controls[0], p.rows[index].controls[1]);
         unsafe {
@@ -1805,7 +1957,12 @@ mod tests {
 
     #[test]
     fn controls_fit_and_scroll_at_fractional_display_scales() -> Result<()> {
-        let settings = Settings::default();
+        let settings = Settings {
+            framegen: true,
+            rtx: true,
+            neural: true,
+            ..Settings::default()
+        };
         let shared = Shared::new(&settings);
         let _graphics = chrome::Graphics::start()?;
         unsafe {
@@ -1854,7 +2011,7 @@ mod tests {
                     let apply = bounds(panel.apply);
                     assert_eq!(apply.right - apply.left, panel.px(112));
                     assert!(apply.bottom <= area.bottom && apply.right <= area.right);
-                    for row in &panel.rows {
+                    for row in panel.rows.iter().filter(|row| row.visible) {
                         let mut previous = bounds(row.name).right;
                         for &control in &row.controls {
                             let r = bounds(control);
@@ -1862,12 +2019,13 @@ mod tests {
                             previous = r.right;
                         }
                     }
-                    panel.reveal_row(panel.rows.len() - 1);
+                    let last_visible = panel.rows.iter().rposition(|r| r.visible).unwrap();
+                    panel.reveal_row(last_visible);
                     let scroll = panel.scroll;
                     panel.saved(&settings)?;
                     assert_eq!(panel.scroll, scroll);
                     let body = bounds(panel.body);
-                    let last = bounds(panel.rows.last().unwrap().controls[0]);
+                    let last = bounds(panel.rows[last_visible].controls[0]);
                     assert!(last.bottom <= body.bottom && last.top >= body.top);
                     if page != RTX {
                         continue;
@@ -1875,6 +2033,7 @@ mod tests {
                     let visible: Vec<_> = panel
                         .rows
                         .iter()
+                        .filter(|row| row.visible)
                         .flat_map(|row| row.controls.iter().copied())
                         .filter(|&hwnd| {
                             let r = bounds(hwnd);
@@ -1904,7 +2063,7 @@ mod tests {
                         None,
                         RDW_UPDATENOW | RDW_ALLCHILDREN,
                     );
-                    for (i, row) in panel.rows.iter().enumerate() {
+                    for (i, row) in panel.rows.iter().enumerate().filter(|(_, row)| row.visible) {
                         for &hwnd in &row.controls {
                             let face = match PAGES[RTX][i].input {
                                 Input::Reading(_) => BLACK,

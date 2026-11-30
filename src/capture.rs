@@ -19,6 +19,8 @@ use crate::{
     platform::{Com, Event},
 };
 
+mod hd60x;
+
 const VIDEO_STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
 pub struct Foundation;
@@ -406,7 +408,7 @@ impl Source {
             (
                 mode.width.abs_diff(settings.width) + mode.height.abs_diff(settings.height),
                 ((mode.fps() - settings.fps).abs() * 1_000_000.).round() as u64,
-                settings.hdr != crate::config::Hdr::Off && mode.format != Format::P010,
+                settings.hdr == crate::config::Hdr::Native && mode.format != Format::P010,
                 mode.format.priority(),
             )
         });
@@ -468,6 +470,7 @@ impl Source {
             // An explicit native-HDR request also handles capture drivers which omit PQ tags.
             if output.format == Format::P010
                 && hdr == crate::config::Hdr::Native
+                && !hd60x::Signal::matches(&self.device_id)
                 && output_type.GetUINT32(&MF_MT_TRANSFER_FUNCTION).unwrap_or(0) == 0
             {
                 output.hdr10 = true;
@@ -482,6 +485,10 @@ impl Source {
                         "PQ assumed by Native HDR setting"
                     } else if output.hdr10 {
                         "PQ signaled by capture driver"
+                    } else if hdr == crate::config::Hdr::Native
+                        && hd60x::Signal::matches(&self.device_id)
+                    {
+                        "Checking HD60 X HDMI signal"
                     } else {
                         "SDR interpretation"
                     }
@@ -770,9 +777,45 @@ pub struct Inbox {
     update: Mutex<Option<Update>>,
 }
 
+// The viewer owns this handle. Joining on every return path also restores the card's HDR setting.
+pub struct Session(Arc<Inbox>);
+impl std::ops::Deref for Session {
+    type Target = Inbox;
+    fn deref(&self) -> &Inbox {
+        &self.0
+    }
+}
+impl Session {
+    pub fn reopen(&mut self, settings: Settings, pattern: Option<Pattern>) -> Result<()> {
+        self.0 = Inbox::replace(settings, pattern, Some(self.0.clone()))?;
+        Ok(())
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.0.shutdown();
+    }
+}
 impl Inbox {
-    pub fn start(settings: Settings, pattern: Option<Pattern>) -> Result<Arc<Self>> {
-        Self::replace(settings, pattern, None)
+    pub fn start(settings: Settings, pattern: Option<Pattern>) -> Result<Session> {
+        Ok(Session(Self::replace(settings, pattern, None)?))
+    }
+    fn shutdown(&self) {
+        self.stop.store(true, Ordering::Release);
+        drop(self.take());
+        if let Some(handle) = self.worker.lock().unwrap().take() {
+            let deadline = Instant::now() + Duration::from_millis(350);
+            while !handle.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if !handle.is_finished()
+                && let Some(source) = self.active.lock().unwrap().take()
+            {
+                let _ = unsafe { source.0.Shutdown() };
+            }
+            let _ = handle.join();
+        }
+        drop(self.take());
     }
     pub fn replace(
         settings: Settings,
@@ -795,24 +838,8 @@ impl Inbox {
             .name("hdmi-capture".into())
             .spawn(move || {
                 if let Some(old) = previous {
-                    old.stop.store(true, Ordering::Release);
                     let _com = Com::init().ok();
-                    drop(old.take());
-                    let handle = old.worker.lock().unwrap().take();
-                    if let Some(handle) = handle {
-                        let deadline = Instant::now() + Duration::from_millis(350);
-                        while !handle.is_finished() && Instant::now() < deadline {
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                        if !handle.is_finished() {
-                            let source = old.active.lock().unwrap().take();
-                            if let Some(source) = source {
-                                let _ = unsafe { source.0.Shutdown() };
-                            }
-                        }
-                        let _ = handle.join();
-                    }
-                    drop(old.take());
+                    old.shutdown();
                     eprintln!("Previous capture worker released");
                 }
                 if worker.stop.load(Ordering::Acquire) {
@@ -913,15 +940,37 @@ impl Inbox {
             request: settings.device.clone(),
             modes: Source::listed_modes(&types),
         }));
-        let (native, mode) = source.select(settings, types)?;
+        let (native, negotiated) = source.select(settings, types)?;
+        let signal = if settings.hdr == crate::config::Hdr::Native
+            && negotiated.format == Format::P010
+            && hd60x::Signal::matches(&source.device_id)
+        {
+            Some(hd60x::Signal::start(&source.device_id)?)
+        } else {
+            None
+        };
+        let current_mode = || Mode {
+            hdr10: signal
+                .as_ref()
+                .map_or(negotiated.hdr10, |s| s.pq.load(Ordering::Acquire)),
+            ..negotiated
+        };
+        let mut mode = current_mode();
         self.post(Update::Ready(source.name.clone(), native, mode));
         let mut sequence = 0;
         let mut previous = None;
         while !self.stop.load(Ordering::Relaxed) {
-            if let Some(frame) = source
-                .read(mode, &mut sequence)
+            if let Some(mut frame) = source
+                .read(negotiated, &mut sequence)
                 .context("Reading HDMI frames")?
             {
+                let actual = current_mode();
+                if mode != actual {
+                    mode = actual;
+                    previous = None;
+                    self.post(Update::Ready(source.name.clone(), native, mode));
+                }
+                frame.mode = mode;
                 self.deliver(frame, &mut previous);
             }
         }

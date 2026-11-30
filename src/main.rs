@@ -394,7 +394,10 @@ impl Playback {
         }
         let mut status = match &self.generation {
             Generation::Nvidia(vfg) if vfg.quality != settings.quality => {
-                format!("VFG {:?} · auto from {:?}", vfg.quality, settings.quality)
+                format!(
+                    "VFG using {:?} to keep FPS · {:?} selected",
+                    vfg.quality, settings.quality
+                )
             }
             Generation::Nvidia(vfg) => format!("NVIDIA VFG {:?}", vfg.quality),
             _ => self.generation.label().to_owned(),
@@ -1852,7 +1855,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                                     .get(i)
                                     .is_some_and(|p| p.matches_inputs(&next))
                             }));
-                    inbox = Inbox::replace(next.clone(), pattern, Some(inbox.clone()))?;
+                    inbox.reopen(next.clone(), pattern)?;
                     playback.generation = Generation::Off;
                     playback.mode = None;
                     playback.configure_neural(&next);

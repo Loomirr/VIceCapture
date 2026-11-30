@@ -13,7 +13,7 @@ First launch
      pointer to the bottom edge for controls. Press O for input and output FPS.
 
 Picture and motion
-  Display > Preview filter offers FSR 1, NVIDIA Image Scaling and experimental
+  Picture > Upscaling filter offers FSR 1, NVIDIA Image Scaling and experimental
   AMD FSR 3.1.6. Each has a sharpness slider and a number box. Hold C for a
   split comparison. HDMI motion and depth guidance are approximations.
   In Frame gen, Auto can use the built-in GPU optical-flow engine. AMD FSR
@@ -28,7 +28,7 @@ Picture and motion
 
 Gameplay tools
   F10 > Picture has Smart upscale strength and SDR color looks. Set the
-  preview filter to Linear for adaptive edge scaling when enlarging a frame.
+  upscaling filter to Linear for adaptive edge scaling when enlarging a frame.
   Picture > Sky and fog debanding smooths shallow steps in gradients. Drag
   its strength slider or type 0-100. Zero turns it off. Enhanced replay
   includes debanding in clips.
@@ -50,7 +50,7 @@ Gameplay tools
   compare divider stay out of clips. MP4 export uses H.264 and, when HDMI
   audio is available, AAC. At 720p30 allow about 40 MiB of RAM per second of
   moving picture. An open review or export can hold another clip in memory.
-  For longer clips on NVIDIA, enable Instant replay and choose NVENC replay >
+  For longer clips on NVIDIA, choose Display > Instant replay >
   1080p60 or 1080p90. Select Enhanced to save generated frames. Set its rewind history (5-120 seconds), time before F4 (0-120)
   and time after F4 (0-60). The encoder runs while you play. F9 uses small
   thumbnails to scrub. Saved videos and stills retain recording resolution.
@@ -67,11 +67,16 @@ Gameplay tools
   Display > Night audio controls quiet-sound gain and peak compression.
   Zero disables it. Clips retain the original game mix and ignore local mute.
 
+Picture settings
+  Choose Picture > Upscaling filter. FSR and NIS each remember their sharpness.
+  Advanced reveals additional settings for the options you have selected.
+
 HDR preview
   Enable Windows HDR on the monitor showing VIce. Picture > HDR preview >
   Native HDR displays the original 10-bit frames. On an HD60 X choose USB
   capture 1080p60 P010. A 1440p monitor can display the upscaled result.
-  Native HDR treats untagged P010 as PQ when you explicitly choose it.
+  VIce checks the HD60 X HDMI signal and temporarily disables the card's SDR
+  tone mapping for native HDR. Closing the input restores its previous setting.
   RTX Video HDR converts SDR using a supported NVIDIA driver. Screenshots
   and clips are SDR. Check the Picture status to confirm the active path.
 

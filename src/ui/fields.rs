@@ -48,14 +48,28 @@ pub enum Input {
 pub struct Field {
     pub label: &'static str,
     pub hint: &'static str,
+    pub applies: fn(&Settings) -> bool,
+    pub detail: bool,
     pub input: Input,
     pub read: fn(&Settings) -> String,
     pub write: fn(&mut Settings, &str) -> Result<()>,
+}
+impl Field {
+    const fn when(mut self, condition: fn(&Settings) -> bool) -> Self {
+        self.applies = condition;
+        self
+    }
+    const fn advanced(mut self) -> Self {
+        self.detail = true;
+        self
+    }
 }
 macro_rules! choices {
     ($name:literal, $hint:literal, $field:ident, [$($label:literal => $value:expr),+]) => {
         Field {
             label: $name,
+            applies: |_| true,
+            detail: false,
             hint: $hint,
             input: Input::Choices(&[$($label),+]),
             read: |settings| {
@@ -85,6 +99,8 @@ macro_rules! number {
     ($name:literal,$hint:literal,$field:ident,$valid:expr,$message:literal) => {
         Field {
             label: $name,
+            applies: |_| true,
+            detail: false,
             hint: $hint,
             input: Input::Number,
             read: |s| s.$field.to_string(),
@@ -98,8 +114,8 @@ macro_rules! number {
     };
 }
 pub const RTX: usize = 1;
-pub const FAMILY: usize = 1;
-pub const TIER: usize = 2;
+pub const FAMILY: usize = 6;
+pub const TIER: usize = 7;
 const MODELS: [[Option<RtxMode>; 4]; 5] = {
     use RtxMode::*;
     [
@@ -147,6 +163,8 @@ pub fn available_tier(f: usize, q: usize) -> usize {
 const fn action(label: &'static str, hint: &'static str, input: Input) -> Field {
     Field {
         label,
+        applies: |_| true,
+        detail: false,
         hint,
         input,
         read: |_| String::new(),
@@ -157,6 +175,8 @@ macro_rules! slider {
     ($name:literal, $hint:literal, $field:ident, $min:literal, $max:literal) => {
         Field {
             label: $name,
+            applies: |_| true,
+            detail: false,
             hint: $hint,
             input: Input::Slider($min, $max),
             read: |s| s.$field.to_string(),
@@ -189,59 +209,87 @@ pub const PAGES: [&[Field]; 8] = [
             framegen
         ),
         dropdown(choices!(
-            "Engine", "Experimental engines support up to 2×.", engine,
+            "Frame generation model", "NvOFFRUC, DLSS, FSR and XeSS generate up to 2×.", engine,
             ["Auto" => Engine::Auto, "NVIDIA VFG" => Engine::Nvidia, "GPU optical flow" => Engine::OpticalFlow, "NVIDIA NvOFFRUC (2×)" => Engine::Nvoffruc,
              "NVIDIA DLSS FG (experimental)" => Engine::Dlss, "AMD FSR 3.1 FG (experimental)" => Engine::Fsr31,
              "Intel XeSS-FG (experimental)" => Engine::Xess]
-        )),
+        )).when(|s| s.framegen),
         choices!(
             "Output mode", "Target FPS follows distinct incoming frames.", target_fps,
             ["Fixed" => FrameTarget::Fixed, "60 FPS" => FrameTarget::Fps60, "90 FPS" => FrameTarget::Fps90, "120 FPS" => FrameTarget::Fps120]
-        ),
+        ).when(|s| s.framegen && !s.engine.experimental()),
         choices!(
-            "Fixed multiplier", "Frames per source image in Fixed mode.", fg_multiplier,
+            "Frames per game frame", "Frames per source image in Fixed mode.", fg_multiplier,
             ["2×" => 2, "3×" => 3, "4×" => 4, "5×" => 5, "6×" => 6, "7×" => 7, "8×" => 8]
-        ),
+        ).when(|s| s.framegen && s.target_fps == FrameTarget::Fixed && !s.engine.experimental()),
         choices!(
             "Generation quality", "Higher settings use more GPU time.", quality,
             ["Low" => Quality::Low, "Medium" => Quality::Medium, "High" => Quality::High]
-        ),
+        ).when(|s| s.framegen && s.engine != Engine::Nvoffruc),
         choices!(
-            "Source cadence", "Fixed mode only. Targets always detect repeats.", cadence,
+            "Source cadence", "Detect repeats for 30 FPS games on a 60 Hz feed.", cadence,
             ["Native" => Cadence::Native, "Detect repeats" => Cadence::Deduplicate]
-        ),
+        ).when(|s| s.framegen && s.target_fps == FrameTarget::Fixed).advanced(),
         number!(
             "Duplicate threshold",
             "Luma difference · 0–8",
             duplicate_threshold,
             |v| (0.0..=8.0).contains(&v),
             "Enter a threshold from 0 to 8"
-        ),
+        ).when(|s| s.framegen && (s.target_fps != FrameTarget::Fixed || s.cadence == Cadence::Deduplicate)).advanced(),
         slider!(
             "Inference budget",
             "Percent of each generated frame slot.",
             fg_budget_percent,
             25,
             100
-        ),
+        ).when(|s| s.framegen).advanced(),
         toggle!(
             "Scene-cut detection",
             "Reset interpolation across abrupt cuts.",
             fg_scene_detection
-        ),
+        ).when(|s| s.framegen).advanced(),
         choices!(
-            "VFG rate priority", "Frame rate can enhance before VFG and lower VFG quality.", vfg_rate_priority,
+            "Prioritize", "Frame rate lets VIce lower quality to keep up.", vfg_rate_priority,
             ["Frame rate" => true, "Keep quality" => false]
-        ),
+        ).when(|s| s.framegen && matches!(s.engine, Engine::Auto | Engine::Nvidia)),
     ],
     &[
+        choices!("HDR preview","Native uses console HDR. RTX turns SDR into HDR.",hdr,["Off"=>crate::config::Hdr::Off,"Native HDR"=>crate::config::Hdr::Native,"RTX Video HDR"=>crate::config::Hdr::Rtx]),
+        dropdown(choices!(
+            "Upscaling filter", "Choose how the picture scales to your window.", scale,
+            ["Nearest" => Scale::Nearest, "Linear" => Scale::Linear, "Sharp" => Scale::Sharp, "AMD FSR 1" => Scale::Fsr1, "NVIDIA Image Scaling (NIS)" => Scale::Nis, "AMD FSR 3.1.6 (experimental)" => Scale::Fsr31]
+        )),
+        slider!(
+            "Filter sharpness",
+            "Sharpen the upscaled image · 0 turns sharpening off.",
+            fsr_sharpness,
+            0,
+            100
+        ).when(|s| s.scale == Scale::Fsr1),
+        slider!(
+            "Filter sharpness",
+            "Edge sharpening for NVIDIA Image Scaling.",
+            nis_sharpness,
+            0,
+            100
+        ).when(|s| s.scale == Scale::Nis),
+        slider!(
+            "Filter sharpness",
+            "Sharpen the temporal output · 0 turns sharpening off.",
+            fsr31_sharpness,
+            0,
+            100
+        ).when(|s| s.scale == Scale::Fsr31),
         toggle!(
             "RTX Video Super Resolution",
             "Enhance video with the selected RTX model.",
             rtx
         ),
         Field {
-            label: "Model family",
+            label: "RTX model",
+            applies: |_| true,
+            detail: false,
             hint: "Game uses the high-bitrate model.",
             input: Input::Choices(&["Upscale", "Game", "Stream", "Denoise", "Deblur"]),
             read: |s| model_indices(s.rtx_mode).0.to_string(),
@@ -251,9 +299,11 @@ pub const PAGES: [&[Field]; 8] = [
                 s.rtx_mode = model(family, available_tier(family, tier))?;
                 Ok(())
             },
-        },
+        }.when(|s| s.rtx),
         Field {
-            label: "Model quality",
+            label: "RTX quality",
+            applies: |_| true,
+            detail: false,
             hint: "Available levels depend on the family.",
             input: Input::Choices(&["Low", "Medium", "High", "Ultra"]),
             read: |s| model_indices(s.rtx_mode).1.to_string(),
@@ -261,53 +311,52 @@ pub const PAGES: [&[Field]; 8] = [
                 s.rtx_mode = model(model_indices(s.rtx_mode).0, v.parse()?)?;
                 Ok(())
             },
-        },
+        }.when(|s| s.rtx),
         slider!(
-            "Strength",
+            "RTX strength",
             "Effect intensity · 0–100%",
             rtx_strength,
             0,
             100
-        ),
+        ).when(|s| s.rtx),
         number!(
             "Output height",
             "0 follows the monitor. Denoise and Deblur use capture size.",
             rtx_height,
             |v: u32| v == 0 || (360..=4320).contains(&v) && v.is_multiple_of(2),
             "Enter 0 or an even height from 360 to 4320"
-        ),
+        ).when(|s| s.rtx && model_indices(s.rtx_mode).0 < 3).advanced(),
         action(
             "RTX latency test",
             "Uses applied settings · 5 seconds per pass",
             Input::Benchmark,
-        ),
-        action("RTX off", "Original receipt to Present", Input::Reading(1)),
-        action("RTX on", "Original receipt to Present", Input::Reading(2)),
+        ).advanced(),
+        action("RTX off", "Capture to presentation · 95th percentile", Input::Reading(1)).advanced(),
+        action("RTX on", "Capture to presentation · 95th percentile", Input::Reading(2)).advanced(),
         toggle!(
             "DLSS 5 neural rendering",
             "Experimental SDR effect before frame gen.",
             neural
         ),
         choices!("DLSS 5 working size", "Higher resolutions use more GPU time.", neural_height,
-            ["Up to 720p" => 720, "Up to 1080p" => 1080]),
+            ["Up to 720p" => 720, "Up to 1080p" => 1080]).when(|s| s.neural),
         slider!(
             "DLSS 5 blend",
             "Amount of the enhanced picture · 0–100%",
             neural_strength,
             0,
             100
-        ),
+        ).when(|s| s.neural),
         action(
             "NVIDIA runtimes",
             "Look for installed NVIDIA effects.",
             Input::ScanNvidia,
-        ),
+        ).advanced(),
         action(
             "DLSS 5 setup",
             "NVIDIA RTX Remix download · 531 MiB",
             Input::SetupNeural,
         ),
-        choices!("HDR preview","Native uses original PQ capture frames. RTX converts SDR on an HDR display.",hdr,["Off"=>crate::config::Hdr::Off,"Native HDR"=>crate::config::Hdr::Native,"RTX Video HDR"=>crate::config::Hdr::Rtx]),
         slider!(
             "Smart upscale strength",
             "Adapts to soft edges. Zero disables it.",
@@ -329,26 +378,28 @@ pub const PAGES: [&[Field]; 8] = [
             sharpen_strength,
             0,
             100
-        ),
+        ).when(|s| s.sharpen != Sharpen::Off),
         slider!(
             "Luma radius",
             "Unsharp sampling radius in output pixels.",
             sharpen_radius,
             1,
             4
-        ),
+        ).when(|s| s.sharpen == Sharpen::Luma).advanced(),
         slider!(
             "Luma threshold",
             "Ignore small luma differences. Higher preserves more grain.",
             sharpen_threshold,
             0,
             100
-        ),
+        ).when(|s| s.sharpen == Sharpen::Luma).advanced(),
         dropdown(
             choices!("Color look", "SDR color grade saved with the game profile.", color_look, ["Original" => Look::Original, "Warm film" => Look::Warm, "Cool night" => Look::Cool, "Custom .cube" => Look::Cube]),
         ),
         Field {
             label: "Custom LUT file",
+            applies: |_| true,
+            detail: false,
             hint: "Paste the full path to a 3D .cube file.",
             input: Input::Text,
             read: |s| s.cube_path.clone(),
@@ -360,14 +411,14 @@ pub const PAGES: [&[Field]; 8] = [
                 s.cube_path = path.to_owned();
                 Ok(())
             },
-        },
+        }.when(|s| s.color_look == Look::Cube),
         slider!(
             "Color look strength",
             "Blend original and graded color.",
             color_strength,
             0,
             100
-        ),
+        ).when(|s| s.color_look != Look::Original),
         toggle!(
             "Subtitle protection",
             "Ctrl + Alt + drag to set the text area. F7 pauses protection.",
@@ -380,35 +431,10 @@ pub const PAGES: [&[Field]; 8] = [
         ),
     ],
     &[
-        dropdown(choices!(
-            "Preview filter", "Resample the final image for the window.", scale,
-            ["Nearest" => Scale::Nearest, "Linear" => Scale::Linear, "Sharp" => Scale::Sharp, "AMD FSR 1" => Scale::Fsr1, "NVIDIA Image Scaling (NIS)" => Scale::Nis, "AMD FSR 3.1.6 (experimental)" => Scale::Fsr31]
-        )),
-        slider!(
-            "FSR 1 sharpness",
-            "Sharpen the upscaled image · 0 turns sharpening off.",
-            fsr_sharpness,
-            0,
-            100
-        ),
-        slider!(
-            "NIS sharpness",
-            "Edge sharpening for NVIDIA Image Scaling.",
-            nis_sharpness,
-            0,
-            100
-        ),
         toggle!(
             "Vertical sync",
             "Sync presentation to the display refresh.",
             vsync
-        ),
-        slider!(
-            "FSR 3.1.6 sharpness",
-            "Sharpen the temporal output · 0 turns sharpening off.",
-            fsr31_sharpness,
-            0,
-            100
         ),
         slider!("HDMI volume", "Playback volume · 0–100%", volume, 0, 100),
         number!(
@@ -429,14 +455,14 @@ pub const PAGES: [&[Field]; 8] = [
             window_width,
             |v| (640..=8192).contains(&v),
             "Enter a width from 640 to 8192"
-        ),
+        ).advanced(),
         number!(
             "Launch window height",
             "Initial window height in pixels.",
             window_height,
             |v| (360..=4320).contains(&v),
             "Enter a height from 360 to 4320"
-        ),
+        ).advanced(),
         choices!("Windowed framing", "Fill crops the edges. Fit keeps the whole game HUD.", window_fill,
             ["Fit whole frame" => false, "Fill window" => true]),
         toggle!(
@@ -451,67 +477,76 @@ pub const PAGES: [&[Field]; 8] = [
             0,
             100
         ),
-        choices!("Instant replay", "F9 opens rewind. F4 saves a clip around the keypress.", replay_seconds,["Off" => 0, "5 seconds" => 5, "10 seconds" => 10]),
-        choices!("Replay quality","Resolution limit and saved video frame rate.",replay_hd,["360p15"=>false,"720p30"=>true]),
         Field {
-            label: "NVENC replay",
-            hint: "Hardware recording. Choose Enhanced to include generated frames.",
-            input: Input::Choices(&["Off", "1080p60", "1080p90"]),
-            read: |s| {
-                if !s.replay_nvenc {
-                    "0"
-                } else if s.nvenc_fps == 90 {
-                    "2"
-                } else {
-                    "1"
-                }
-                .into()
-            },
+            label: "Instant replay",
+            hint: "F4 saves a clip. F9 opens the rewind editor.",
+            applies: |_| true,
+            detail: false,
+            input: Input::Selector(&["Off", "360p · 15 FPS", "720p · 30 FPS", "1080p · 60 FPS (NVENC)", "1080p · 90 FPS (NVENC)"]),
+            read: |s| (if s.replay_seconds == 0 { 0 } else if s.replay_nvenc {
+                if s.nvenc_fps == 90 { 4 } else { 3 }
+            } else if s.replay_hd { 2 } else { 1 }).to_string(),
             write: |s, v| {
-                anyhow::ensure!(matches!(v, "0" | "1" | "2"), "Unknown recording mode");
-                s.replay_nvenc = v != "0";
-                s.nvenc_fps = if v == "2" { 90 } else { 60 };
+                let quality: usize = v.parse()?;
+                ensure!(quality <= 4, "Choose a recording format");
+                if quality == 0 { s.replay_seconds = 0; } else {
+                    s.replay_seconds = s.replay_seconds.max(5);
+                    s.replay_nvenc = quality >= 3;
+                    if s.replay_nvenc { s.nvenc_fps = if quality == 4 { 90 } else { 60 }; }
+                    else { s.replay_hd = quality == 2; }
+                }
                 Ok(())
             },
         },
+        Field {
+            label: "Rewind history",
+            hint: "How far back you can go with F9.",
+            applies: |s| s.replay_seconds > 0 && !s.replay_nvenc,
+            detail: false,
+            input: Input::Choices(&["5 seconds", "10 seconds"]),
+            read: |s| usize::from(s.replay_seconds == 10).to_string(),
+            write: |s,v| { if s.replay_seconds == 0 || s.replay_nvenc { return Ok(()); } s.replay_seconds = match v { "0" => 5, "1" => 10, _ => anyhow::bail!("Choose a rewind duration") }; Ok(()) },
+        },
         number!(
-            "NVENC rewind",
+            "Rewind history",
             "Seconds available in F9 (5–120).",
             nvenc_history,
             |v| (5..=120).contains(&v),
             "Enter 5 to 120 seconds"
-        ),
+        ).when(|s| s.replay_seconds > 0 && s.replay_nvenc),
         number!(
-            "NVENC before F4",
+            "Before F4",
             "Seconds before the highlight (0–120).",
             nvenc_before,
             |v| v <= 120,
             "Enter 0 to 120 seconds"
-        ),
+        ).when(|s| s.replay_seconds > 0 && s.replay_nvenc),
         number!(
-            "NVENC after F4",
+            "After F4",
             "Seconds after the highlight (0–60).",
             nvenc_after,
             |v| v <= 60,
             "Enter 0 to 60 seconds"
-        ),
-        choices!("Clip picture","Enhanced samples the processed picture, including frame gen.",replay_effects,["Clean capture"=>false,"Enhanced"=>true]),
+        ).when(|s| s.replay_seconds > 0 && s.replay_nvenc),
+        choices!("Clip picture","Enhanced samples the processed picture, including frame gen.",replay_effects,["Clean capture"=>false,"Enhanced"=>true]).when(|s| s.replay_seconds > 0),
         number!(
             "Before F4",
             "Seconds before the clip key · 0–15.",
             clip_before,
             |v| v <= 15,
             "Enter 0 to 15 seconds"
-        ),
+        ).when(|s| s.replay_seconds > 0 && !s.replay_nvenc),
         number!(
             "After F4",
             "Seconds to keep playing after the clip key · 0–10.",
             clip_after,
             |v| v <= 10,
             "Enter 0 to 10 seconds"
-        ),
+        ).when(|s| s.replay_seconds > 0 && !s.replay_nvenc),
         Field {
             label: "Save folder",
+            applies: |_| true,
+            detail: false,
             hint: "Screenshots and clips. Leave blank for Videos / VIce Capture.",
             input: Input::Text,
             read: |s| s.media_folder.clone(),
@@ -524,7 +559,7 @@ pub const PAGES: [&[Field]; 8] = [
                 s.media_folder = folder.to_owned();
                 Ok(())
             },
-        },
+        }.advanced(),
     ],
     &[
         choices!(
@@ -534,14 +569,14 @@ pub const PAGES: [&[Field]; 8] = [
         choices!(
             "Toolbar edge", "Reveal the controls near this edge.", overlay_position,
             ["Bottom" => BarPosition::Bottom, "Top" => BarPosition::Top]
-        ),
+        ).when(|s| s.overlay != Overlay::Hidden),
         number!(
             "Hide delay",
             "Time after the pointer leaves · milliseconds",
             overlay_timeout_ms,
             |v| (250..=10000).contains(&v),
             "Enter a delay from 250 to 10000 ms"
-        ),
+        ).when(|s| s.overlay == Overlay::Auto),
         toggle!(
             "Keyboard shortcuts",
             "Show shortcuts beside the windowed controls.",
@@ -564,47 +599,49 @@ pub const PAGES: [&[Field]; 8] = [
         dropdown(choices!(
             "HUD position", "Drag the overlay to place it anywhere.", stats_corner,
             ["Top left" => Corner::TopLeft, "Top right" => Corner::TopRight, "Bottom left" => Corner::BottomLeft, "Bottom right" => Corner::BottomRight, "Custom" => Corner::Custom]
-        )),
+        )).when(|s| s.stats),
         toggle!(
             "Frame timing",
             "Capture, estimated game FPS and output rates.",
             hud_timing
-        ),
-        toggle!("CPU usage", "Total processor utilization.", hud_cpu),
+        ).when(|s| s.stats),
+        toggle!("CPU usage", "Total processor utilization.", hud_cpu).when(|s| s.stats),
         toggle!(
             "Memory usage",
             "Physical RAM in use and app working set.",
             hud_memory
-        ),
+        ).when(|s| s.stats),
         toggle!(
             "GPU usage and VRAM",
             "Busiest GPU engine and dedicated memory.",
             hud_gpu
-        ),
+        ).when(|s| s.stats),
         slider!(
             "HUD size",
             "Drag an edge or corner · 75–150%",
             hud_scale_percent,
             75,
             150
-        ),
+        ).when(|s| s.stats),
         choices!("Windowed performance", "Fullscreen uses your floating HUD position.", hud_docked,
-            ["Floating HUD" => false, "Right dock" => true]),
+            ["Floating HUD" => false, "Right dock" => true]).when(|s| s.stats),
         toggle!(
             "Frame pacing graph",
             "App present intervals and skipped FG slots.",
             hud_pacing
-        ),
+        ).when(|s| s.stats),
         toggle!(
             "Compact HUD",
             "Output FPS and latency. Hold F6 for full details.",
             hud_compact
-        ),
+        ).when(|s| s.stats),
     ],
     &[
         Field {
             label: "Video input",
-            hint: "Windows Media Foundation capture device.",
+            applies: |_| true,
+            detail: false,
+            hint: "Choose your capture card.",
             input: Input::Device(super::devices::Kind::Video),
             read: |s| s.device.clone(),
             write: |s, v| {
@@ -619,6 +656,8 @@ pub const PAGES: [&[Field]; 8] = [
         ),
         Field {
             label: "Audio input",
+            applies: |_| true,
+            detail: false,
             hint: "Choose the card’s audio endpoint or turn it off.",
             input: Input::Device(super::devices::Kind::Input),
             read: |s| s.audio_input.clone(),
@@ -629,6 +668,8 @@ pub const PAGES: [&[Field]; 8] = [
         },
         Field {
             label: "Playback device",
+            applies: |_| true,
+            detail: false,
             hint: "Where HDMI audio should play.",
             input: Input::Device(super::devices::Kind::Output),
             read: |s| s.audio_output.clone().unwrap_or_default(),
@@ -648,23 +689,25 @@ pub const PAGES: [&[Field]; 8] = [
             width,
             |v: u32| (16..=8192).contains(&v) && v.is_multiple_of(2),
             "Enter an even width from 16 to 8192"
-        ),
+        ).advanced(),
         number!(
             "Capture height",
             "Even pixels · 16–4320",
             height,
             |v: u32| (16..=4320).contains(&v) && v.is_multiple_of(2),
             "Enter an even height from 16 to 4320"
-        ),
+        ).advanced(),
         number!(
             "Capture rate",
             "Frames per second · fractional rates supported",
             fps,
             |v| (1.0..=240.0).contains(&v),
             "Enter a rate from 1 to 240"
-        ),
+        ).advanced(),
         Field {
             label: "Pixel format",
+            applies: |_| true,
+            detail: false,
             hint: "Auto picks a supported input format.",
             input: Input::Choices(&["Auto", "NV12", "YUY2", "UYVY", "RGB32", "MJPG", "P010"]),
             read: |s| {
@@ -681,7 +724,7 @@ pub const PAGES: [&[Field]; 8] = [
                 s.pixel_format = (!format.is_empty()).then(|| (*format).to_owned());
                 Ok(())
             },
-        },
+        }.advanced(),
         toggle!(
             "Reconnect automatically",
             "Retry the selected video and audio devices after signal loss.",
@@ -698,9 +741,11 @@ pub const PAGES: [&[Field]; 8] = [
             game_record_level,
             0,
             100
-        ),
+        ).when(|s| s.record_game_audio && s.audio_input != "off"),
         Field {
             label: "Mic input",
+            applies: |_| true,
+            detail: false,
             hint: "Optional PC input recorded as its own AAC track. Mic monitoring is off.",
             input: Input::Device(super::devices::Kind::Input),
             read: |s| s.mic_input.clone(),
@@ -715,7 +760,7 @@ pub const PAGES: [&[Field]; 8] = [
             mic_volume,
             0,
             100
-        ),
+        ).when(|s| s.mic_input != "off"),
     ],
     &[
         action(
@@ -767,7 +812,7 @@ pub const PAGES: [&[Field]; 8] = [
             compare_rtx
         ),
         toggle!(
-            "Preview filter",
+            "Upscaling filter",
             "Include your selected filter and its sharpening.",
             compare_filter
         ),
@@ -812,6 +857,7 @@ mod tests {
             (1, "Subtitle protection", "1"),
             (2, "Night audio", "42"),
             (2, "Instant replay", "2"),
+            (2, "Rewind history", "1"),
         ] {
             let field = PAGES[page].iter().find(|f| f.label == name).unwrap();
             (field.write)(&mut s, value)?;
@@ -880,10 +926,16 @@ mod tests {
         let mut settings: Settings =
             serde_json::from_str(r#"{"scale":"fsr1","fsr_sharpness":31}"#)?;
         assert_eq!(settings.nis_sharpness, 50);
-        let selector = &PAGES[2][0];
-        let strength = PAGES[2]
+        let selector = &PAGES[RTX][1];
+        let strength = PAGES[RTX]
             .iter()
-            .find(|f| f.label == "NIS sharpness")
+            .find(|f| {
+                f.label == "Filter sharpness"
+                    && (f.applies)(&Settings {
+                        scale: Scale::Nis,
+                        ..Settings::default()
+                    })
+            })
             .unwrap();
         let selected = Settings {
             scale: Scale::Nis,
@@ -906,10 +958,16 @@ mod tests {
     #[test]
     fn temporal_filter_and_sharpness_survive_profile_recall() -> Result<()> {
         let mut settings = Settings::default();
-        let selector = &PAGES[2][0];
-        let strength = PAGES[2]
+        let selector = &PAGES[RTX][1];
+        let strength = PAGES[RTX]
             .iter()
-            .find(|f| f.label == "FSR 3.1.6 sharpness")
+            .find(|f| {
+                f.label == "Filter sharpness"
+                    && (f.applies)(&Settings {
+                        scale: Scale::Fsr31,
+                        ..Settings::default()
+                    })
+            })
             .unwrap();
         let selected = Settings {
             scale: Scale::Fsr31,

@@ -145,6 +145,15 @@ impl Video {
                 Hdr::Off if !display.is_some_and(|(_, enabled)| enabled) => {
                     "HDR preview needs Windows HDR enabled on this display".into()
                 }
+                Hdr::Off
+                    if self.hdr.request == Hdr::Native
+                        && self
+                            .frames
+                            .as_ref()
+                            .is_some_and(|f| f.mode.format == crate::capture::Format::P010) =>
+                {
+                    "10-bit input · HDR10 signal unconfirmed · showing SDR".into()
+                }
                 Hdr::Off if self.hdr.request == Hdr::Native => {
                     "Native HDR needs a P010 HDR capture mode".into()
                 }

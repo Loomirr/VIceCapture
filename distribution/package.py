@@ -129,6 +129,7 @@ def package():
         "licenses/FSR1.txt": ROOT / "third_party/fsr1/license.txt",
         "licenses/CAS.txt": ROOT / "third_party/cas/LICENSE.txt",
         "licenses/NVENC-headers.txt": ROOT / "third_party/nvenc/LICENSE.txt",
+        "licenses/Elgato-capture-device-support.txt": ROOT / "third_party/elgato/LICENSE",
         "licenses/NIS.txt": ROOT / "third_party/nis/licence.txt",
         "licenses/AMD-FidelityFX.md": notices / "amd/license.md",
         "licenses/AMD-third-party.md": notices / "amd/3rdpartynotice.md",

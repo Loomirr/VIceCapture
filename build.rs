@@ -63,8 +63,10 @@ fn main() -> std::io::Result<()> {
     println!("cargo:rerun-if-changed=effects/nvenc.cpp");
     println!("cargo:rerun-if-changed=effects/rtx_hdr.cpp");
     println!("cargo:rerun-if-changed=third_party/nvenc/nvEncodeAPI.h");
+    println!("cargo:rerun-if-changed=effects/hd60x.cpp");
     cc::Build::new()
         .cpp(true)
+        .file("effects/hd60x.cpp")
         .file("effects/nvenc.cpp")
         .file("effects/rtx_hdr.cpp")
         .include("third_party/nvenc")
