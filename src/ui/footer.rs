@@ -7,6 +7,8 @@ const KEYS: &[(&str, &str)] = &[
     ("R", "RTX VSR"),
     ("Hold C", "Compare"),
     ("O", "Performance"),
+    ("F8", "Save hitch"),
+    ("Hold F6", "Full HUD"),
     ("S", "Filter"),
     ("M", "Mute"),
     ("↑ ↓", "Volume"),
@@ -29,7 +31,7 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    pub fn new(width_px: i32, dpi: i32, settings: &Settings, docked: bool) -> Self {
+    pub fn new(width_px: i32, dpi: i32, settings: &Settings, docked: bool, peek: bool) -> Self {
         let width = width_px * 96 / dpi;
         let inner = (width - 36).max(1);
         let wing = (inner - 730) / 2 - 14;
@@ -61,7 +63,17 @@ impl Layout {
         } else {
             0
         };
-        let rows_height = (key_rows * 21).max(stat_rows * 19);
+        let compact = settings.hud_compact && !peek;
+        let plot_height = if docked && settings.hud_pacing && !compact {
+            PLOT_HEIGHT
+        } else {
+            0
+        };
+        let rows_height = (key_rows * 21).max(if compact && docked {
+            19
+        } else {
+            stat_rows * 19 + plot_height
+        });
         let height = if stacked {
             58 + 6 + rows_height
         } else {
@@ -134,13 +146,24 @@ fn draw(canvas: &Canvas, layout: Layout, view: &View) {
     if layout.stats_width > 0 {
         let cols = Layout::stat_cols(layout.stats_width);
         let x0 = layout.width - 18 - layout.stats_width;
+        if view.compact_hud && !view.hud_peek {
+            c.text(
+                c.rect(x0, layout.content_y, x0 + layout.stats_width, layout.height),
+                &view.compact_reading,
+                PINK,
+                12,
+                600,
+                false,
+            );
+            return;
+        }
         let cell = layout.stats_width / cols;
         let mut items = Vec::new();
         if let Some(r) = view.rates {
             items.extend([
                 (format!("Input  {:.1} FPS", r.input), BLUE),
                 (format!("Output  {:.1} FPS", r.output), PINK),
-                (format!("Unique  {:.1} FPS", r.unique), MUTED),
+                (r.game_label(), MUTED),
                 (format!("Generated  {:.1} FPS", r.generated), MUTED),
             ]);
         }
@@ -149,7 +172,12 @@ fn draw(canvas: &Canvas, layout: Layout, view: &View) {
             items.push((view.stats.first().cloned().unwrap_or_default(), MUTED));
         }
         let rows = (items.len() as i32 + cols - 1) / cols;
-        let top = layout.content_y + (space - rows * 19).max(0) / 2;
+        let plot_height = if view.pacing_plot.is_some() {
+            PLOT_HEIGHT
+        } else {
+            0
+        };
+        let top = layout.content_y + (space - rows * 19 - plot_height).max(0) / 2;
         for (i, (text, color)) in items.iter().enumerate() {
             let i = i as i32;
             let x = x0 + i % cols * cell;
@@ -162,6 +190,9 @@ fn draw(canvas: &Canvas, layout: Layout, view: &View) {
                 600,
                 false,
             );
+        }
+        if let Some(plot) = &view.pacing_plot {
+            draw_pacing(&c, x0, top + rows * 19, layout.stats_width, plot);
         }
     }
 }
@@ -193,11 +224,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compact_dock_reserves_graph_space_only_while_peeking() {
+        let settings = Settings {
+            show_keybinds: false,
+            hud_compact: true,
+            hud_pacing: true,
+            hud_timing: true,
+            ..Settings::default()
+        };
+        let compact = Layout::new(644, 96, &settings, true, false);
+        let peek = Layout::new(644, 96, &settings, true, true);
+        let detailed = Layout::new(
+            644,
+            96,
+            &Settings {
+                hud_compact: false,
+                ..settings
+            },
+            true,
+            false,
+        );
+        assert_eq!(compact.height - compact.content_y, 19);
+        assert_eq!(peek.height, detailed.height);
+        assert!(peek.height >= compact.height + PLOT_HEIGHT);
+    }
+
+    #[test]
     fn footer_fits_beside_or_below_controls_at_different_display_scales() {
         let settings = Settings::default();
         for dpi in [96, 144, 192] {
             for width in [644, 844, 1750, 2444] {
-                let layout = Layout::new(width * dpi / 96, dpi, &settings, true);
+                let layout = Layout::new(width * dpi / 96, dpi, &settings, true, false);
                 let (left, right) = (18 + layout.keys_width, width - 18 - layout.stats_width);
                 assert!(left < right);
                 if width >= 1750 {
@@ -217,7 +274,7 @@ mod tests {
             show_keybinds: false,
             ..settings
         };
-        let layout = Layout::new(644, 96, &hidden, false);
+        let layout = Layout::new(644, 96, &hidden, false, false);
         assert_eq!(
             (layout.keys_width, layout.stats_width, layout.height),
             (0, 0, 58)

@@ -10,6 +10,80 @@ import tempfile
 from zipfile import ZipFile
 
 
+def test_docked_controls(base, env, saved_settings):
+    import ctypes
+    from ctypes import wintypes
+    from time import monotonic, sleep
+
+    user = ctypes.windll.user32
+    user.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user.FindWindowExW.restype = wintypes.HWND
+    user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+
+    def wait_for(read, seconds=4):
+        deadline = monotonic() + seconds
+        while monotonic() < deadline:
+            if result := read():
+                return result
+            sleep(0.03)
+        raise RuntimeError("Hidden control did not reach its expected state")
+
+    s = json.loads(saved_settings.read_text(encoding="utf-8"))
+    s.update(stats=True, hud_timing=True, hud_pacing=True, hud_compact=True, hud_docked=True,
+             show_keybinds=False, window_width=860, window_height=560, framegen=False,
+             rtx=False, neural=False, scale="linear", remember_window=False)
+    effects = s["profiles"][0]["effects"]
+    inputs = dict(device="Test pattern", auto_capture_mode=False, width=640, height=360,
+                  fps=30.0, pixel_format=None, audio_input="off", audio_output=None,
+                  audio_delay_ms=0, volume=40)
+    s["profiles"] = [dict(name="Auto 360p", effects=effects, inputs=inputs, auto_on_input=True),
+                     dict(name="Manual 450p", effects=effects, inputs=dict(inputs, width=800, height=450))]
+    config = saved_settings.with_name("control-test.json")
+    config.write_text(json.dumps(s), encoding="utf-8")
+    command = base + ["--config", str(config), "--fps", "30", "--seconds", "8", "--no-vsync"]
+    with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW) as p:
+        def own_main():
+            hwnd = None
+            while hwnd := user.FindWindowExW(None, hwnd, "ViceCapture.Main", None):
+                owner = wintypes.DWORD()
+                user.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+                if owner.value == p.pid:
+                    return hwnd
+
+        try:
+            main = wait_for(own_main)
+            footer = wait_for(lambda: user.FindWindowExW(main, None, "ViceCapture.Footer", None))
+
+            def height():
+                r = wintypes.RECT()
+                return r.bottom if user.GetClientRect(footer, ctypes.byref(r)) else 0
+
+            def key(code, down=True):
+                if not user.PostMessageW(main, 0x100 if down else 0x101, code, 0):
+                    raise ctypes.WinError()
+
+            compact = wait_for(lambda: h if (h := height()) > 20 else 0)
+            key(0x75)
+            wait_for(lambda: height() > compact)
+            key(0x75, False)
+            wait_for(lambda: height() == compact)
+            sleep(0.5)
+            key(0x77)
+            report = wait_for(lambda: next((config.parent / "hitches").glob("hitch-*.txt"), None))
+            wait_for(lambda: "Skipped frame-generation slots" in report.read_text(encoding="utf-8"))
+            key(0x32)
+            output, _ = p.communicate(timeout=20)
+        finally:
+            if p.poll() is None:
+                p.kill()
+        if p.returncode or "Input profile · Auto 360p" not in output or "Test pattern: 800×450" not in output:
+            raise RuntimeError("Hidden profile switch failed: " + output)
+    print("Docked HUD peek, hitch bookmark, auto profile and hotkey capture switch passed", flush=True)
+
+
 def test_package(archive, adapter, nvidia, expected=None):
     if expected is None:
         legacy = archive.with_suffix(".zip.sha256")
@@ -30,8 +104,7 @@ def test_package(archive, adapter, nvidia, expected=None):
         env = {k: v for k, v in os.environ.items() if not k.startswith("VICE_CAPTURE_")}
         env["LOCALAPPDATA"] = str(root / "AppData")
         base = [str(exe), "--render-adapter", adapter, "--background-test", "--test-pattern",
-                "--test-pattern-repeat", "1", "--size", "640x360", "--fps", "30",
-                "--test-output-size", "1280x720", "--no-audio", "--seconds", "3"]
+                "--size", "640x360", "--test-output-size", "1280x720", "--no-audio"]
         cases = [
             ("Fresh preview", [], "Frame generation off"),
             ("NIS and optical flow", ["--framegen", "--engine", "optical-flow", "--scale", "nis"], "GPU optical flow"),
@@ -41,8 +114,9 @@ def test_package(archive, adapter, nvidia, expected=None):
             ("Profile settings at next launch", [], "FSR 3.1.6 temporal upscaling active"),
             ("Intel XeSS-FG", ["--framegen", "--engine", "xess", "--scale", "linear"], "Intel XeSS-FG"),
         ]
-        def run(label, flags, expected):
-            p = subprocess.run(base + flags, cwd=archive.parent, env=env, capture_output=True, timeout=90,
+        def run(label, flags, expected, fps=30, seconds=3):
+            p = subprocess.run(base + ["--fps", str(fps), "--seconds", str(seconds)] + flags,
+                               cwd=archive.parent, env=env, capture_output=True, timeout=90,
                                creationflags=subprocess.CREATE_NO_WINDOW, encoding="utf-8", errors="replace")
             log = p.stdout + p.stderr
             if (p.returncode or expected not in log or "Direct3D: " + adapter not in log
@@ -55,7 +129,23 @@ def test_package(archive, adapter, nvidia, expected=None):
             run(*case)
         if not (root / "AppData/ViceCapture/settings.json").is_file():
             raise RuntimeError("Fresh settings did not persist in the isolated user profile")
+        test_docked_controls(base, env, root / "AppData/ViceCapture/settings.json")
+        log = run("Capture automatically recovers after an interrupted stream",
+                  ["--test-pattern-dropout", "--no-framegen", "--no-rtx", "--scale", "linear",
+                   "--stats", "--no-vsync"], "Reopening selected capture and audio devices", seconds=15)
+        if (log.count("Test pattern: 640×360") != 2 or
+                not re.search(r"Est\. game 1[45][.][\d] FPS", log.rsplit("Test pattern: 640×360", 1)[-1])):
+            raise RuntimeError("No resumed moving picture after capture recovery: " + log)
         if "nvidia" in adapter.lower():
+            log = run("90 FPS target with variable game cadence", ["--test-pattern-cadence",
+                      "--framegen", "--engine", "nvidia", "--target-fps", "90", "--no-vsync",
+                      "--scale", "linear"], "No picture change", fps=60, seconds=17)
+            samples = [tuple(map(float, row)) for row in re.findall(
+                r"Capture ([\d.]+) FPS · Est\. game ([\d.]+) FPS · Output ([\d.]+) FPS", log)]
+            for game_rate in (30, 24, 20, 60):
+                if not any(abs(feed - 60) < 3 and abs(game - game_rate) < 2 and abs(out - 90) < 5
+                           for feed, game, out in samples):
+                    raise RuntimeError(f"Missing moving-scene result at {game_rate} game FPS: {log}")
             paths = json.loads((root / "AppData/ViceCapture/settings.json").read_text(encoding="utf-8"))["nvidia_runtimes"]
             if not all(Path(paths[name]) == app / "runtime/nvidia-vfg" for name in ("vfg", "vsr")):
                 raise RuntimeError("The package did not select its own Maxine runtime")

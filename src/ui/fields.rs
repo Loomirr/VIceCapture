@@ -194,7 +194,7 @@ pub const PAGES: [&[Field]; 8] = [
         )),
         choices!(
             "Output mode", "Target FPS follows distinct incoming frames.", target_fps,
-            ["Fixed" => FrameTarget::Fixed, "60 FPS" => FrameTarget::Fps60, "120 FPS" => FrameTarget::Fps120]
+            ["Fixed" => FrameTarget::Fixed, "60 FPS" => FrameTarget::Fps60, "90 FPS" => FrameTarget::Fps90, "120 FPS" => FrameTarget::Fps120]
         ),
         choices!(
             "Fixed multiplier", "Frames per source image in Fixed mode.", fg_multiplier,
@@ -366,6 +366,11 @@ pub const PAGES: [&[Field]; 8] = [
         ),
         choices!("Windowed framing", "Fill crops the edges. Fit keeps the whole game HUD.", window_fill,
             ["Fit whole frame" => false, "Fill window" => true]),
+        toggle!(
+            "Remember window",
+            "Restore the last monitor, size and maximized state on launch.",
+            remember_window
+        ),
     ],
     &[
         choices!(
@@ -408,7 +413,7 @@ pub const PAGES: [&[Field]; 8] = [
         )),
         toggle!(
             "Frame timing",
-            "Capture, estimated unique and output rates.",
+            "Capture, estimated game FPS and output rates.",
             hud_timing
         ),
         toggle!("CPU usage", "Total processor utilization.", hud_cpu),
@@ -431,6 +436,16 @@ pub const PAGES: [&[Field]; 8] = [
         ),
         choices!("Windowed performance", "Fullscreen uses your floating HUD position.", hud_docked,
             ["Floating HUD" => false, "Right dock" => true]),
+        toggle!(
+            "Frame pacing graph",
+            "App present intervals and skipped FG slots.",
+            hud_pacing
+        ),
+        toggle!(
+            "Compact HUD",
+            "Output FPS and latency. Hold F6 for full details.",
+            hud_compact
+        ),
     ],
     &[
         Field {
@@ -513,6 +528,11 @@ pub const PAGES: [&[Field]; 8] = [
                 Ok(())
             },
         },
+        toggle!(
+            "Reconnect automatically",
+            "Retry the selected video and audio devices after signal loss.",
+            auto_reconnect
+        ),
     ],
     &[
         action(
@@ -527,14 +547,16 @@ pub const PAGES: [&[Field]; 8] = [
         ),
         action(
             "Selected profile",
-            "Update stores the current picture and frame gen settings.",
+            "Update replaces the selected profile using the scope below.",
             Input::ProfileActions,
         ),
         action(
             "New profile",
-            "Name a copy of your current effects.",
+            "Name a copy of your current settings.",
             Input::NewProfile,
         ),
+        choices!("Save profile with", "Match input recalls effects and audio when this mode opens.", profile_scope,
+            ["Effects" => crate::profiles::Scope::Effects, "Capture + audio" => crate::profiles::Scope::Full, "Match input" => crate::profiles::Scope::Auto]),
     ],
     &[
         choices!("Original side", "The other side shows the enabled effects below.", compare_side,
@@ -572,6 +594,20 @@ pub const PAGES: [&[Field]; 8] = [
 mod tests {
     use super::*;
     use clap::ValueEnum;
+    #[test]
+    fn ninety_fps_survives_settings_and_profile_recall() -> Result<()> {
+        let field = &PAGES[0][FG_OUTPUT];
+        let mut settings = Settings::default();
+        (field.write)(&mut settings, "2")?;
+        assert_eq!(settings.target_fps, FrameTarget::Fps90);
+        settings.profiles[0].effects = crate::profiles::Effects::capture(&settings);
+        let mut saved: Settings = serde_json::from_str(&serde_json::to_string(&settings)?)?;
+        assert_eq!(saved.target_fps.fps(), Some(90));
+        saved.target_fps = FrameTarget::Fixed;
+        assert!(crate::profiles::recall(&mut saved, 0));
+        assert_eq!((field.read)(&saved), "2");
+        Ok(())
+    }
     #[test]
     fn comparison_defaults_and_saved_choices() -> Result<()> {
         let mut settings: Settings = serde_json::from_str("{}")?;

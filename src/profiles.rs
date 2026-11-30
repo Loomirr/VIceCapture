@@ -2,6 +2,15 @@ use crate::config::{Cadence, Engine, FrameTarget, Quality, RtxMode, Scale, Setti
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Scope {
+    #[default]
+    Effects,
+    Full,
+    Auto,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Effects {
     framegen: bool,
@@ -108,6 +117,79 @@ impl Effects {
 pub struct Profile {
     pub name: String,
     pub effects: Effects,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inputs: Option<Inputs>,
+    #[serde(default)]
+    auto_on_input: bool,
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+struct Inputs {
+    device: String,
+    auto_capture_mode: bool,
+    width: u32,
+    height: u32,
+    fps: f64,
+    pixel_format: Option<String>,
+    audio_input: String,
+    audio_output: Option<String>,
+    audio_delay_ms: u32,
+    volume: u32,
+}
+impl Inputs {
+    fn capture(s: &Settings) -> Self {
+        Self {
+            device: s.device.clone(),
+            auto_capture_mode: s.auto_capture_mode,
+            width: s.width,
+            height: s.height,
+            fps: s.fps,
+            pixel_format: s.pixel_format.clone(),
+            audio_input: s.audio_input.clone(),
+            audio_output: s.audio_output.clone(),
+            audio_delay_ms: s.audio_delay_ms,
+            volume: s.volume,
+        }
+    }
+    fn apply(&self, s: &mut Settings) {
+        s.device.clone_from(&self.device);
+        s.auto_capture_mode = self.auto_capture_mode;
+        s.width = self.width;
+        s.height = self.height;
+        s.fps = self.fps;
+        s.pixel_format.clone_from(&self.pixel_format);
+        self.apply_audio(s);
+    }
+    fn apply_audio(&self, s: &mut Settings) {
+        s.audio_input.clone_from(&self.audio_input);
+        s.audio_output.clone_from(&self.audio_output);
+        s.audio_delay_ms = self.audio_delay_ms;
+        s.volume = self.volume;
+    }
+    fn valid(&self) -> bool {
+        (16..=8192).contains(&self.width)
+            && self.width.is_multiple_of(2)
+            && (16..=4320).contains(&self.height)
+            && self.height.is_multiple_of(2)
+            && (1.0..=240.0).contains(&self.fps)
+            && self.audio_delay_ms <= 500
+            && self.volume <= 100
+    }
+}
+impl Profile {
+    pub fn matches_inputs(&self, s: &Settings) -> bool {
+        self.inputs
+            .as_ref()
+            .is_some_and(|i| *i == Inputs::capture(s))
+            && self.effects == Effects::capture(s)
+    }
+    pub fn capture(name: String, settings: &Settings) -> Self {
+        Self {
+            name,
+            effects: Effects::capture(settings),
+            inputs: (settings.profile_scope != Scope::Effects).then(|| Inputs::capture(settings)),
+            auto_on_input: settings.profile_scope == Scope::Auto,
+        }
+    }
 }
 pub fn defaults() -> Vec<Profile> {
     let direct = Effects {
@@ -138,9 +220,13 @@ pub fn defaults() -> Vec<Profile> {
         Profile {
             name: "Direct preview".into(),
             effects: direct.clone(),
+            inputs: None,
+            auto_on_input: false,
         },
         Profile {
             name: "30 → 60 smooth".into(),
+            inputs: None,
+            auto_on_input: false,
             effects: Effects {
                 framegen: true,
                 ..direct.clone()
@@ -148,6 +234,8 @@ pub fn defaults() -> Vec<Profile> {
         },
         Profile {
             name: "1440p RTX".into(),
+            inputs: None,
+            auto_on_input: false,
             effects: Effects {
                 rtx: true,
                 ..direct
@@ -161,7 +249,7 @@ pub fn valid_name(name: &str) -> bool {
 pub fn validate(profiles: &[Profile]) -> Result<()> {
     for p in profiles {
         ensure!(
-            valid_name(&p.name) && p.effects.valid(),
+            valid_name(&p.name) && p.effects.valid() && p.inputs.as_ref().is_none_or(Inputs::valid),
             "Invalid quick profile {:?}",
             p.name
         );
@@ -172,7 +260,11 @@ pub fn recall(settings: &mut Settings, index: usize) -> bool {
     let Some(profile) = settings.profiles.get(index) else {
         return false;
     };
-    profile.effects.clone().apply(settings);
+    let profile = profile.clone();
+    profile.effects.apply(settings);
+    if let Some(inputs) = profile.inputs {
+        inputs.apply(settings);
+    }
     settings.preferred_profile = Some(index);
     true
 }
@@ -188,6 +280,33 @@ pub fn move_profile(settings: &mut Settings, from: usize, to: usize) {
         }
     });
 }
+/// Select once when the card opens a mode. Applying picture and audio settings
+/// without touching the negotiated input avoids switching the card in a loop.
+pub fn recall_input(
+    s: &mut Settings,
+    device_id: &str,
+    name: &str,
+    mode: crate::capture::Mode,
+) -> Option<usize> {
+    let index = s.profiles.iter().position(|p| {
+        p.auto_on_input
+            && p.inputs.as_ref().is_some_and(|i| {
+                [&s.device, device_id, name]
+                    .iter()
+                    .any(|d| i.device.eq_ignore_ascii_case(d))
+                    && (i.width, i.height) == (mode.width, mode.height)
+                    && (i.fps - mode.fps()).abs() < 0.12
+                    && i.pixel_format
+                        .as_ref()
+                        .is_none_or(|f| f.eq_ignore_ascii_case(mode.format.label()))
+            })
+    })?;
+    let profile = s.profiles[index].clone();
+    profile.effects.apply(s);
+    profile.inputs?.apply_audio(s);
+    s.preferred_profile = Some(index);
+    Some(index)
+}
 pub fn remove_profile(settings: &mut Settings, slot: usize) {
     settings.profiles.remove(slot);
     settings.preferred_profile = settings
@@ -197,13 +316,81 @@ pub fn remove_profile(settings: &mut Settings, slot: usize) {
 }
 pub fn active(settings: &Settings) -> Option<usize> {
     let current = Effects::capture(settings);
+    let inputs = std::cell::LazyCell::new(|| Inputs::capture(settings));
+    let matches = |p: &Profile| {
+        p.effects == current && p.inputs.as_ref().is_none_or(|saved| saved == &*inputs)
+    };
     settings
         .preferred_profile
-        .filter(|&i| {
-            settings
-                .profiles
-                .get(i)
-                .is_some_and(|p| p.effects == current)
-        })
-        .or_else(|| settings.profiles.iter().position(|p| p.effects == current))
+        .filter(|&i| settings.profiles.get(i).is_some_and(matches))
+        .or_else(|| settings.profiles.iter().position(matches))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automatic_profiles_match_actual_device_and_mode_and_preserve_the_input_request() {
+        let mut s = Settings {
+            profile_scope: Scope::Auto,
+            device: "Test card".into(),
+            width: 2560,
+            height: 1440,
+            fps: 60.0,
+            volume: 42,
+            target_fps: FrameTarget::Fps90,
+            ..Settings::default()
+        };
+        let mode = crate::capture::Mode::pattern(&s);
+        s.profiles = vec![Profile::capture("1440p auto".into(), &s)];
+        s.device = "device-id".into();
+        s.width = 1920;
+        s.volume = 20;
+        s.target_fps = FrameTarget::Fixed;
+        assert_eq!(recall_input(&mut s, "device-id", "Other card", mode), None);
+        let other = crate::capture::Mode::pattern(&s);
+        assert_eq!(recall_input(&mut s, "device-id", "Test card", other), None);
+        assert_eq!(
+            recall_input(&mut s, "device-id", "Test card", mode),
+            Some(0)
+        );
+        assert_eq!((s.volume, s.target_fps), (42, FrameTarget::Fps90));
+        assert_eq!((s.width, s.device.as_str()), (1920, "device-id"));
+    }
+
+    #[test]
+    fn full_profile_restores_capture_audio_and_effects_on_the_current_gpu() -> Result<()> {
+        let mut settings = Settings {
+            profile_scope: Scope::Full,
+            width: 2560,
+            height: 1440,
+            fps: 59.94,
+            audio_delay_ms: 42,
+            audio_output: Some("Test speaker".into()),
+            volume: 25,
+            ..Settings::default()
+        };
+        let profile = Profile::capture("1440p HDMI".into(), &settings);
+        settings.profiles = vec![serde_json::from_str(&serde_json::to_string(&profile)?)?];
+        settings.width = 3840;
+        settings.volume = 80;
+        settings.audio_output = None;
+        settings.render_adapter = Some("Selected GPU".into());
+        assert_eq!(active(&settings), None);
+        assert!(recall(&mut settings, 0));
+        assert_eq!(
+            (settings.width, settings.height, settings.fps),
+            (2560, 1440, 59.94)
+        );
+        assert_eq!(settings.volume, 25);
+        assert_eq!(settings.audio_output.as_deref(), Some("Test speaker"));
+        assert_eq!(settings.render_adapter.as_deref(), Some("Selected GPU"));
+        assert_eq!(active(&settings), Some(0));
+        settings.profiles = defaults();
+        assert!(recall(&mut settings, 1));
+        assert_eq!(settings.volume, 25);
+        assert_eq!(settings.width, 2560);
+        Ok(())
+    }
 }

@@ -1037,10 +1037,8 @@ impl Panel {
             }
             select = next.profiles.len();
             next.preferred_profile = Some(select);
-            next.profiles.push(crate::profiles::Profile {
-                name: name.to_owned(),
-                effects: crate::profiles::Effects::capture(next),
-            });
+            next.profiles
+                .push(crate::profiles::Profile::capture(name.to_owned(), next));
         } else if let Some(action) = action {
             if slot >= next.profiles.len() {
                 return Ok(None);
@@ -1050,7 +1048,8 @@ impl Panel {
                     crate::profiles::recall(next, slot);
                 }
                 1 => {
-                    next.profiles[slot].effects = crate::profiles::Effects::capture(next);
+                    next.profiles[slot] =
+                        crate::profiles::Profile::capture(next.profiles[slot].name.clone(), next);
                     next.preferred_profile = Some(slot);
                 }
                 2 if slot > 0 => {
@@ -1198,13 +1197,15 @@ impl Panel {
                 let Some(select) = self.apply_profile_edits(&mut next, id)? else {
                     return Ok(None);
                 };
-                if let Some(catalog) = self.selected_catalog()
-                    && (s.device != next.device
-                        || s.width != next.width
-                        || s.height != next.height
-                        || s.fps != next.fps
-                        || s.pixel_format != next.pixel_format
-                        || s.auto_capture_mode != next.auto_capture_mode)
+                if let Some(catalog) = self.catalog.as_deref().filter(|c| {
+                    c.request.eq_ignore_ascii_case(&next.device)
+                        || c.device_id.eq_ignore_ascii_case(&next.device)
+                }) && (s.device != next.device
+                    || s.width != next.width
+                    || s.height != next.height
+                    || s.fps != next.fps
+                    || s.pixel_format != next.pixel_format
+                    || s.auto_capture_mode != next.auto_capture_mode)
                     && let Some(reason) = catalog.unsupported(&next)
                 {
                     if self.page != CAPTURE {

@@ -21,7 +21,9 @@ Picture and motion
   Those effects require Microsoft's x64 Visual C++ v14 Redistributable. If
   an effect reports a missing runtime, install the x64 package from Microsoft:
   https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist
-  Pick a fixed multiplier or a target. At 30 FPS input, 3x targets 90 total FPS.
+  Pick a fixed multiplier or a 60, 90 or 120 FPS target. For a game that
+  dips below 30 FPS, Target 90 adjusts the number of generated pictures.
+  Press O to see the capture rate, estimated game FPS and measured output.
   The AMD and Intel frame generation integrations support up to 2x.
 
 Optional NVIDIA features

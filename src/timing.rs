@@ -1,9 +1,11 @@
 use std::{
+    collections::VecDeque,
     io::{BufWriter, Write},
     path::Path,
     time::{Duration, Instant},
 };
 
+use crate::capture::CaptureCounts;
 use anyhow::Result;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
@@ -28,28 +30,87 @@ pub struct Input {
 struct Entry {
     input: Input,
     presented: Instant,
+    interval: Duration,
     additional_sdk_presents: u32,
     generated: bool,
     rtx: Option<Duration>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct PaceSample {
+    pub interval_ms: u16,
+    pub generated: bool,
+    pub missed: bool,
+}
+
+pub const PACE_BINS: usize = 96;
+pub type PacePlot = [PaceSample; PACE_BINS];
+
+const HITCH_WINDOW: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+pub struct GapHistory {
+    last: Option<Instant>,
+    gaps: VecDeque<(Instant, Duration)>,
+}
+
+impl GapHistory {
+    pub fn last(&self) -> Option<Instant> {
+        self.last
+    }
+    pub fn observe(&mut self, now: Instant) -> Option<Duration> {
+        let gap = now.saturating_duration_since(self.last.replace(now)?);
+        while self
+            .gaps
+            .front()
+            .is_some_and(|(t, _)| now.duration_since(*t) > HITCH_WINDOW)
+        {
+            self.gaps.pop_front();
+        }
+        // Only retain intervals that could still be the largest in a five-second window.
+        while self.gaps.back().is_some_and(|(_, value)| *value <= gap) {
+            self.gaps.pop_back();
+        }
+        self.gaps.push_back((now, gap));
+        Some(gap)
+    }
+
+    pub fn peak(&self, now: Instant) -> Option<Duration> {
+        self.gaps
+            .iter()
+            .find(|(t, _)| now.saturating_duration_since(*t) <= HITCH_WINDOW)
+            .map(|(_, d)| *d)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct FrameRates {
     pub input: f64,
-    pub unique: f64,
+    pub game: Option<f64>,
     pub output: f64,
     pub generated: f64,
     pub skipped: f64,
+}
+
+impl FrameRates {
+    pub fn game_label(self) -> String {
+        match self.game {
+            Some(0.0) => "No picture change".into(),
+            Some(fps) => format!("Est. game {fps:.1} FPS"),
+            None => "Game FPS —".into(),
+        }
+    }
 }
 
 pub struct Stats {
     start: Instant,
     start_qpc: Option<f64>,
     window: Instant,
-    last_counts: (u64, u64),
+    last_counts: CaptureCounts,
     last_skipped: u64,
     all: Option<Vec<Entry>>,
     window_entries: Vec<Entry>,
+    skipped_at: VecDeque<(Instant, u32)>,
     pub captured: u64,
     pub originals: u64,
     pub generated: u64,
@@ -61,7 +122,7 @@ pub struct Stats {
     kept: Vec<Duration>,
     intervals: Vec<Duration>,
     rtx: Vec<Duration>,
-    last: Option<Instant>,
+    output_gaps: GapHistory,
 }
 
 impl Stats {
@@ -71,10 +132,11 @@ impl Stats {
             start: now,
             start_qpc: csv.then(qpc_seconds).flatten(),
             window: now,
-            last_counts: (0, 0),
+            last_counts: CaptureCounts::default(),
             last_skipped: 0,
             all: csv.then(Vec::new),
             window_entries: Vec::with_capacity(256),
+            skipped_at: VecDeque::new(),
             captured: 0,
             originals: 0,
             generated: 0,
@@ -86,15 +148,17 @@ impl Stats {
             kept: Vec::new(),
             intervals: Vec::new(),
             rtx: Vec::new(),
-            last: None,
+            output_gaps: GapHistory::default(),
         }
     }
 
     pub fn submit(&mut self, input: Input, generated: bool, rtx: Option<Duration>) {
         let presented = Instant::now();
+        let interval = self.output_gaps.observe(presented);
         let entry = Entry {
             input,
             presented,
+            interval: interval.unwrap_or_default(),
             additional_sdk_presents: 0,
             generated,
             rtx,
@@ -103,10 +167,9 @@ impl Stats {
             self.enhanced += 1;
             self.rtx.push(duration);
         }
-        if let Some(previous) = self.last {
-            self.intervals.push(presented.duration_since(previous));
+        if let Some(gap) = interval {
+            self.intervals.push(gap);
         }
-        self.last = Some(presented);
         if generated {
             self.generated += 1;
         } else {
@@ -128,8 +191,41 @@ impl Stats {
             entry.additional_sdk_presents = additional;
         }
     }
+    pub fn skip(&mut self, count: u32) {
+        if count != 0 {
+            self.skipped += u64::from(count);
+            self.skipped_at.push_back((Instant::now(), count));
+        }
+    }
 
-    pub fn update(&mut self, counts: (u64, u64)) -> Option<(FrameRates, String)> {
+    fn plot(&self, elapsed: Duration) -> PacePlot {
+        let mut bins = [PaceSample::default(); PACE_BINS];
+        let bin = |when: Instant| {
+            let fraction =
+                when.saturating_duration_since(self.window).as_secs_f64() / elapsed.as_secs_f64();
+            ((fraction * PACE_BINS as f64) as usize).min(PACE_BINS - 1)
+        };
+        for entry in &self.window_entries {
+            let sample = &mut bins[bin(entry.presented)];
+            let ms = entry.interval.as_millis().min(u16::MAX as u128) as u16;
+            if ms >= sample.interval_ms {
+                sample.interval_ms = ms;
+                sample.generated = entry.generated;
+            }
+        }
+        for &(when, _) in &self.skipped_at {
+            if when >= self.window {
+                bins[bin(when)].missed = true;
+            }
+        }
+        bins
+    }
+
+    pub fn update(
+        &mut self,
+        counts: impl FnOnce() -> CaptureCounts,
+        draw_plot: bool,
+    ) -> Option<(FrameRates, String, Option<PacePlot>)> {
         let elapsed = self.window.elapsed();
         if elapsed < Duration::from_secs(1) {
             return None;
@@ -155,31 +251,77 @@ impl Stats {
         let lag = percentile(&mut sample, 0.95)
             .map_or("—".to_owned(), |lag| format!("{:.1} ms", ms(lag)));
         let seconds = elapsed.as_secs_f64();
-        let capture = counts.0.saturating_sub(self.last_counts.0) as f64 / seconds;
-        let unique = counts.1.saturating_sub(self.last_counts.1) as f64 / seconds;
+        let counts = counts();
+        let received = counts.received.saturating_sub(self.last_counts.received);
+        let sampled = counts.sampled.saturating_sub(self.last_counts.sampled);
+        let changed = counts.changed.saturating_sub(self.last_counts.changed);
+        let capture = received as f64 / seconds;
+        let game = (received > 0 && received == sampled).then_some(changed as f64 / seconds);
         let skipped = self.skipped.saturating_sub(self.last_skipped) as f64 / seconds;
         self.last_skipped = self.skipped;
         self.last_counts = counts;
+        let plot = draw_plot.then(|| self.plot(elapsed));
         self.window_entries.clear();
+        let now = Instant::now();
+        while self
+            .skipped_at
+            .front()
+            .is_some_and(|(t, _)| now.duration_since(*t) > HITCH_WINDOW)
+        {
+            self.skipped_at.pop_front();
+        }
         self.window = Instant::now();
         Some((
             FrameRates {
                 input: capture,
-                unique,
+                game,
                 output: fps,
                 generated: generated as f64 / seconds,
                 skipped,
             },
             lag,
+            plot,
         ))
     }
 
-    pub fn reset_rates(&mut self, counts: (u64, u64)) {
+    pub fn reset_rates(&mut self, counts: CaptureCounts) {
         self.sdk_window = 0;
         self.last_skipped = self.skipped;
         self.last_counts = counts;
         self.window = Instant::now();
         self.window_entries.clear();
+    }
+
+    pub fn bookmark(
+        &self,
+        config: &Path,
+        capture_gap: Option<Duration>,
+        now: Instant,
+    ) -> Result<String> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = config.parent().unwrap_or(Path::new(".")).join("hitches");
+        std::fs::create_dir_all(&dir)?;
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+        let file = std::fs::File::create_new(dir.join(format!("hitch-{timestamp}.txt")))?;
+        let mut writer = BufWriter::new(file);
+        let label =
+            |d: Option<Duration>| d.map_or("—".to_owned(), |v| format!("{:.1} ms", ms(v)));
+        let skipped: u64 = self
+            .skipped_at
+            .iter()
+            .filter(|(t, _)| now.saturating_duration_since(*t) <= HITCH_WINDOW)
+            .map(|(_, n)| u64::from(*n))
+            .sum();
+        let capture = label(capture_gap);
+        let present = label(self.output_gaps.peak(now));
+        writeln!(
+            writer,
+            "VIce Capture · last five seconds\nLongest gap between captured frames: {capture}\nLongest gap between application Present returns: {present}\nSkipped frame-generation slots: {skipped}"
+        )?;
+        writer.flush()?;
+        Ok(format!(
+            "Hitch saved · input {capture} · Present {present} · {skipped} skipped"
+        ))
     }
     pub fn finish(&mut self, csv: Option<&Path>) -> Result<()> {
         println!(
@@ -264,6 +406,86 @@ impl Stats {
 
 fn ms(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cadence_distinguishes_a_still_feed_from_missing_samples() {
+        for (sampled, changed, expected) in
+            [(60, 30, Some(30.0)), (60, 0, Some(0.0)), (59, 30, None)]
+        {
+            let mut stats = Stats::new(false);
+            stats.window = Instant::now() - Duration::from_secs(1);
+            let (rates, _, _) = stats
+                .update(
+                    || CaptureCounts {
+                        received: 60,
+                        sampled,
+                        changed,
+                    },
+                    false,
+                )
+                .unwrap();
+            assert_eq!(rates.game.map(f64::round), expected);
+            if changed == 0 {
+                assert_eq!(rates.game_label(), "No picture change");
+            }
+        }
+    }
+
+    #[test]
+    fn hitch_report_and_plot_use_only_observed_timing() -> Result<()> {
+        let now = Instant::now();
+        let mut gaps = GapHistory::default();
+        gaps.observe(now - Duration::from_secs(12));
+        gaps.observe(now - Duration::from_secs(6));
+        gaps.observe(now - Duration::from_millis(5900));
+        assert!(gaps.peak(now).is_none());
+        gaps.observe(now - Duration::from_millis(5890));
+        assert_eq!(
+            gaps.peak(now - Duration::from_millis(950)),
+            Some(Duration::from_millis(100))
+        );
+        let mut stats = Stats::new(false);
+        stats.window = now - Duration::from_secs(1);
+        let input = Input {
+            sequence: 1,
+            source_pts: 0,
+            arrival: now,
+        };
+        for (when, gap, generated) in [(250, 33, false), (500, 11, true)] {
+            stats.window_entries.push(Entry {
+                input,
+                presented: stats.window + Duration::from_millis(when),
+                interval: Duration::from_millis(gap),
+                generated,
+                additional_sdk_presents: 0,
+                rtx: None,
+            });
+        }
+        stats
+            .skipped_at
+            .push_back((now - Duration::from_millis(250), 2));
+        let plot = stats.plot(Duration::from_secs(1));
+        assert_eq!(plot[24].interval_ms, 33);
+        assert!(plot[48].generated && plot[72].missed);
+        let dir = std::env::temp_dir().join(format!("vice-hitch-{}", std::process::id()));
+        stats.bookmark(
+            &dir.join("settings.json"),
+            Some(Duration::from_millis(17)),
+            now,
+        )?;
+        let report = std::fs::read_dir(dir.join("hitches"))?.next().unwrap()?;
+        let message = std::fs::read_to_string(report.path())?;
+        assert!(message.contains("17.0 ms") && message.contains("slots: 2"));
+        std::fs::remove_file(report.path())?;
+        std::fs::remove_dir(dir.join("hitches"))?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
 }
 
 fn percentile(values: &mut [Duration], percentile: f64) -> Option<Duration> {

@@ -15,7 +15,7 @@ if (!(Test-Path -LiteralPath $exe)) { throw 'Build VIce Capture in release mode 
 $traceDir = Join-Path $PSScriptRoot ('target\framegen-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
 New-Item -ItemType Directory -Path $traceDir | Out-Null
 $results = foreach ($round in 1..$Rounds) {
-    $modes = if ($round % 2) { 'Fixed2x','60','120' } else { '120','60','Fixed2x' }
+    $modes = if ($round % 2) { 'Fixed2x','60','90','120' } else { '120','90','60','Fixed2x' }
     foreach ($mode in $modes) {
         $csv = Join-Path $traceDir "$round-$mode.csv"
         $arguments = @('--size',$Size,'--fps',"$InputFps",'--framegen','--engine',$Engine,
@@ -23,7 +23,7 @@ $results = foreach ($round in 1..$Rounds) {
             '--no-rtx','--no-vsync','--no-audio','--no-stats','--overlay','hidden','--windowed',
             '--seconds',"$Seconds",'--timing-csv',$csv)
         $arguments += if ($mode -eq 'Fixed2x') { '--fg-multiplier','2' } else { '--target-fps',$mode }
-        if (!$Live) { $arguments += '--test-pattern','--test-pattern-repeat',"$PatternRepeat" }
+        if (!$Live) { $arguments += '--test-pattern','--background-test','--test-pattern-repeat',"$PatternRepeat" }
         $info = [Diagnostics.ProcessStartInfo]::new($exe)
         $info.UseShellExecute = $false
         $info.RedirectStandardOutput = $true

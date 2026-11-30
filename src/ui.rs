@@ -58,6 +58,7 @@ pub enum Command {
     SetupNeural,
     Profiles,
     UseProfile(usize),
+    ReopenCapture,
     Fullscreen,
     Escape,
     FrameGen,
@@ -69,6 +70,8 @@ pub enum Command {
     Scale,
     Controls,
     Stats,
+    BookmarkHitch,
+    HudPeek(bool),
     PlaceHud([f64; 2], u32),
     PlaceSettings(Option<[f64; 2]>),
     Settings,
@@ -86,6 +89,10 @@ pub struct View {
     pub stats: Vec<String>,
     pub dock_stats: Vec<String>,
     pub rates: Option<crate::timing::FrameRates>,
+    pub pacing_plot: Option<crate::timing::PacePlot>,
+    pub compact_hud: bool,
+    pub hud_peek: bool,
+    pub compact_reading: String,
     pub fullscreen: bool,
     pub framegen: bool,
     pub target: crate::config::FrameTarget,
@@ -103,7 +110,16 @@ pub struct View {
 
 impl View {
     fn hud_height(&self) -> i32 {
-        16 + 21 * self.stats.len().max(1) as i32 + if self.rates.is_some() { HUD_HEADER } else { 0 }
+        if self.compact_hud && !self.hud_peek {
+            return 34;
+        }
+        16 + 21 * self.stats.len() as i32
+            + if self.rates.is_some() { HUD_HEADER } else { 0 }
+            + if self.pacing_plot.is_some() {
+                PLOT_HEIGHT
+            } else {
+                0
+            }
     }
     pub fn new(settings: &Settings) -> Self {
         Self {
@@ -111,6 +127,10 @@ impl View {
             signal: "Opening capture…".into(),
             warning: false,
             rates: None,
+            pacing_plot: None,
+            compact_hud: settings.hud_compact,
+            hud_peek: false,
+            compact_reading: "Waiting for frames".into(),
             stats: vec!["Waiting for frames".into()],
             dock_stats: Vec::new(),
             fullscreen: false,
@@ -145,6 +165,7 @@ struct Shared {
     panel_position: Cell<Option<[f64; 2]>>,
     panel_drag: Cell<Option<panel::Drag>>,
     footer: Cell<footer::Layout>,
+    closing_placement: Cell<Option<WINDOWPLACEMENT>>,
 }
 
 impl Shared {
@@ -160,6 +181,7 @@ impl Shared {
             panel_position: Cell::new(settings.settings_position),
             panel_drag: Cell::default(),
             footer: Cell::default(),
+            closing_placement: Cell::default(),
         }
     }
 }
@@ -296,7 +318,31 @@ impl Ui {
                     return Err(error);
                 }
             };
-            if let Some(command) = show {
+            if let Some(mut command) = show {
+                if settings.remember_window
+                    && let Some(saved) = settings.window_placement
+                {
+                    let [left, top, right, bottom] = saved.bounds;
+                    let mut placement = WINDOWPLACEMENT {
+                        length: size_of::<WINDOWPLACEMENT>() as u32,
+                        ..Default::default()
+                    };
+                    if (100..=32768).contains(&right.saturating_sub(left))
+                        && (100..=32768).contains(&bottom.saturating_sub(top))
+                        && GetWindowPlacement(window, &mut placement).is_ok()
+                    {
+                        placement.rcNormalPosition = RECT {
+                            left,
+                            top,
+                            right,
+                            bottom,
+                        };
+                        placement.showCmd = SW_HIDE.0 as u32;
+                        if SetWindowPlacement(window, &placement).is_ok() && saved.maximized {
+                            command = SW_SHOWMAXIMIZED;
+                        }
+                    }
+                }
                 let _ = ShowWindow(window, command);
             }
             let hide_delay = Duration::from_millis(settings.overlay_timeout_ms);
@@ -356,11 +402,15 @@ impl Ui {
         rows: Vec<String>,
         rates: Option<crate::timing::FrameRates>,
         dock_stats: Vec<String>,
+        plot: Option<crate::timing::PacePlot>,
+        compact_reading: String,
     ) {
         let mut caption = rates.map_or_else(String::new, |r| {
             format!(
-                "Input {:.1} FPS · Unique {:.1} FPS · Output {:.1} FPS · ",
-                r.input, r.unique, r.output
+                "Input {:.1} FPS · {} · Output {:.1} FPS · ",
+                r.input,
+                r.game_label(),
+                r.output
             )
         });
         caption.push_str(&rows.join(" · "));
@@ -371,6 +421,8 @@ impl Ui {
             view.stats = rows;
             view.rates = rates;
             view.dock_stats = dock_stats;
+            view.pacing_plot = plot;
+            view.compact_reading = compact_reading;
         });
         if self.footer_visible && self.shared.footer.get().stats_width > 0 {
             unsafe {
@@ -525,6 +577,18 @@ impl Ui {
         self.show_until = Instant::now() + self.hide_delay;
     }
 
+    pub fn closed_window_placement(&self) -> Option<crate::config::WindowPlacement> {
+        let p = self
+            .placement
+            .or_else(|| self.shared.closing_placement.get())?;
+        let r = p.rcNormalPosition;
+        Some(crate::config::WindowPlacement {
+            bounds: [r.left, r.top, r.right, r.bottom],
+            maximized: p.showCmd == SW_SHOWMAXIMIZED.0 as u32
+                || p.flags.contains(WPF_RESTORETOMAXIMIZED),
+        })
+    }
+
     pub fn drawable(&self) -> bool {
         !unsafe { IsIconic(self.window) }.as_bool()
     }
@@ -588,7 +652,13 @@ impl Ui {
             let height = 58 * dpi / 96;
             let fullscreen = self.placement.is_some();
             let docked = settings.hud_docked && settings.stats && !fullscreen;
-            let footer = footer::Layout::new(bounds.right, dpi, settings, docked);
+            let footer = footer::Layout::new(
+                bounds.right,
+                dpi,
+                settings,
+                docked,
+                self.shared.view.borrow().hud_peek,
+            );
             if self.shared.footer.replace(footer) != footer {
                 let _ = InvalidateRect(Some(self.footer), None, false);
             }
@@ -929,6 +999,17 @@ unsafe extern "system" fn main_proc(
     unsafe {
         let shared = window_data(window, message, lparam);
         match message {
+            WM_CLOSE => {
+                if let Some(shared) = shared {
+                    let mut p = WINDOWPLACEMENT {
+                        length: size_of::<WINDOWPLACEMENT>() as u32,
+                        ..Default::default()
+                    };
+                    if GetWindowPlacement(window, &mut p).is_ok() {
+                        shared.closing_placement.set(Some(p));
+                    }
+                }
+            }
             WM_DESTROY => {
                 PostQuitMessage(0);
                 return LRESULT(0);
@@ -946,15 +1027,20 @@ unsafe extern "system" fn main_proc(
                 }
                 return LRESULT(0);
             }
-            WM_KEYUP if wparam.0 == 0x43 => {
+            WM_KEYUP if matches!(wparam.0, 0x43 | 0x75) => {
                 if let Some(shared) = shared {
-                    shared.commands.borrow_mut().push(Command::Compare(false));
+                    shared.commands.borrow_mut().push(if wparam.0 == 0x43 {
+                        Command::Compare(false)
+                    } else {
+                        Command::HudPeek(false)
+                    });
                 }
                 return LRESULT(0);
             }
             WM_KILLFOCUS | WM_ACTIVATEAPP if message == WM_KILLFOCUS || wparam.0 == 0 => {
                 if let Some(shared) = shared {
                     shared.commands.borrow_mut().push(Command::Compare(false));
+                    shared.commands.borrow_mut().push(Command::HudPeek(false));
                 }
             }
             WM_GETMINMAXINFO => {
@@ -978,6 +1064,8 @@ unsafe extern "system" fn main_proc(
                         (0x79, false) => Some(Command::Settings),
                         (0x4D, false) => Some(Command::Mute),
                         (0x4F, false) => Some(Command::Stats),
+                        (0x77, false) => Some(Command::BookmarkHitch),
+                        (0x75, false) => Some(Command::HudPeek(true)),
                         (0x48, false) => Some(Command::Controls),
                         (0x53, false) => Some(Command::Scale),
                         (0x26, _) => Some(Command::ChangeVolume(1)),
@@ -1428,6 +1516,46 @@ fn draw_toolbar(canvas: &Canvas, view: &View) {
     );
 }
 
+const PLOT_HEIGHT: i32 = 48;
+
+fn draw_pacing(canvas: &Canvas, left: i32, top: i32, width: i32, plot: &crate::timing::PacePlot) {
+    let bottom = top + PLOT_HEIGHT - 4;
+    canvas.text(
+        canvas.rect(left, top, left + width, top + 15),
+        "App frame time · 0–50 ms",
+        MUTED,
+        11,
+        500,
+        false,
+    );
+    chrome::fill(
+        canvas.surface,
+        canvas.rect(left, bottom - 27, left + width, bottom),
+        BUTTON,
+    );
+    let bins = plot.len() as i32;
+    for (i, sample) in plot.iter().enumerate() {
+        let x = left + i as i32 * width / bins;
+        let right = left + (i as i32 + 1) * width / bins;
+        let height = (i32::from(sample.interval_ms.min(50)) * 27 + 49) / 50;
+        if height > 0 {
+            let color = if sample.generated { PINK } else { BLUE };
+            chrome::fill(
+                canvas.surface,
+                canvas.rect(x, bottom - height, right, bottom),
+                color,
+            );
+        }
+        if sample.missed {
+            chrome::fill(
+                canvas.surface,
+                canvas.rect(x, bottom - 27, right, bottom - 24),
+                WHITE,
+            );
+        }
+    }
+}
+
 fn draw_hud(canvas: &Canvas, view: &View) {
     let canvas = Canvas {
         base_width: HUD_WIDTH,
@@ -1437,6 +1565,17 @@ fn draw_hud(canvas: &Canvas, view: &View) {
     let outer = canvas.rect(0, 0, HUD_WIDTH, canvas.base_height);
     chrome::fill(canvas.surface, outer, STROKE);
     chrome::fill(canvas.surface, chrome::inset(outer, 1), BLACK);
+    if view.compact_hud && !view.hud_peek {
+        canvas.text(
+            canvas.rect(12, 2, HUD_WIDTH - 12, 32),
+            &view.compact_reading,
+            PINK,
+            15,
+            600,
+            false,
+        );
+        return;
+    }
     let mut details_top = 7;
     if let Some(rates) = view.rates {
         let destination = if !view.framegen {
@@ -1447,13 +1586,7 @@ fn draw_hud(canvas: &Canvas, view: &View) {
             format!("Fixed {}×", view.fg_multiplier)
         };
         for (left, label, rate, detail, color) in [
-            (
-                14,
-                "INPUT",
-                rates.input,
-                format!("{:.1} unique FPS", rates.unique),
-                BLUE,
-            ),
+            (14, "INPUT", rates.input, rates.game_label(), BLUE),
             (170, "OUTPUT", rates.output, destination, PINK),
         ] {
             let right = left + 144;
@@ -1489,6 +1622,10 @@ fn draw_hud(canvas: &Canvas, view: &View) {
         );
         details_top += HUD_HEADER;
     }
+    if let Some(plot) = &view.pacing_plot {
+        draw_pacing(&canvas, 14, details_top, HUD_WIDTH - 28, plot);
+        details_top += PLOT_HEIGHT;
+    }
     for (row, text) in view.stats.iter().enumerate() {
         let top = details_top + row as i32 * 21;
         canvas.text(
@@ -1513,6 +1650,42 @@ fn draw_hud(canvas: &Canvas, view: &View) {
 #[cfg(test)]
 mod framing_tests {
     use super::*;
+
+    #[test]
+    fn closing_a_hidden_window_retains_its_normal_placement() -> Result<()> {
+        let mut ui = Ui::create(&Settings::default(), None)?;
+        unsafe {
+            SetWindowPos(
+                ui.window,
+                None,
+                80,
+                90,
+                920,
+                550,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )?;
+            SendMessageW(ui.window, WM_CLOSE, None, None);
+        }
+        let saved = ui.closed_window_placement().unwrap();
+        assert_eq!(saved.bounds[2] - saved.bounds[0], 920);
+        assert_eq!(saved.bounds[3] - saved.bounds[1], 550);
+        assert!(!saved.maximized);
+        // Fullscreen keeps the native placement recorded on entry.
+        ui.placement = Some(WINDOWPLACEMENT {
+            showCmd: SW_SHOWMAXIMIZED.0 as u32,
+            rcNormalPosition: RECT {
+                left: 12,
+                top: 35,
+                right: 952,
+                bottom: 600,
+            },
+            ..Default::default()
+        });
+        let saved = ui.closed_window_placement().unwrap();
+        assert!(saved.maximized);
+        assert_eq!(saved.bounds, [12, 35, 952, 600]);
+        Ok(())
+    }
 
     #[test]
     fn toolbar_volume_accepts_typed_levels_and_cancellation() -> Result<()> {

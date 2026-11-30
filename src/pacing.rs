@@ -137,6 +137,8 @@ mod tests {
         let mut pacing = TargetPacing::default();
         for (feed, unique, target, count) in [
             (60.0, 30.0, 60, 2),
+            (60.0, 30.0, 90, 3),
+            (59.94, 29.97, 90, 3),
             (60.0, 30.0, 120, 4),
             (59.94, 29.97, 120, 4),
             (60.0, 60.0, 60, 1),
@@ -167,6 +169,16 @@ mod tests {
     #[test]
     fn fractional_rates_and_inputs_above_target() {
         let mut p = TargetPacing::default();
+        for repeats in [vec![1; 60], [2, 3].repeat(12), vec![3; 20]] {
+            let count: u32 = repeats
+                .into_iter()
+                .map(|n| {
+                    let pair = hz(60.0) * n;
+                    p.slots(90, pair, pair, hz(60.0))
+                })
+                .sum();
+            assert_eq!(count, 90);
+        }
         let count: u32 = (0..24)
             .map(|_| p.slots(60, hz(24.0), hz(24.0), hz(24.0)))
             .sum();

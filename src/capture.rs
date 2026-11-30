@@ -2,7 +2,7 @@ use std::{
     ptr,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -660,6 +660,61 @@ pub enum Update {
     Fault(String),
 }
 
+pub fn reconnect_due(
+    now: Instant,
+    opened_or_failed: Option<Instant>,
+    last_delivery: Option<Instant>,
+) -> bool {
+    // An outstanding open owns the device until it reports Ready or Fault.
+    // Repeated identical pictures still count as a healthy capture stream.
+    opened_or_failed.is_some_and(|start| {
+        now.saturating_duration_since(last_delivery.map_or(start, |t| t.max(start)))
+            >= Duration::from_secs(5)
+    })
+}
+
+#[derive(Clone, Copy)]
+pub enum Pattern {
+    Motion(u32),
+    VariableCadence,
+    Dropout,
+}
+
+impl Pattern {
+    fn picture(self, tick: u64) -> u64 {
+        match self {
+            Self::Dropout => tick / 2,
+            Self::Motion(repeat) => tick / u64::from(repeat),
+            Self::VariableCadence => {
+                // Each phase is 180 HDMI samples. At 60 Hz that is three seconds per phase.
+                let offset = tick % 180;
+                let phase = match (tick / 180) % 5 {
+                    0 => offset / 2,
+                    1 => 90 + offset * 2 / 5,
+                    2 => 162 + offset / 3,
+                    3 => 222 + offset,
+                    _ => 402,
+                };
+                tick / 900 * 403 + phase
+            }
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub struct CaptureCounts {
+    pub received: u64,
+    pub sampled: u64,
+    pub changed: u64,
+}
+
+#[derive(Default)]
+struct Latest {
+    frame: Option<Frame>,
+    counts: CaptureCounts,
+    gaps: crate::timing::GapHistory,
+}
+
 // Media Foundation capture sources are free-threaded. Both callers initialize the MTA.
 struct ActiveSource(IMFMediaSource);
 unsafe impl Send for ActiveSource {}
@@ -667,34 +722,30 @@ pub struct Inbox {
     pub catalog: OnceLock<Arc<ModeCatalog>>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
     active: Mutex<Option<ActiveSource>>,
-    captured: AtomicU64,
-    unique: AtomicU64,
     signature_threshold: AtomicU32,
     pub event: Event,
     pub stop: AtomicBool,
-    frame: Mutex<Option<Frame>>,
+    latest: Mutex<Latest>,
     update: Mutex<Option<Update>>,
 }
 
 impl Inbox {
-    pub fn start(settings: Settings, pattern: Option<u32>) -> Result<Arc<Self>> {
+    pub fn start(settings: Settings, pattern: Option<Pattern>) -> Result<Arc<Self>> {
         Self::replace(settings, pattern, None)
     }
     pub fn replace(
         settings: Settings,
-        pattern: Option<u32>,
+        pattern: Option<Pattern>,
         previous: Option<Arc<Self>>,
     ) -> Result<Arc<Self>> {
         let inbox = Arc::new(Self {
             catalog: OnceLock::new(),
             worker: Mutex::default(),
             active: Mutex::default(),
-            captured: AtomicU64::new(0),
-            unique: AtomicU64::new(0),
             signature_threshold: AtomicU32::new(f32::NAN.to_bits()),
             event: Event::new()?,
             stop: AtomicBool::new(false),
-            frame: Mutex::new(None),
+            latest: Mutex::default(),
             update: Mutex::new(None),
         });
         let worker = inbox.clone();
@@ -750,14 +801,18 @@ impl Inbox {
         self.signature_threshold
             .store(t.to_bits(), Ordering::Relaxed);
     }
-    pub fn counts(&self) -> (u64, u64) {
-        (
-            self.captured.load(Ordering::Relaxed),
-            self.unique.load(Ordering::Relaxed),
-        )
+    pub fn counts(&self) -> CaptureCounts {
+        self.latest.lock().unwrap().counts
+    }
+    pub fn last_delivery(&self) -> Option<Instant> {
+        self.latest.lock().unwrap().gaps.last()
+    }
+    pub fn peak_gap(&self, now: Instant) -> Option<Duration> {
+        self.latest.lock().unwrap().gaps.peak(now)
     }
     fn deliver(&self, mut frame: Frame, previous: &mut Option<CaptureChange>) {
         let threshold = f32::from_bits(self.signature_threshold.load(Ordering::Relaxed));
+        let mut changed = false;
         if threshold.is_finite()
             && let Ok(signature) = crate::video::Video::signature(&frame)
         {
@@ -770,7 +825,7 @@ impl Inbox {
                     let ticks = frame.timestamp.checked_sub(p.timestamp)?;
                     (ticks > 0).then(|| Duration::from_secs_f64(ticks as f64 / 10_000_000.0))
                 });
-                self.unique.fetch_add(1, Ordering::Relaxed);
+                changed = true;
                 *previous = Some(CaptureChange {
                     signature,
                     timestamp: frame.timestamp,
@@ -782,8 +837,14 @@ impl Inbox {
         } else {
             *previous = None;
         }
-        self.captured.fetch_add(1, Ordering::Relaxed);
-        *self.frame.lock().unwrap() = Some(frame);
+        {
+            let mut latest = self.latest.lock().unwrap();
+            latest.gaps.observe(frame.received);
+            latest.counts.received += 1;
+            latest.counts.sampled += u64::from(frame.signature.is_some());
+            latest.counts.changed += u64::from(changed);
+            latest.frame = Some(frame);
+        }
         self.event.signal();
     }
 
@@ -792,10 +853,10 @@ impl Inbox {
     }
 
     pub fn take(&self) -> Option<Frame> {
-        self.frame.lock().unwrap().take()
+        self.latest.lock().unwrap().frame.take()
     }
 
-    fn capture(&self, settings: &Settings, pattern: Option<u32>) -> Result<()> {
+    fn capture(&self, settings: &Settings, pattern: Option<Pattern>) -> Result<()> {
         if let Some(repeat) = pattern {
             return self.pattern(settings, repeat);
         }
@@ -826,7 +887,7 @@ impl Inbox {
         Ok(())
     }
 
-    fn pattern(&self, settings: &Settings, repeat: u32) -> Result<()> {
+    fn pattern(&self, settings: &Settings, pattern: Pattern) -> Result<()> {
         let mode = Mode::pattern(settings);
         let mut deadline = Instant::now();
         let mut sequence = 0;
@@ -849,9 +910,18 @@ impl Inbox {
         }
         while !self.stop.load(Ordering::Relaxed) {
             thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            if matches!(pattern, Pattern::Dropout) && sequence >= (mode.fps() * 2.0).round() as u64
+            {
+                eprintln!("Test pattern · simulated signal loss");
+                while !self.stop.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                return Ok(());
+            }
             let mut bytes = base.clone();
+            let picture = pattern.picture(sequence);
             for (y, row) in bytes.chunks_exact_mut(width * 4).enumerate() {
-                let bar = ((sequence / u64::from(repeat)) as usize * 19 + y / 2) % width;
+                let bar = (picture as usize * 19 + y / 2) % width;
                 let end = (bar + width / 8).min(width);
                 for pixel in row[bar * 4..end * 4].chunks_exact_mut(4) {
                     pixel.copy_from_slice(if y < height / 2 {
@@ -883,6 +953,27 @@ impl Inbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn variable_scene_has_known_distinct_picture_counts() {
+        let pattern = Pattern::VariableCadence;
+        for (phase, expected) in [90, 72, 60, 180, 1, 90].into_iter().enumerate() {
+            let start = phase as u64 * 180;
+            let changes = (start..start + 180)
+                .filter(|&tick| tick == 0 || pattern.picture(tick) != pattern.picture(tick - 1))
+                .count();
+            assert_eq!(changes, expected);
+        }
+    }
+
+    #[test]
+    fn recovery_waits_for_the_open_and_uses_delivery_even_on_still_scenes() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(6);
+        assert!(!reconnect_due(now, None, None));
+        assert!(!reconnect_due(now, Some(start), Some(now)));
+        assert!(reconnect_due(now, Some(start), None));
+        assert!(!reconnect_due(now, Some(now), Some(start)));
+    }
     #[test]
     fn validate_4k_rates_against_the_selected_device() {
         let request = Settings {
@@ -923,12 +1014,10 @@ mod tests {
             catalog: OnceLock::new(),
             worker: Mutex::default(),
             active: Mutex::default(),
-            captured: 0.into(),
-            unique: 0.into(),
             signature_threshold: 0.into(),
             stop: false.into(),
             event: Event::new()?,
-            frame: Mutex::default(),
+            latest: Mutex::default(),
             update: Mutex::default(),
         };
         inbox.track(&settings);
@@ -948,7 +1037,14 @@ mod tests {
                 &mut previous,
             );
         }
-        assert_eq!(inbox.counts(), (60, 30));
+        assert_eq!(
+            inbox.counts(),
+            CaptureCounts {
+                received: 60,
+                sampled: 60,
+                changed: 30
+            }
+        );
         let newest = inbox.take().unwrap();
         assert_eq!(newest.sequence, 60);
         assert!(

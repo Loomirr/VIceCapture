@@ -71,6 +71,9 @@ pub enum FrameTarget {
     #[value(name = "60")]
     #[serde(rename = "60")]
     Fps60,
+    #[value(name = "90")]
+    #[serde(rename = "90")]
+    Fps90,
     #[value(name = "120")]
     #[serde(rename = "120")]
     Fps120,
@@ -81,6 +84,7 @@ impl FrameTarget {
         match self {
             Self::Fixed => None,
             Self::Fps60 => Some(60),
+            Self::Fps90 => Some(90),
             Self::Fps120 => Some(120),
         }
     }
@@ -225,8 +229,10 @@ pub struct Settings {
     #[serde(default = "crate::profiles::defaults")]
     pub profiles: Vec<crate::profiles::Profile>,
     pub preferred_profile: Option<usize>,
+    pub profile_scope: crate::profiles::Scope,
     pub render_adapter: Option<String>,
     pub auto_capture_mode: bool,
+    pub auto_reconnect: bool,
     pub device: String,
     pub width: u32,
     pub height: u32,
@@ -239,6 +245,8 @@ pub struct Settings {
     pub volume_step: u32,
     pub fullscreen: bool,
     pub window_fill: bool,
+    pub remember_window: bool,
+    pub window_placement: Option<WindowPlacement>,
     pub settings_position: Option<[f64; 2]>,
     pub compare_side: OriginalSide,
     pub compare_divider: u32,
@@ -270,6 +278,8 @@ pub struct Settings {
     pub hud_docked: bool,
     pub show_keybinds: bool,
     pub hud_timing: bool,
+    pub hud_pacing: bool,
+    pub hud_compact: bool,
     pub hud_cpu: bool,
     pub hud_memory: bool,
     pub hud_gpu: bool,
@@ -310,8 +320,10 @@ impl Default for Settings {
         Self {
             profiles: crate::profiles::defaults(),
             preferred_profile: None,
+            profile_scope: crate::profiles::Scope::Effects,
             render_adapter: None,
             auto_capture_mode: false,
+            auto_reconnect: true,
             device: "Elgato HD60 X".into(),
             width: 1920,
             height: 1080,
@@ -324,6 +336,8 @@ impl Default for Settings {
             volume_step: 5,
             fullscreen: false,
             window_fill: false,
+            remember_window: false,
+            window_placement: None,
             settings_position: None,
             compare_side: OriginalSide::Left,
             compare_divider: 50,
@@ -355,6 +369,8 @@ impl Default for Settings {
             hud_docked: false,
             show_keybinds: true,
             hud_timing: true,
+            hud_pacing: false,
+            hud_compact: false,
             hud_cpu: true,
             hud_memory: true,
             hud_gpu: true,
@@ -401,6 +417,16 @@ pub struct Args {
     /// Repeat each test image this many times on the simulated capture feed.
     #[arg(long, requires = "test_pattern", value_parser = clap::value_parser!(u32).range(1..=8))]
     pub test_pattern_repeat: Option<u32>,
+    /// Cycle the moving scene through 30, 24, 20, 60 FPS and a still picture on a 60 Hz feed.
+    #[arg(
+        long,
+        requires = "test_pattern",
+        conflicts_with = "test_pattern_repeat"
+    )]
+    pub test_pattern_cadence: bool,
+    /// Interrupt the virtual card after two seconds to test automatic reconnection.
+    #[arg(long, requires = "test_pattern", conflicts_with_all = ["test_pattern_repeat", "test_pattern_cadence"])]
+    pub test_pattern_dropout: bool,
     /// Check the selected mode. Add --seconds to validate live samples without creating a window.
     #[arg(long)]
     pub probe: bool,
@@ -541,9 +567,16 @@ fn parse_test_output(text: &str) -> Result<(u32, u32)> {
 }
 
 impl Args {
-    pub fn pattern_repeat(&self) -> Option<u32> {
-        self.test_pattern
-            .then(|| self.test_pattern_repeat.unwrap_or(1))
+    pub fn pattern(&self) -> Option<crate::capture::Pattern> {
+        self.test_pattern.then(|| {
+            if self.test_pattern_dropout {
+                crate::capture::Pattern::Dropout
+            } else if self.test_pattern_cadence {
+                crate::capture::Pattern::VariableCadence
+            } else {
+                crate::capture::Pattern::Motion(self.test_pattern_repeat.unwrap_or(1))
+            }
+        })
     }
 
     pub fn settings(&self) -> Result<(PathBuf, Settings)> {
@@ -552,6 +585,11 @@ impl Args {
             None => default_config_path(&std::env::current_exe()?)?,
         };
         let mut settings = read(&path)?;
+        self.apply_options(&mut settings)?;
+        Ok((path, settings))
+    }
+
+    pub fn apply_options(&self, settings: &mut Settings) -> Result<()> {
         if let Some(size) = &self.size {
             let (width, height) = size
                 .split_once('x')
@@ -735,7 +773,7 @@ impl Args {
             "HUD coordinates must be between 0 and 1"
         );
         crate::profiles::validate(&settings.profiles)?;
-        Ok((path, settings))
+        Ok(())
     }
 }
 
@@ -759,6 +797,21 @@ pub fn save_runtime_scan(
 }
 
 // Update only placement so moving the panel cannot persist unrelated session overrides.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+pub struct WindowPlacement {
+    pub bounds: [i32; 4],
+    pub maximized: bool,
+}
+
+pub fn save_window(path: &std::path::Path, placement: WindowPlacement) -> Result<()> {
+    let mut saved = read(path)?;
+    if saved.remember_window && saved.window_placement != Some(placement) {
+        saved.window_placement = Some(placement);
+        save(path, &saved)?;
+    }
+    Ok(())
+}
+
 pub fn save_settings_position(path: &std::path::Path, position: Option<[f64; 2]>) -> Result<()> {
     let mut saved = read(path)?;
     saved.settings_position = position;

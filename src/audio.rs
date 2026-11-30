@@ -49,10 +49,10 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    pub fn start(settings: Settings) -> Result<Self> {
+    pub fn start(settings: Settings, muted: bool) -> Result<Self> {
         let controls = Arc::new(Controls {
             volume: AtomicU32::new(settings.volume),
-            muted: AtomicBool::new(false),
+            muted: AtomicBool::new(muted),
             delay_ms: AtomicU32::new(settings.audio_delay_ms),
             stop: Event::new()?,
             state: Mutex::new(String::from("Opening HDMI audio")),
@@ -81,6 +81,12 @@ impl Monitor {
 
     pub fn status(&self) -> String {
         self.controls.state.lock().unwrap().clone()
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(thread::JoinHandle::is_finished)
     }
 }
 

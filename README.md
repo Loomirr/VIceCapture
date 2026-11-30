@@ -23,21 +23,35 @@ The windowed control bar shows keyboard shortcuts on the left. To put FPS, laten
 If you're building from source, use stable Rust with the MSVC toolchain, Visual Studio C++ Build Tools, and the Windows SDK. Run `cargo build --release --locked`, then open `target\release\VIceCapture.exe`.
 
 1. In **Settings → Capture**, choose your video input and audio devices. Select **USB capture mode** to pick a resolution, frame rate, and pixel format reported by the active card. Choose **Apply & save** to switch the live preview. When changing to a different video device, apply that device first to load its list. You can also enter dimensions and fractional rates by hand. The tab shows the native USB mode negotiated with the driver.
-2. In **Frame gen → Output mode**, pick **60 FPS**, **120 FPS**, or **Fixed**. Select **Apply & save**. Press **G** during play to toggle frame generation.
+2. In **Frame gen → Output mode**, pick **60 FPS**, **90 FPS**, **120 FPS**, or **Fixed**. Select **Apply & save**. Press **G** during play to toggle frame generation.
 3. Press **O** for the performance overlay. The baby-blue **Input** shows frames received from the card, with distinct pictures per second underneath. The hot-pink **Output** shows frames submitted to Windows, with your selected target or fixed multiplier underneath. The timing rows show generated FPS, skipped interpolation slots, and original-frame latency. Drag the body of the HUD to move it, or drag an edge or corner to resize it. Release to save the layout. To snap it back to a corner, choose **Settings → HUD → HUD position**.
 
 The console can send **4K60 over HDMI** to an HD60 X and its passthrough display. For the PC preview, this card offers **3840 × 2160 at 25 or 30 FPS** and **2560 × 1440 at up to 60 FPS** over USB. For a 4K preview with 60 FPS output, choose **3840 × 2160 · 30 FPS · NV12** and set the frame generation target to **60 FPS**. A card that advertises a VIce Capture-compatible 4K60 USB mode will show it in the picker. To inspect the driver modes from the command line, run `VIceCapture.exe --list-devices` and `--device "your card" --list-modes`. [Elgato specifications](https://help.elgato.com/hc/en-us/articles/5293216945805-Elgato-Game-Capture-HD60-X-Technical-Specifications)
 
 ## Pick a frame rate
 
-A console can send 60 HDMI frames a second while the game draws 30. Target mode checks for repeated pictures before choosing how much to interpolate.
+A console can send 60 HDMI frames a second while the game draws 30. Press **O** and look below the blue input number for **Est. game FPS**. VIce samples brightness across each captured picture before the preview can replace it, counts changes over about a second, and excludes generated pictures. A frozen scene reads **No picture change**. A moving HUD, capture noise or motion confined to a tiny area can affect the estimate. HDMI carries the final image, so the console’s internal render counter is unavailable.
 
-| Distinct game frames | Target 60 | Target 120 |
-| --- | --- | --- |
-| 30 FPS on a 60 Hz feed | One generated frame between originals | Three generated frames with Maxine or built-in flow |
-| 60 FPS on a 60 Hz feed | Present each original immediately | One generated frame between originals |
+| Distinct pictures on a 60 Hz feed | Target 60 | Target 90 | Target 120 |
+| --- | --- | --- | --- |
+| 30 FPS | 1 generated per original | 2 generated per original | 3 generated per original |
+| 60 FPS | Originals only | 1 generated every other pair | 1 generated per original |
 
-With V-Sync on, the preview fits both targets and fixed multipliers to the display's refresh rate. Choose **Fixed** for a 2×–8× multiplier with native cadence or repeat detection. **Auto** tries NVIDIA Maxine VFG on a compatible GPU, then the built-in optical-flow shader.
+Target mode adjusts interpolation as the picture cadence changes. Maxine VFG and built-in optical flow support the full table. DLSS FG, FSR FG and XeSS-FG can add one picture per pair. V-Sync also caps the target at the display’s refresh rate. Choose **Fixed** for a constant 2×–8× multiplier. **Auto** tries NVIDIA Maxine VFG first on compatible hardware.
+
+Under **Settings → HUD**, enable **Frame pacing graph** to see the last second of application Present intervals. Blue bars are originals, pink bars are generated, and white marks flag skipped interpolation slots. Each bin shows the longest interval in that slice of time, up to 50 ms. XeSS can submit additional frames internally and supplies only their count. Choose **Compact HUD** for one line with output FPS and latency. Hold **F6** to see your detailed readings while playing.
+
+Press **F8** after a hitch to save the largest capture gap, largest application Present gap and skipped FG slots over the last five seconds. Reports are in the `hitches` folder beside your settings file.
+
+Press **P** to save separate setups for 1440p60 and 4K30. **Save profile with → Capture + audio** stores the card, USB format, audio devices, monitor volume and audio delay alongside the picture settings. Press **1–9** to recall one while playing. Choose **Match input** when saving a profile to apply its effects and audio automatically when the card opens that USB mode. The first matching profile in list order wins. Cards that convert several HDMI signals to one USB mode expose only that USB mode to the app. Existing effects-only profiles keep their original behavior.
+
+**Capture → Reconnect automatically** reopens the selected capture and audio devices when frames stop arriving and retries an audio endpoint that disconnects. A steady stream of identical pictures still counts as a connected card, including a “no signal” graphic generated by the card itself.
+
+Turn on **Display → Remember window** to reopen on the last monitor at the same size, including a maximized window. Closing from fullscreen keeps the placement you used before entering fullscreen.
+
+For a repeatable moving-scene test, run `VIceCapture.exe --test-pattern --test-pattern-cadence --background-test --seconds 17 --size 2560x1440 --fps 60 --framegen --engine nvidia --target-fps 90 --no-audio --no-vsync`. The picture changes at 30, 24, 20 and 60 FPS, then holds still, while the virtual card keeps delivering 60 frames per second. The console output reports capture, estimated game, output and generated FPS for each sample.
+
+On an RTX 5070 Ti with a hidden 1440p output, a 60 Hz feed repeating each moving picture twice, Maxine Low and V-Sync off, **Target 90** and **Fixed 3×** both submitted **89.98 FPS**. Original-frame receipt to Present return measured **22.76 ms** and **22.78 ms** at p95, respectively, after the first two seconds. Target 90 with DLSS 5 at 1080p, 50% blend and NIS submitted **90.00 FPS at 22.78 ms p95**. In the mixed-cadence test, Target 90 stayed around 90 through steady 24 and 20 FPS motion. Original-frame latency reached **40.3 ms p95** across the variable run. These are software timings from a synthetic scene.
 
 **Frame gen → VFG rate priority** defaults to **Frame rate**. After repeated missed inference deadlines, VFG can step from High to Medium or Low. Switching models can briefly pause the picture. The overlay shows the active model, and your profile keeps the quality you picked. Choose **Keep quality** to hold that model. If the GPU still runs over budget, VIce Capture can reduce the number of intermediate frames temporarily and retry. A single late frame can skip its slot while later frames in the same pair still get a chance.
 

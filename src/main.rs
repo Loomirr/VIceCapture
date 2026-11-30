@@ -88,7 +88,7 @@ fn diagnostics(args: &Args, settings: Settings) -> Result<()> {
     if args.probe
         && let Some(seconds) = args.seconds
     {
-        let inbox = Inbox::start(settings, args.pattern_repeat())?;
+        let inbox = Inbox::start(settings, args.pattern())?;
         let deadline = Instant::now() + Duration::from_secs(seconds);
         let mut frames = 0;
         let mut last = 0;
@@ -924,7 +924,7 @@ impl Playback {
             // Only retry a later timestep when it can still fit ahead of the original.
             let now = Instant::now();
             while pair.index < multiplier {
-                metrics.skipped += 1;
+                metrics.skip(1);
                 pair.index += 1;
                 pair.when += pair.step;
                 if pair.index < multiplier
@@ -1194,7 +1194,7 @@ impl Playback {
                     metrics,
                 );
             }
-            metrics.skipped += u64::from(slots - 1);
+            metrics.skip(slots - 1);
         }
         if self.owns_presentation() {
             return self.present_xess(
@@ -1275,6 +1275,13 @@ fn scan_nvidia(settings: &mut Settings, config_path: &Path, persist: bool) -> Re
     Ok(summary)
 }
 
+fn open_audio(args: &Args, settings: &Settings, muted: bool) -> Result<Option<audio::Monitor>> {
+    if args.test_pattern || args.no_audio || settings.audio_input == "off" {
+        return Ok(None);
+    }
+    Ok(Some(audio::Monitor::start(settings.clone(), muted)?))
+}
+
 fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()> {
     let _foundation = (!args.test_pattern)
         .then(capture::Foundation::start)
@@ -1305,12 +1312,13 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
     }
     playback.display_height = ui.monitor_height();
     println!("Direct3D: {}", playback.video.adapter);
-    let mut inbox = Inbox::start(settings.clone(), args.pattern_repeat())?;
-    let mut monitor = if args.test_pattern || args.no_audio || settings.audio_input == "off" {
-        None
-    } else {
-        Some(audio::Monitor::start(settings.clone())?)
-    };
+    let mut pattern = args.pattern();
+    let mut inbox = Inbox::start(settings.clone(), pattern)?;
+    let mut monitor = open_audio(&args, &settings, false)?;
+    let mut first_open = true;
+    let mut match_input = true;
+    let mut opened_or_failed = None;
+    let mut next_device_check = Instant::now();
     let timer = Timer::new()?;
     let timed = args.seconds.map(Duration::from_secs);
     let mut end = None;
@@ -1327,6 +1335,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
     let mut next_overlay = Instant::now();
     let mut fullscreen = settings.fullscreen;
     let mut last_waiting = true;
+    let mut hitch_notice = None;
     let mut neural_setup: Option<mpsc::Receiver<Result<()>>> = None;
     loop {
         if !ui.pump() || end.is_some_and(|end| Instant::now() >= end) {
@@ -1336,6 +1345,20 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
             bail!("Timed preview never became ready. {}", playback.rtx_status);
         }
         let mut commands = ui.commands();
+        let now = Instant::now();
+        if commands.is_empty()
+            && settings.auto_reconnect
+            && ((!args.test_pattern && timed.is_none()) || args.test_pattern_dropout)
+            && now >= next_device_check
+        {
+            next_device_check = now + Duration::from_secs(5);
+            if capture::reconnect_due(now, opened_or_failed, inbox.last_delivery()) {
+                commands.push(Command::ReopenCapture);
+            } else if monitor.as_ref().is_some_and(audio::Monitor::stopped) {
+                drop(monitor.take());
+                monitor = open_audio(&args, &settings, muted)?;
+            }
+        }
         if let Some(job) = &neural_setup {
             let result = match job.try_recv() {
                 Ok(result) => Some(result),
@@ -1361,6 +1384,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
         for command in commands {
             next_overlay = Instant::now();
             let was_tracking = settings.stats && settings.hud_timing;
+            let mut apply_settings = None;
             if matches!(
                 command,
                 Command::FrameGen | Command::Rtx | Command::Fullscreen | Command::Scale
@@ -1397,10 +1421,8 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 Command::UseProfile(index) => {
                     let mut next = settings.clone();
                     if ui.panel.is_none() && profiles::recall(&mut next, index) {
-                        playback.effects_changed(&settings, &next);
-                        settings = next;
+                        apply_settings = Some(next);
                         ui.reveal();
-                        redraw = true;
                     }
                 }
                 Command::SetupNeural => {
@@ -1545,6 +1567,23 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     ui.reveal();
                 }
                 Command::Stats => settings.stats = !settings.stats,
+                Command::ReopenCapture => {
+                    playback.cancel_trial(&settings, "Test canceled · capture disconnected");
+                    apply_settings = Some(settings.clone());
+                }
+                Command::HudPeek(held) => ui.view(|v| v.hud_peek = held),
+                Command::BookmarkHitch => {
+                    let now = Instant::now();
+                    let message = metrics
+                        .bookmark(config_path, inbox.peak_gap(now), now)
+                        .unwrap_or_else(|e| format!("Hitch save failed · {e}"));
+                    if let Some(panel) = &ui.panel {
+                        panel.note(&message);
+                    }
+                    ui.view(|v| v.signal = message.clone());
+                    ui.reveal();
+                    hitch_notice = Some((now, message));
+                }
                 Command::PlaceHud(position, scale) => {
                     settings.stats_corner = config::Corner::Custom;
                     settings.hud_position = position;
@@ -1579,56 +1618,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                             Ok(()) => {
                                 playback
                                     .cancel_trial(&settings, "Test canceled · settings applied");
-                                let source_changed = next.device != settings.device
-                                    || next.width != settings.width
-                                    || next.height != settings.height
-                                    || next.fps != settings.fps
-                                    || next.pixel_format != settings.pixel_format
-                                    || next.auto_capture_mode != settings.auto_capture_mode;
-                                if source_changed {
-                                    inbox = Inbox::replace(
-                                        next.clone(),
-                                        args.pattern_repeat(),
-                                        Some(inbox.clone()),
-                                    )?;
-                                    playback.generation = Generation::Off;
-                                    playback.mode = None;
-                                    playback.configure_neural(&next);
-                                    ui.source_size = None;
-                                    playback.native_mode = None;
-                                    playback.previous = None;
-                                    playback.signature = None;
-                                    playback.scheduled = None;
-                                    playback.last_image = None;
-                                    playback.last_sequence = 0;
-                                    playback.last_enhanced = false;
-                                    playback.configure_rtx(&next);
-                                    reported_fault = None;
-                                    signal = "Opening capture…".into();
-                                    ui.view(|v| {
-                                        v.signal = signal.clone();
-                                        v.warning = false;
-                                    });
-                                    metrics.reset_rates((0, 0));
-                                } else {
-                                    playback.effects_changed(&settings, &next);
-                                }
-                                if next.audio_input != settings.audio_input
-                                    || next.audio_output != settings.audio_output
-                                {
-                                    drop(monitor.take());
-                                    if !args.test_pattern
-                                        && !args.no_audio
-                                        && next.audio_input != "off"
-                                    {
-                                        monitor = Some(audio::Monitor::start(next.clone())?);
-                                    }
-                                }
-                                settings = next;
-                                if let Some(panel) = &mut ui.panel {
-                                    panel.saved(&settings)?;
-                                }
-                                redraw = true;
+                                apply_settings = Some(next);
                             }
                             Err(error) => {
                                 if let Some(panel) = &ui.panel {
@@ -1639,6 +1629,70 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     }
                 }
                 Command::Redraw => redraw = true,
+            }
+            if let Some(next) = apply_settings {
+                let source_changed = next.device != settings.device
+                    || next.width != settings.width
+                    || next.height != settings.height
+                    || next.fps != settings.fps
+                    || next.pixel_format != settings.pixel_format
+                    || next.auto_capture_mode != settings.auto_capture_mode;
+                let recovering = matches!(command, Command::ReopenCapture);
+                if source_changed || recovering {
+                    if recovering {
+                        eprintln!("Reopening selected capture and audio devices");
+                        if args.test_pattern_dropout {
+                            pattern = Some(capture::Pattern::Motion(2));
+                        }
+                    }
+                    opened_or_failed = None;
+                    match_input = recovering
+                        || (!matches!(command, Command::UseProfile(_))
+                            && !next.preferred_profile.is_some_and(|i| {
+                                next.profiles
+                                    .get(i)
+                                    .is_some_and(|p| p.matches_inputs(&next))
+                            }));
+                    inbox = Inbox::replace(next.clone(), pattern, Some(inbox.clone()))?;
+                    playback.generation = Generation::Off;
+                    playback.mode = None;
+                    playback.configure_neural(&next);
+                    ui.source_size = None;
+                    playback.native_mode = None;
+                    playback.previous = None;
+                    playback.signature = None;
+                    playback.scheduled = None;
+                    playback.last_image = None;
+                    playback.last_sequence = 0;
+                    playback.last_enhanced = false;
+                    playback.configure_rtx(&next);
+                    reported_fault = None;
+                    signal = if recovering {
+                        "Reconnecting capture…"
+                    } else {
+                        "Opening capture…"
+                    }
+                    .into();
+                    ui.view(|v| {
+                        v.signal = signal.clone();
+                        v.warning = false;
+                    });
+                    metrics.reset_rates(Default::default());
+                } else {
+                    playback.effects_changed(&settings, &next);
+                }
+                if recovering
+                    || next.audio_input != settings.audio_input
+                    || next.audio_output != settings.audio_output
+                {
+                    drop(monitor.take());
+                    monitor = open_audio(&args, &next, muted)?;
+                }
+                settings = next;
+                if !recovering && let Some(panel) = &mut ui.panel {
+                    panel.saved(&settings)?;
+                }
+                redraw = true;
             }
             inbox.track(&settings);
             if was_tracking != (settings.stats && settings.hud_timing) {
@@ -1669,6 +1723,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 };
                 view.volume = settings.volume;
                 view.muted = muted;
+                view.compact_hud = settings.hud_compact;
                 view.profile = crate::profiles::active(&settings);
                 view.comparing = playback.compare;
                 view.compare_side = settings.compare_side;
@@ -1685,7 +1740,39 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
         if let Some(update) = inbox.take_update() {
             match update {
                 Update::Ready(name, native, mode) => {
+                    opened_or_failed = Some(Instant::now());
+                    reported_fault = None;
                     println!("{name}: {native} → {mode}");
+                    let mut next = settings.clone();
+                    if match_input
+                        && let Some(i) = profiles::recall_input(
+                            &mut next,
+                            inbox.catalog.get().map_or("", |c| c.device_id.as_str()),
+                            &name,
+                            native,
+                        )
+                    {
+                        if first_open {
+                            args.apply_options(&mut next)?;
+                        }
+                        if (settings.audio_input.as_str(), &settings.audio_output)
+                            != (next.audio_input.as_str(), &next.audio_output)
+                        {
+                            drop(monitor.take());
+                            monitor = open_audio(&args, &next, muted)?;
+                        }
+                        if let Some(audio) = &monitor {
+                            audio.set(next.volume, muted, next.audio_delay_ms);
+                        }
+                        settings = next;
+                        inbox.track(&settings);
+                        println!("Input profile · {}", settings.profiles[i].name);
+                        if let Some(panel) = &mut ui.panel {
+                            panel.saved(&settings)?;
+                        }
+                    }
+                    first_open = false;
+                    match_input = true;
                     playback.set_mode(mode, &settings)?;
                     ui.source_size = Some((mode.width, mode.height));
                     next_overlay = Instant::now();
@@ -1698,6 +1785,15 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     );
                     ui.view(|view| {
                         view.source = name;
+                        view.volume = settings.volume;
+                        view.target = settings.target_fps;
+                        view.fg_multiplier = if settings.engine.experimental() {
+                            2
+                        } else {
+                            settings.fg_multiplier
+                        };
+                        view.scale = playback.preview_filter(&settings);
+                        view.profile = profiles::active(&settings);
                         view.signal = signal.clone();
                         view.warning = false;
                         view.framegen = playback.interpolating(&settings);
@@ -1707,6 +1803,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     });
                 }
                 Update::Fault(error) => {
+                    opened_or_failed = Some(Instant::now());
                     eprintln!("{error}");
                     reported_fault = Some(error);
                     ui.view(|view| {
@@ -1860,7 +1957,18 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 redraw = true;
             }
         }
-        if let Some((rates, lag)) = metrics.update(inbox.counts()) {
+        if let Some((rates, lag, plot)) =
+            metrics.update(|| inbox.counts(), settings.stats && settings.hud_pacing)
+        {
+            if args.background_test {
+                println!(
+                    "Capture {:.1} FPS · {} · Output {:.1} FPS · Generated {:.1} FPS",
+                    rates.input,
+                    rates.game_label(),
+                    rates.output,
+                    rates.generated
+                );
+            }
             ui.view(|v| {
                 v.framegen = playback.interpolating(&settings);
                 v.xess_presentation = playback.owns_presentation();
@@ -1887,6 +1995,12 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
             if settings.stats {
                 let mut rows = vec![];
                 let mut dock_stats = Vec::new();
+                if let Some((_, message)) = hitch_notice
+                    .as_ref()
+                    .filter(|(when, _)| when.elapsed() < Duration::from_secs(8))
+                {
+                    rows.push(message.clone());
+                }
                 if settings.hud_timing {
                     if settings.hud_docked {
                         dock_stats.push(format!("Latency p95  {lag}"));
@@ -1900,11 +2014,9 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                         format!("Receive → Present p95 {lag}"),
                         playback.generation_status(&settings),
                     ]);
-                    let requested_rate = settings
-                        .target_fps
-                        .fps()
-                        .map(f64::from)
-                        .unwrap_or(rates.unique * f64::from(settings.fg_multiplier));
+                    let requested_rate = settings.target_fps.fps().map(f64::from).unwrap_or(
+                        rates.game.unwrap_or(rates.input) * f64::from(settings.fg_multiplier),
+                    );
                     if settings.vsync
                         && playback.refresh > 0
                         && requested_rate > f64::from(playback.refresh) + 1.0
@@ -1947,10 +2059,16 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                         ));
                     }
                 }
-                if rows.is_empty() {
+                if rows.is_empty() && plot.is_none() {
                     rows.push("No HUD metrics selected".into());
                 }
-                ui.set_stats(rows, settings.hud_timing.then_some(rates), dock_stats);
+                ui.set_stats(
+                    rows,
+                    settings.hud_timing.then_some(rates),
+                    dock_stats,
+                    plot,
+                    format!("Output {:.1} FPS  ·  p95 {lag}", rates.output),
+                );
             }
         }
         if ui.layout_changed() || Instant::now() >= next_overlay {
@@ -1985,6 +2103,14 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
         }
     }
     inbox.stop.store(true, Ordering::Relaxed);
+    if settings.remember_window
+        && !args.background_test
+        && timed.is_none()
+        && let Some(placement) = ui.closed_window_placement()
+        && let Err(error) = config::save_window(config_path, placement)
+    {
+        eprintln!("Saving window position: {error:#}");
+    }
     if let Some(expected) = args.test_output_size {
         let actual = playback.video.presentation_size();
         anyhow::ensure!(
