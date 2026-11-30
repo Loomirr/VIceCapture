@@ -4,6 +4,7 @@ use std::{collections::VecDeque, time::Instant};
 
 pub(super) struct Tap {
     size: (u32, u32),
+    encoder: Option<crate::nvidia::encoder::Worker>,
     packed: Texture,
     clean: Option<Texture>,
     shader: ID3D11PixelShader,
@@ -14,7 +15,13 @@ pub(super) struct Tap {
 }
 impl Tap {
     fn new(v: &Video, mode: Mode, opt: CaptureOptions) -> Result<Self> {
-        let height = if opt.hd { 720 } else { 360 };
+        let height = if opt.nvenc {
+            1080
+        } else if opt.hd {
+            720
+        } else {
+            360
+        };
         let width = height * 16 / 9;
         let factor = (width as f64 / mode.width as f64).min(height as f64 / mode.height as f64);
         let w = ((mode.width as f64 * factor).round() as u32 / 4 * 4).max(4);
@@ -48,6 +55,9 @@ impl Tap {
             )?;
             Ok(Self {
                 size: (w, h),
+                encoder: opt
+                    .nvenc
+                    .then(|| crate::nvidia::encoder::Worker::new(v.luid, w, h)),
                 packed,
                 clean,
                 slots,
@@ -148,6 +158,7 @@ impl Tap {
                 h,
                 pixels: bytes.into(),
                 nv12: true,
+                encoded: None,
             }))
         }
     }
@@ -160,7 +171,14 @@ impl Video {
         self.replay_error = None;
     }
     pub fn replay_frame(&mut self) -> Option<Shot> {
-        match self.tap.as_mut()?.read(&self.context) {
+        let tap = self.tap.as_mut()?;
+        let result = tap
+            .read(&self.context)
+            .and_then(|image| match &mut tap.encoder {
+                Some(encoder) => encoder.poll(image),
+                None => Ok(image),
+            });
+        match result {
             Ok(v) => v,
             Err(e) => {
                 self.fail_replay(e);

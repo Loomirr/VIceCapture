@@ -18,6 +18,14 @@ pub struct Effects {
     #[serde(default)]
     smart_strength: u32,
     #[serde(default)]
+    sharpen: crate::config::Sharpen,
+    #[serde(default = "default_sharpen_strength")]
+    sharpen_strength: u32,
+    #[serde(default = "default_sharpen_radius")]
+    sharpen_radius: u32,
+    #[serde(default = "default_sharpen_threshold")]
+    sharpen_threshold: u32,
+    #[serde(default)]
     color_look: crate::looks::Look,
     #[serde(default = "crate::config::default_color_strength")]
     color_strength: u32,
@@ -66,11 +74,24 @@ fn default_rate_priority() -> bool {
     true
 }
 
+fn default_sharpen_strength() -> u32 {
+    50
+}
+fn default_sharpen_radius() -> u32 {
+    1
+}
+fn default_sharpen_threshold() -> u32 {
+    4
+}
 impl Effects {
     pub fn capture(settings: &Settings) -> Self {
         Self {
             subtitle_region: settings.subtitle_region,
             smart_strength: settings.smart_strength,
+            sharpen: settings.sharpen,
+            sharpen_strength: settings.sharpen_strength,
+            sharpen_radius: settings.sharpen_radius,
+            sharpen_threshold: settings.sharpen_threshold,
             color_look: settings.color_look,
             color_strength: settings.color_strength,
             cube_path: settings.cube_path.clone(),
@@ -105,6 +126,10 @@ impl Effects {
     pub fn apply(&self, settings: &mut Settings) {
         settings.subtitle_region = self.subtitle_region;
         settings.smart_strength = self.smart_strength;
+        settings.sharpen = self.sharpen;
+        settings.sharpen_strength = self.sharpen_strength;
+        settings.sharpen_radius = self.sharpen_radius;
+        settings.sharpen_threshold = self.sharpen_threshold;
         settings.color_look = self.color_look;
         settings.color_strength = self.color_strength;
         settings.cube_path = self.cube_path.clone();
@@ -137,6 +162,9 @@ impl Effects {
     }
     fn valid(&self) -> bool {
         self.smart_strength <= 100
+            && self.sharpen_strength <= 100
+            && (1..=4).contains(&self.sharpen_radius)
+            && self.sharpen_threshold <= 100
             && self.night_strength <= 100
             && self.color_strength <= 100
             && (2..=8).contains(&self.fg_multiplier)
@@ -234,6 +262,10 @@ pub fn defaults() -> Vec<Profile> {
     let direct = Effects {
         subtitle_region: crate::looks::default_subtitle_region(),
         smart_strength: 0,
+        sharpen: crate::config::Sharpen::Off,
+        sharpen_strength: 50,
+        sharpen_radius: 1,
+        sharpen_threshold: 4,
         color_look: Default::default(),
         color_strength: crate::config::default_color_strength(),
         cube_path: String::new(),

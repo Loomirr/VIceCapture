@@ -60,6 +60,13 @@ fn compile_nis() -> io::Result<()> {
 }
 
 fn main() -> std::io::Result<()> {
+    println!("cargo:rerun-if-changed=effects/nvenc.cpp");
+    println!("cargo:rerun-if-changed=third_party/nvenc/nvEncodeAPI.h");
+    cc::Build::new()
+        .cpp(true)
+        .file("effects/nvenc.cpp")
+        .include("third_party/nvenc")
+        .compile("vice_nvenc");
     compile_nis()?;
     println!("cargo:rerun-if-changed=assets/VIceCapture.ico");
     println!("cargo:rerun-if-changed=assets/wordmark.ico");

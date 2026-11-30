@@ -121,6 +121,7 @@ enum Generation {
     Off,
     Nvidia(Box<nvidia::Vfg>),
     Vendor(experimental::Vendor),
+    Fruc(Box<nvidia::fruc::Fruc>),
     OpticalFlow,
 }
 
@@ -136,6 +137,7 @@ impl Generation {
         match self {
             Self::Off => "Frame generation off",
             Self::Vendor(v) => v.label(),
+            Self::Fruc(_) => "NVIDIA NvOFFRUC 2×",
             Self::Nvidia(_) => "NVIDIA VFG",
             Self::OpticalFlow => "GPU optical flow",
         }
@@ -149,6 +151,16 @@ impl Generation {
     ) -> Result<Self> {
         if !settings.framegen {
             return Ok(Self::Off);
+        }
+        if settings.engine == Engine::Nvoffruc {
+            let path = nvidia::find_sdk(
+                settings.sdk_dir.as_deref(),
+                settings
+                    .nvidia_runtimes
+                    .as_ref()
+                    .and_then(|r| r.vfg.as_deref()),
+            )?;
+            return Ok(Self::Fruc(nvidia::fruc::Fruc::new(video, mode, &path)?));
         }
         if settings.engine.experimental() {
             if settings.engine == Engine::Xess && settings.rtx {
@@ -205,6 +217,10 @@ impl Generation {
     fn generate(&mut self, video: &Video, pair: &Scheduled, settings: &Settings) -> Result<()> {
         match self {
             Self::Vendor(v) => v.generate(video, pair, settings.quality),
+            Self::Fruc(f) => f.generate(
+                (pair.previous.index, pair.previous.input.sequence),
+                (pair.anchor.index, pair.anchor.input.sequence),
+            ),
             Self::Nvidia(vfg) => vfg.generate(
                 video,
                 (pair.previous.index, pair.previous.input.sequence),
@@ -457,6 +473,16 @@ impl Playback {
 
     fn effects_changed(&mut self, before: &Settings, next: &Settings) {
         if (
+            before.sharpen,
+            before.sharpen_strength,
+            before.sharpen_radius,
+            before.sharpen_threshold,
+        ) != (
+            next.sharpen,
+            next.sharpen_strength,
+            next.sharpen_radius,
+            next.sharpen_threshold,
+        ) || (
             before.smart_strength,
             before.color_look,
             before.color_strength,
@@ -869,6 +895,7 @@ impl Playback {
         } else {
             video::Picture::Capture
         };
+        self.video.bypass_sharpen = self.compare && !settings.compare_filter;
         self.video.fresh_presentation = input.is_some();
         let submitted = self.video.present(
             image,
@@ -1015,6 +1042,7 @@ impl Playback {
         redraw: bool,
     ) -> Result<bool> {
         self.redraw_xess_compare = false;
+        self.video.bypass_sharpen = self.compare && !settings.compare_filter;
         let mask = self
             .video
             .presentation_mask(self.comparison(settings), anchor.index)?;
@@ -1421,6 +1449,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
             replay.push(shot);
         }
         if let Some(err) = playback.video.replay_error.take() {
+            replay.configure(Default::default());
             ui.notice(&err);
         }
         if let Some(clip) = replay.take_clip(Instant::now(), false) {
@@ -1732,7 +1761,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                         match replay.mark(Instant::now()) {
                             Ok(()) => ui.notice(&format!(
                                 "Clip marked · {} s after press",
-                                settings.clip_after
+                                replay::CaptureOptions::from_settings(&settings).after
                             )),
                             Err(e) => ui.notice(&e.to_string()),
                         }

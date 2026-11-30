@@ -29,6 +29,8 @@ Picture and motion
 Gameplay tools
   F10 > Picture has Smart upscale strength and SDR color looks. Set the
   preview filter to Linear for adaptive edge scaling when enlarging a frame.
+  Picture > Final sharpening adds AMD CAS or luma unsharp to any preview
+  filter. Set the strength, and tune radius and threshold for luma unsharp.
   Warm film, Cool night and custom 3D .cube LUTs have a 0-100% blend.
   Alt-drag tightly around a visible minimap border. Protection switches off
   when the sampled border disappears. In Picture, enable subtitle protection
@@ -45,12 +47,20 @@ Gameplay tools
   compare divider stay out of clips. MP4 export uses H.264 and, when HDMI
   audio is available, AAC. At 720p30 allow about 40 MiB of RAM per second of
   moving picture. An open review or export can hold another clip in memory.
+  For longer clips on NVIDIA, enable Instant replay and choose NVENC replay >
+  1080p60. Set its rewind history (5-120 seconds), time before F4 (0-120)
+  and time after F4 (0-60). The encoder runs while you play. F9 uses small
+  thumbnails to scrub. Saved videos and stills retain recording resolution.
   Display > Save folder changes where screenshots and clips are saved.
   The default is your Windows Videos folder under VIce Capture.
   Display > Night audio controls quiet-sound gain and peak compression.
   Zero disables it. Clips retain the original game mix and ignore local mute.
 
 Optional NVIDIA features
+  To try NvOFFRUC at 2x, run Set up NvOFFRUC.ps1 from the app folder. It
+  downloads the pinned NVEnc 9.43 x64 archive (273 MiB) and installs three
+  verified DLLs under runtime/fruc. Select the engine in F10 > Frame gen.
+
   The ZIP includes NVIDIA VFG, RTX Video Super Resolution and DLSS Frame
   Generation. VIce finds these automatically on a compatible NVIDIA GPU.
   For 3x, pick Frame gen > NVIDIA VFG > Fixed > 3x. DLSS FG supports 2x

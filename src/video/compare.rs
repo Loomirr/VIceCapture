@@ -390,6 +390,211 @@ mod tests {
         })
     }
 
+    #[test]
+    #[ignore = "requires an explicitly selected hardware adapter"]
+    fn independent_sharpening_changes_soft_detail_and_preserves_flat_colors() -> Result<()> {
+        use crate::config::Sharpen;
+        hidden_video(|mut v| {
+            let mut settings = Settings {
+                width: 640,
+                height: 360,
+                ..Default::default()
+            };
+            let mode = Mode::pattern(&settings);
+            let mut b = [55, 97, 140, 255].repeat(640 * 360);
+            for y in 72..288 {
+                for x in 128..512 {
+                    let value = [61u8, 65, 76, 102, 151, 159, 151, 94][(x / 2) % 8];
+                    let i = (y * 640 + x) * 4;
+                    b[i..i + 3].fill(value);
+                }
+            }
+            v.set_mode(mode)?;
+            v.upload(&Frame::from_pattern(mode, b, 0), 0)?;
+            let mut draw = |s: &Settings| -> Result<Vec<u8>> {
+                v.configure_treatment(s)?;
+                v.render(
+                    Some(Image::Anchor(0)),
+                    Picture::Capture,
+                    Scale::Linear,
+                    0,
+                    None,
+                )?;
+                readback(&v, &unsafe {
+                    v.swap_chain.GetBuffer::<ID3D11Texture2D>(0)?
+                })
+            };
+            let plain = draw(&settings)?;
+            for kind in [Sharpen::Cas, Sharpen::Luma] {
+                settings.sharpen = kind;
+                settings.sharpen_strength = 0;
+                assert_eq!(draw(&settings)?, plain);
+                settings.sharpen_strength = 95;
+                settings.sharpen_threshold = 0;
+                let sharpened = draw(&settings)?;
+                assert_eq!(plain[..4], sharpened[..4]);
+                assert_ne!(plain, sharpened);
+                if kind == Sharpen::Luma {
+                    settings.sharpen_radius = 3;
+                    assert_ne!(draw(&settings)?, sharpened);
+                    settings.sharpen_threshold = 100;
+                    assert_eq!(draw(&settings)?, plain);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires local NVIDIA VFG and NvOFFRUC runtimes"]
+    fn optical_flow_midpoints_against_a_known_moving_picture() -> Result<()> {
+        let sdk = crate::nvidia::find_sdk(None, None)?;
+        hidden_video(|mut v| {
+            let (w, h) = (1280, 720);
+            let mode = Mode::pattern(&Settings {
+                width: w,
+                height: h,
+                ..Default::default()
+            });
+            v.set_mode(mode)?;
+            // An independently moving textured card occludes and reveals a stationary grid.
+            let pixels = |t: u32| {
+                let mut image = Vec::with_capacity((w * h * 4) as usize);
+                for y in 0..h {
+                    for x in 0..w {
+                        let left = 130 + t * 6;
+                        let value = if (left..left + 260).contains(&x) && (170..430).contains(&y) {
+                            132 + (((x - left) / 11 + y / 9) % 4) * 22
+                        } else {
+                            32 + ((x / 32 + y / 24) % 2) * 50
+                        };
+                        image.extend_from_slice(&[
+                            value as u8,
+                            (value + 7) as u8,
+                            (value + 12) as u8,
+                            255,
+                        ]);
+                    }
+                }
+                image
+            };
+            for engine in [Engine::Nvidia, Engine::Nvoffruc] {
+                let settings = Settings {
+                    framegen: true,
+                    engine,
+                    sdk_dir: Some(sdk.clone()),
+                    quality: crate::config::Quality::Low,
+                    fg_multiplier: 2,
+                    ..Default::default()
+                };
+                let mut generator = crate::Generation::start(&mut v, mode, &settings, h)?;
+                v.upload(&Frame::from_pattern(mode, pixels(0), 0), 0)?;
+                let mut error = 0u64;
+                let mut held = 0u64;
+                let mut total = 0u64;
+                for n in 1..=12u32 {
+                    let cur = (n % 2) as usize;
+                    let prev = 1 - cur;
+                    let before = pixels(n * 2 - 2);
+                    let truth = pixels(n * 2 - 1);
+                    v.upload(&Frame::from_pattern(mode, pixels(n * 2), u64::from(n)), cur)?;
+                    let a = (prev, u64::from(n - 1));
+                    let b = (cur, u64::from(n));
+                    match &mut generator {
+                        crate::Generation::Nvidia(f) => f.generate(&v, a, b, 1, 2, false)?,
+                        crate::Generation::Fruc(f) => f.generate(a, b)?,
+                        _ => unreachable!(),
+                    }
+                    let generated = readback(&v, v.textures().unwrap()[2])?;
+                    for y in 155..445 {
+                        for x in 100..580 {
+                            let i = ((y * w + x) * 4) as usize;
+                            error += u64::from(generated[i + 1].abs_diff(truth[i + 1]));
+                            held += u64::from(before[i + 1].abs_diff(truth[i + 1]));
+                            total += 1;
+                        }
+                    }
+                }
+                eprintln!(
+                    "{engine:?} moving ROI midpoint mean absolute luma-channel error {:.3} / 255, held input {:.3}",
+                    error as f64 / total as f64,
+                    held as f64 / total as f64
+                );
+                assert!(
+                    error < held,
+                    "{engine:?} did not improve upon repeating the older picture"
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly selected NVIDIA hardware encoder"]
+    fn nvenc_trim_exports_full_resolution_video_still_and_audio() -> Result<()> {
+        hidden_video(|v| {
+            let mut ring = crate::replay::Replay::default();
+            ring.configure(crate::replay::CaptureOptions {
+                seconds: 10,
+                nvenc: true,
+                ..Default::default()
+            });
+            let (w, h) = (1920, 1080);
+            let mut encoder = crate::nvidia::encoder::Worker::new(v.luid, w, h);
+            let start = Instant::now();
+            let raw = |base: u8| {
+                let mut data = vec![128u8; (w * h * 3 / 2) as usize];
+                data[..(w * h / 2) as usize].fill(base);
+                data[(w * h / 2) as usize..(w * h) as usize].fill(188);
+                std::sync::Arc::<[u8]>::from(data)
+            };
+            let colors = [raw(51), raw(83)];
+            for i in 0..306 {
+                let shot = crate::replay::Shot {
+                    time: start + Duration::from_secs_f64(i as f64 / 60.),
+                    w,
+                    h,
+                    pixels: colors[i % 2].clone(),
+                    nv12: true,
+                    encoded: None,
+                };
+                let mut received = encoder.poll(Some(shot))?;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while received.is_none() {
+                    anyhow::ensure!(Instant::now() < deadline, "Encoder timed out");
+                    std::thread::sleep(Duration::from_millis(1));
+                    received = encoder.poll(None)?;
+                }
+                ring.push(received.unwrap());
+            }
+            ring.sound.add(start, 48000, vec![1200; 6 * 48000 * 2]);
+            let clip = ring.snapshot()?.trim(2, 303)?;
+            let folder =
+                std::env::temp_dir().join(format!("vice-nvenc-smoke-{}", std::process::id()));
+            let path = clip.export(&folder, 0, true)?;
+            crate::replay::verify_export(&path)?;
+            let bmp = clip.export(&folder, 0, false)?;
+            let data = std::fs::read(&bmp)?;
+            assert_eq!(u32::from_le_bytes(data[18..22].try_into()?), w);
+            assert_eq!(u32::from_le_bytes(data[22..26].try_into()?), h);
+            let pixel = |x: u32, y: u32| data[(54 + ((h - 1 - y) * w + x) * 4) as usize];
+            assert!(
+                pixel(40, 40).abs_diff(41) < 7,
+                "Decoded top {}",
+                pixel(40, 40)
+            );
+            assert!(
+                pixel(40, 1000).abs_diff(200) < 7,
+                "Decoded bottom {}",
+                pixel(40, 1000)
+            );
+            std::fs::remove_file(bmp)?;
+            std::fs::remove_file(path)?;
+            std::fs::remove_dir(folder)?;
+            Ok(())
+        })
+    }
+
     fn pattern(mode: Mode, step: u8) -> Frame {
         let mut data = Vec::with_capacity((mode.width * mode.height * 4) as usize);
         for y in 0..mode.height {

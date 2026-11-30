@@ -12,7 +12,7 @@ from pathlib import Path
 from statistics import median
 import subprocess
 
-def run_viewer(command, media, mark):
+def run_viewer(command, media, mark, warmup=4):
     class Memory(Structure):
         _fields_ = [("cb", wintypes.DWORD), ("faults", wintypes.DWORD)] + [
             (key, c_size_t) for key in ("peak", "working", "pqpeak", "pq", "nppeak", "np", "page", "pagepeak")]
@@ -36,7 +36,7 @@ def run_viewer(command, media, mark):
             if not stable.wait(25):
                 p.kill()
                 raise RuntimeError("No steady 90 FPS preview: " + "".join(log))
-            time.sleep(4)
+            time.sleep(warmup)
             hwnd = None
             while hwnd := user.FindWindowExW(None, hwnd, "ViceCapture.Main", None):
                 pid = wintypes.DWORD()
@@ -83,6 +83,18 @@ def measure(args):
                      clean720=dict(replay_seconds=10,replay_hd=True),
                      enhanced720=dict(replay_seconds=10,replay_hd=True,replay_effects=True),
                      export720=dict(replay_seconds=10,replay_hd=True,replay_effects=True))
+    if args.nvidia_features:
+        config.update(neural=True, neural_height=1080, neural_strength=50,
+                      quality="low", sharpen="off", replay_nvenc=False)
+        nvenc = dict(replay_seconds=5,replay_nvenc=True,replay_effects=True,nvenc_history=60,
+                     nvenc_before=args.pre_roll,nvenc_after=2)
+        cases = dict(vfg60=dict(fg_multiplier=2),fruc60=dict(fg_multiplier=2,engine="nvoffruc"),
+                     baseline={},cas=dict(sharpen="cas",sharpen_strength=65),
+                     luma=dict(sharpen="luma",sharpen_strength=65),
+                     nvenc=nvenc, nvenc_cas=dict(**nvenc,sharpen="cas",sharpen_strength=65),
+                     nvenc_luma=dict(**nvenc,sharpen="luma",sharpen_strength=65))
+    if args.case:
+        cases = {key: cases[key] for key in args.case}
     results = []
     for n in range(args.repeats):
         for key in list(cases)[::1 if n%2==0 else -1]:
@@ -102,21 +114,26 @@ def measure(args):
                    "--render-adapter",args.adapter,"--no-vsync","--no-audio","--seconds",
                    str(args.seconds),"--timing-csv",str(entries)]
             before = set(media.glob("*.mp4"))
-            code, log, peak = run_viewer(cmd, media, key=="export720")
+            mark = key == "export720" or case.get("replay_nvenc", False)
+            code, log, peak = run_viewer(cmd, media, mark, args.pre_roll+1 if case.get("replay_nvenc") else 4)
             (out / f"{name}.log").write_text(log,encoding="utf-8")
             if code or args.adapter not in log or any(t in log for t in ["unavailable","interrupted","Capture format error"]):
                 raise RuntimeError(log)
-            if key=="export720" and not any(".partial." not in p.name for p in set(media.glob("*.mp4"))-before):
+            if mark and not any(".partial." not in p.name for p in set(media.glob("*.mp4"))-before):
                 raise RuntimeError("F4 did not finalize an MP4")
             gpu=re.search(r"GPU replay samples · (\d+) original · (\d+) generated",log)
             if case.get("replay_hd") and (not gpu or sum(map(int,gpu.groups())) < (args.seconds-2)*25):
                 raise RuntimeError("720p30 replay did not keep pace: "+log)
+            encoded=re.search(r"NVENC replay · (\d+) encoded · (\d+) queue drops",log)
+            if case.get("replay_nvenc") and (not encoded or int(encoded[1]) < (args.seconds-2)*50):
+                raise RuntimeError("1080p60 hardware recording did not keep pace: "+log)
             with entries.open(encoding="utf-8") as f:
                 rows=[r for r in csv.DictReader(f) if float(r["present_return_ms"])>=2000]
             times=[float(r["present_return_ms"]) for r in rows]
             latency=sorted(float(r["receive_to_present_ms"]) for r in rows if r["kind"]=="original")
             result=dict(case=key,run=n+1,output_fps=(len(rows)-1)*1000/(times[-1]-times[0]),
                         p50_ms=median(latency),p95_ms=latency[math.ceil(len(latency)*.95)-1],
+                        encoded=int(encoded[1]) if encoded else None, queue_drops=int(encoded[2]) if encoded else None,
                         presentations=len(rows),originals=len(latency),peak_working_mib=peak,
                         replay_samples=[int(x) for x in gpu.groups()] if gpu else [])
             results.append(result)
@@ -131,5 +148,8 @@ if __name__=="__main__":
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--seconds",type=int,default=12)
     p.add_argument("--replay", action="store_true",help="Compare replay quality, enhanced recording and F4 export")
+    p.add_argument("--nvidia-features",action="store_true",help="Measure NvOFFRUC, VFG, sharpening and 1080p60 NVENC")
+    p.add_argument("--pre-roll",type=int,default=3,help="Seconds before F4 for NVENC benchmark")
+    p.add_argument("--case", action="append", help="Run only this named benchmark case (repeatable)")
     p.add_argument("--repeats",type=int,default=2)
     measure(p.parse_args())

@@ -47,7 +47,7 @@ const FSR_SHADER: &str = concat!(
 const COLOR: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 
 #[derive(Clone)]
-struct Texture {
+pub(crate) struct Texture {
     raw: ID3D11Texture2D,
     view: Option<ID3D11ShaderResourceView>,
     target: Option<ID3D11RenderTargetView>,
@@ -116,6 +116,9 @@ pub struct Video {
     swap_chain: IDXGISwapChain2,
     back_buffer: Option<ID3D11RenderTargetView>,
     replay_view: Option<ID3D11ShaderResourceView>,
+    pub bypass_sharpen: bool,
+    sharpening: Option<(ID3D11PixelShader, u32, u32)>,
+    sharpen_target: Option<(Texture, (u32, u32))>,
     tap: Option<replay::Tap>,
     replay_options: crate::replay::CaptureOptions,
     pub replay_error: Option<String>,
@@ -397,6 +400,9 @@ impl Video {
                 swap_chain,
                 back_buffer,
                 replay_view: None,
+                bypass_sharpen: false,
+                sharpening: None,
+                sharpen_target: None,
                 tap: None,
                 replay_options: Default::default(),
                 replay_error: None,
@@ -709,6 +715,41 @@ impl Video {
         Ok(())
     }
 
+    pub(crate) fn sdk_color(
+        &self,
+        index: usize,
+        scratch: &mut Option<Texture>,
+    ) -> Result<ID3D11Texture2D> {
+        let frames = self.frames.as_ref().context("Missing SDK anchor")?;
+        let anchor = &frames.anchors[index];
+        let Some((post, strength, options)) =
+            self.sharpening.as_ref().filter(|_| !self.bypass_sharpen)
+        else {
+            return Ok(anchor.raw.clone());
+        };
+        let mode = frames.mode;
+        unsafe {
+            if scratch.is_none() {
+                *scratch = Some(Texture::create(
+                    &self.device,
+                    mode.width,
+                    mode.height,
+                    COLOR,
+                    true,
+                )?);
+            }
+            let target = scratch.as_ref().unwrap();
+            self.set_constants(mode, *strength, *options);
+            self.draw(
+                post,
+                &target.target,
+                std::slice::from_ref(&anchor.view),
+                full_view(mode.width, mode.height),
+            );
+            Ok(target.raw.clone())
+        }
+    }
+
     pub fn textures(&self) -> Option<[&ID3D11Texture2D; 3]> {
         self.frames.as_ref().map(|frames| {
             [
@@ -958,12 +999,49 @@ impl Video {
                     MinDepth: 0.0,
                     MaxDepth: 1.0,
                 };
-                self.draw(
-                    shader,
-                    &self.back_buffer,
-                    std::slice::from_ref(&source),
-                    viewport,
-                );
+                if let Some((post, strength, options)) =
+                    self.sharpening.as_ref().filter(|_| !self.bypass_sharpen)
+                {
+                    if self
+                        .sharpen_target
+                        .as_ref()
+                        .is_none_or(|(_, size)| *size != output)
+                    {
+                        self.sharpen_target = Some((
+                            Texture::create(&self.device, output.0, output.1, COLOR, true)?,
+                            output,
+                        ));
+                    }
+                    let scratch = &self.sharpen_target.as_ref().unwrap().0;
+                    self.draw(
+                        shader,
+                        &scratch.target,
+                        std::slice::from_ref(&source),
+                        full_view(output.0, output.1),
+                    );
+                    self.set_constants(
+                        Mode {
+                            width: output.0,
+                            height: output.1,
+                            ..texture_size
+                        },
+                        *strength,
+                        *options,
+                    );
+                    self.draw(
+                        post,
+                        &self.back_buffer,
+                        std::slice::from_ref(&scratch.view),
+                        viewport,
+                    );
+                } else {
+                    self.draw(
+                        shader,
+                        &self.back_buffer,
+                        std::slice::from_ref(&source),
+                        viewport,
+                    );
+                }
                 if let Some((latest, _, _)) = self.last_upload {
                     let i = match image {
                         Image::Anchor(i) => i,

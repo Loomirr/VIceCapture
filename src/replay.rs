@@ -14,6 +14,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(test)]
+pub(crate) fn verify_export(file: &Path) -> Result<()> {
+    mp4::verify(file)
+}
 const FPS: u32 = 15;
 #[cfg(test)]
 const PERIOD: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
@@ -24,6 +28,12 @@ pub struct Shot {
     pub h: u32,
     pub pixels: Arc<[u8]>,
     pub nv12: bool,
+    pub encoded: Option<Arc<AccessUnit>>,
+}
+pub struct AccessUnit {
+    pub width: u32,
+    pub height: u32,
+    pub h264: Vec<u8>,
 }
 impl Shot {
     fn capture(f: &Frame, full: bool) -> Result<Self> {
@@ -66,6 +76,7 @@ impl Shot {
             h,
             pixels: pixels.into(),
             nv12: false,
+            encoded: None,
         })
     }
 }
@@ -200,7 +211,7 @@ impl Sound {
         let mut q = self.packets.lock().unwrap();
         while q.front().is_some_and(|p| {
             start.saturating_duration_since(p.start) > Duration::from_secs((seconds + 1) as u64)
-        }) || q.len() > 4096
+        }) || q.len() > (seconds as usize + 2) * 1000
         {
             q.pop_front();
         }
@@ -223,6 +234,7 @@ pub struct Replay {
 pub struct CaptureOptions {
     pub seconds: u32,
     pub hd: bool,
+    pub nvenc: bool,
     pub effects: bool,
     pub before: u32,
     pub after: u32,
@@ -230,21 +242,40 @@ pub struct CaptureOptions {
 impl CaptureOptions {
     pub fn from_settings(s: &crate::config::Settings) -> Self {
         Self {
-            seconds: s.replay_seconds,
+            seconds: if s.replay_nvenc && s.replay_seconds > 0 {
+                s.nvenc_history
+            } else {
+                s.replay_seconds
+            },
+            nvenc: s.replay_nvenc,
             hd: s.replay_hd,
             effects: s.replay_effects,
-            before: s.clip_before,
-            after: s.clip_after,
+            before: if s.replay_nvenc {
+                s.nvenc_before
+            } else {
+                s.clip_before
+            },
+            after: if s.replay_nvenc {
+                s.nvenc_after
+            } else {
+                s.clip_after
+            },
         }
     }
     pub fn fps(self) -> u32 {
-        if self.hd { 30 } else { FPS }
+        if self.nvenc {
+            60
+        } else if self.hd {
+            30
+        } else {
+            FPS
+        }
     }
     pub fn period(self) -> Duration {
         Duration::from_nanos(1_000_000_000 / self.fps() as u64)
     }
     pub fn gpu(self) -> bool {
-        self.seconds > 0 && (self.effects || self.hd)
+        self.seconds > 0 && (self.effects || self.hd || self.nvenc)
     }
 }
 impl Replay {
@@ -495,6 +526,9 @@ fn bitmap_info(s: &Shot) -> Vec<u8> {
     v
 }
 fn bmp(w: &mut impl Write, s: &Shot) -> Result<()> {
+    if let Some(packet) = &s.encoded {
+        return bmp(w, &mp4::decode(s, packet)?);
+    }
     w.write_all(b"BM")?;
     w.write_all(&(54 + s.w * s.h * 4).to_le_bytes())?;
     w.write_all(&[0; 4])?;
@@ -545,6 +579,7 @@ mod tests {
             let mut ring = Replay::default();
             let options = CaptureOptions {
                 seconds: 5,
+                nvenc: false,
                 hd: true,
                 effects: true,
                 before,
@@ -560,6 +595,7 @@ mod tests {
                     h: 2,
                     pixels: vec![128; 12].into(),
                     nv12: true,
+                    encoded: None,
                 });
                 if i == 120 {
                     ring.mark(trigger)?;

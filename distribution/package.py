@@ -120,12 +120,15 @@ def package():
     rust_docs = Path(command("rustc", "--print", "sysroot")) / "share/doc/rust"
     files = {
         "VIce Capture.exe": build(),
+        "Set up NvOFFRUC.ps1": ROOT / "distribution/setup-nvoffruc.ps1",
         "LICENSE": ROOT / "LICENSE",
         "START-HERE.txt": ROOT / "distribution/START-HERE.txt",
         "runtime/framegen/VIceEffectsPortable.dll": runtime / "VIceEffectsPortable.dll",
         "runtime/framegen/VIceEffects4.dll": runtime / "VIceEffects4.dll",
         "licenses/NVIDIA-RTX-SDK.txt": notices / "ngx/LICENSE.txt",
         "licenses/FSR1.txt": ROOT / "third_party/fsr1/license.txt",
+        "licenses/CAS.txt": ROOT / "third_party/cas/LICENSE.txt",
+        "licenses/NVENC-headers.txt": ROOT / "third_party/nvenc/LICENSE.txt",
         "licenses/NIS.txt": ROOT / "third_party/nis/licence.txt",
         "licenses/AMD-FidelityFX.md": notices / "amd/license.md",
         "licenses/AMD-third-party.md": notices / "amd/3rdpartynotice.md",

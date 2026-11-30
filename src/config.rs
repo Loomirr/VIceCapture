@@ -132,6 +132,7 @@ pub enum Engine {
     Auto,
     Nvidia,
     OpticalFlow,
+    Nvoffruc,
     Dlss,
     Fsr31,
     Xess,
@@ -139,10 +140,18 @@ pub enum Engine {
 
 impl Engine {
     pub fn experimental(self) -> bool {
-        matches!(self, Self::Dlss | Self::Fsr31 | Self::Xess)
+        matches!(self, Self::Dlss | Self::Fsr31 | Self::Xess | Self::Nvoffruc)
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Sharpen {
+    #[default]
+    Off,
+    Cas,
+    Luma,
+}
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum RtxMode {
@@ -227,6 +236,10 @@ pub enum BarPosition {
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub smart_strength: u32,
+    pub sharpen: Sharpen,
+    pub sharpen_strength: u32,
+    pub sharpen_radius: u32,
+    pub sharpen_threshold: u32,
     pub color_look: crate::looks::Look,
     pub color_strength: u32,
     pub cube_path: String,
@@ -237,6 +250,10 @@ pub struct Settings {
     pub night_strength: u32,
     pub replay_seconds: u32,
     pub replay_hd: bool,
+    pub replay_nvenc: bool,
+    pub nvenc_history: u32,
+    pub nvenc_before: u32,
+    pub nvenc_after: u32,
     pub replay_effects: bool,
     pub clip_before: u32,
     pub clip_after: u32,
@@ -338,6 +355,10 @@ impl Default for Settings {
         Self {
             profiles: crate::profiles::defaults(),
             smart_strength: 0,
+            sharpen: Sharpen::Off,
+            sharpen_strength: 50,
+            sharpen_radius: 1,
+            sharpen_threshold: 4,
             color_look: Default::default(),
             color_strength: default_color_strength(),
             cube_path: String::new(),
@@ -348,6 +369,10 @@ impl Default for Settings {
             night_strength: 0,
             replay_seconds: 0,
             replay_hd: false,
+            replay_nvenc: false,
+            nvenc_history: 30,
+            nvenc_before: 20,
+            nvenc_after: 5,
             replay_effects: false,
             clip_before: 8,
             clip_after: 2,
@@ -812,9 +837,16 @@ impl Args {
         );
         ensure!(
             settings.smart_strength <= 100
+                && settings.sharpen_strength <= 100
+                && (1..=4).contains(&settings.sharpen_radius)
+                && settings.sharpen_threshold <= 100
                 && settings.color_strength <= 100
                 && settings.night_strength <= 100
                 && matches!(settings.replay_seconds, 0 | 5 | 10)
+                && (5..=120).contains(&settings.nvenc_history)
+                && settings.nvenc_before <= 120
+                && settings.nvenc_after <= 60
+                && settings.nvenc_before + settings.nvenc_after > 0
                 && settings.clip_before <= 15
                 && settings.clip_after <= 10
                 && settings.clip_before + settings.clip_after > 0,

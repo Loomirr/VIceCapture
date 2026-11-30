@@ -190,7 +190,7 @@ pub const PAGES: [&[Field]; 8] = [
         ),
         dropdown(choices!(
             "Engine", "Experimental engines support up to 2×.", engine,
-            ["Auto" => Engine::Auto, "NVIDIA VFG" => Engine::Nvidia, "GPU optical flow" => Engine::OpticalFlow,
+            ["Auto" => Engine::Auto, "NVIDIA VFG" => Engine::Nvidia, "GPU optical flow" => Engine::OpticalFlow, "NVIDIA NvOFFRUC (2×)" => Engine::Nvoffruc,
              "NVIDIA DLSS FG (experimental)" => Engine::Dlss, "AMD FSR 3.1 FG (experimental)" => Engine::Fsr31,
              "Intel XeSS-FG (experimental)" => Engine::Xess]
         )),
@@ -314,6 +314,28 @@ pub const PAGES: [&[Field]; 8] = [
             0,
             100
         ),
+        choices!("Final sharpening","After preview scaling, before protected HUD regions.",sharpen,["Off"=>Sharpen::Off,"AMD CAS"=>Sharpen::Cas,"Luma unsharp"=>Sharpen::Luma]),
+        slider!(
+            "Sharpening strength",
+            "Blend with the original picture.",
+            sharpen_strength,
+            0,
+            100
+        ),
+        slider!(
+            "Luma radius",
+            "Unsharp sampling radius in output pixels.",
+            sharpen_radius,
+            1,
+            4
+        ),
+        slider!(
+            "Luma threshold",
+            "Ignore small luma differences. Higher preserves more grain.",
+            sharpen_threshold,
+            0,
+            100
+        ),
         dropdown(
             choices!("Color look", "SDR color grade saved with the game profile.", color_look, ["Original" => Look::Original, "Warm film" => Look::Warm, "Cool night" => Look::Cool, "Custom .cube" => Look::Cube]),
         ),
@@ -423,6 +445,28 @@ pub const PAGES: [&[Field]; 8] = [
         ),
         choices!("Instant replay", "F9 opens rewind. F4 saves a clip around the keypress.", replay_seconds,["Off" => 0, "5 seconds" => 5, "10 seconds" => 10]),
         choices!("Replay quality","Resolution limit and saved video frame rate.",replay_hd,["360p15"=>false,"720p30"=>true]),
+        choices!("NVENC replay","Record up to 1080p60 with the NVIDIA hardware encoder. Requires Instant replay.",replay_nvenc,["Off"=>false,"1080p60"=>true]),
+        number!(
+            "NVENC rewind",
+            "Seconds available in F9 (5–120).",
+            nvenc_history,
+            |v| (5..=120).contains(&v),
+            "Enter 5 to 120 seconds"
+        ),
+        number!(
+            "NVENC before F4",
+            "Seconds before the highlight (0–120).",
+            nvenc_before,
+            |v| v <= 120,
+            "Enter 0 to 120 seconds"
+        ),
+        number!(
+            "NVENC after F4",
+            "Seconds after the highlight (0–60).",
+            nvenc_after,
+            |v| v <= 60,
+            "Enter 0 to 60 seconds"
+        ),
         choices!("Clip picture","Enhanced samples the processed picture, including frame gen.",replay_effects,["Clean capture"=>false,"Enhanced"=>true]),
         number!(
             "Before F4",
@@ -676,6 +720,30 @@ pub const PAGES: [&[Field]; 8] = [
 mod tests {
     use super::*;
     use clap::ValueEnum;
+    #[test]
+    fn final_sharpening_survives_profile_recall() {
+        let mut s = Settings {
+            sharpen: Sharpen::Luma,
+            sharpen_strength: 48,
+            sharpen_radius: 3,
+            sharpen_threshold: 11,
+            ..Default::default()
+        };
+        let p = crate::profiles::Profile::capture("Test".into(), &s);
+        s.profiles = vec![p];
+        s.sharpen = Sharpen::Off;
+        s.sharpen_strength = 0;
+        crate::profiles::recall(&mut s, 0);
+        assert_eq!(
+            (
+                s.sharpen,
+                s.sharpen_strength,
+                s.sharpen_radius,
+                s.sharpen_threshold
+            ),
+            (Sharpen::Luma, 48, 3, 11)
+        );
+    }
     #[test]
     fn game_look_hud_and_audio_survive_profile_recall() -> Result<()> {
         let mut s = Settings::default();

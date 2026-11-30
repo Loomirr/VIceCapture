@@ -116,7 +116,7 @@ def clip_format(path):
     raise ValueError("No video track")
 
 
-def test_replay_exports(base, env, root):
+def test_replay_exports(base, env, root, nvenc=False):
     import ctypes
     from ctypes import wintypes
     from time import monotonic, sleep
@@ -130,11 +130,13 @@ def test_replay_exports(base, env, root):
     user.GetDlgItem.restype = wintypes.HWND
     user.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     user.IsWindowVisible.argtypes = [wintypes.HWND]
-    folder = root / "media"
+    expected_size, expected_fps = ((1920, 1080), 60) if nvenc else ((1280, 720), 30)
+    folder = root / ("nvenc-media" if nvenc else "media")
     config = root / "replay.json"
     config.write_text(json.dumps(dict(
         replay_seconds=5, replay_hd=True, replay_effects=True, clip_before=1, clip_after=1,
-        media_folder=str(folder), smart_strength=60, color_look="warm",
+        replay_nvenc=nvenc, nvenc_before=1, nvenc_after=1, nvenc_history=5,
+        media_folder=str(folder), smart_strength=60, color_look="warm", sharpen="cas",
         protect_subtitles=True, protect_map=True,
         map_sample=dict(rect=[1/16, 3/4, 1/4, 337/360], edges=[230]*32)
     )), encoding="utf-8")
@@ -167,7 +169,7 @@ def test_replay_exports(base, env, root):
             user.PostMessageW(main, 0x100, 0x73, 0)  # F4, one second on each side
             first = wait_for(movies)
             size, fps, duration = clip_format(next(iter(first)))
-            assert size == (1280, 720) and abs(fps - 30) < .1 and abs(duration - 2) < .04
+            assert size == expected_size and abs(fps - expected_fps) < .1 and abs(duration - 2) < .04
             user.PostMessageW(main, 0x100, 0x78, 0)  # F9, snapshot the running buffer
             rewind = wait_for(lambda: window("VIceCapture.Rewind"))
             assert not user.IsWindowVisible(rewind)
@@ -196,7 +198,7 @@ def test_replay_exports(base, env, root):
             user.PostMessageW(rewind, 0x111, 102, 0)
             clip = wait_for(lambda: next(iter(movies() - first), None))
             size, fps, duration = clip_format(clip)
-            assert size == (1280, 720) and abs(fps - 30) < .1 and .35 < duration < 1.5, (size, fps, duration)
+            assert size == expected_size and abs(fps - expected_fps) < .1 and .35 < duration < 1.5, (size, fps, duration)
             user.PostMessageW(rewind, 0x111, 103, 0)
             wait_for(lambda: not window("VIceCapture.Rewind"))
             output, _ = proc.communicate(timeout=20)
@@ -205,7 +207,7 @@ def test_replay_exports(base, env, root):
         finally:
             if proc.poll() is None:
                 proc.kill()
-    print("Hidden F4 pre/post-roll, 720p30 export, screenshot, trim handles, preview and return to live passed", flush=True)
+    print(f"Hidden F4, {expected_size[1]}p{expected_fps} export, screenshot, trimming and preview passed", flush=True)
 
 
 def test_package(archive, adapter, nvidia, expected=None):
@@ -255,6 +257,8 @@ def test_package(archive, adapter, nvidia, expected=None):
             raise RuntimeError("Fresh settings did not persist in the isolated user profile")
         test_docked_controls(base, env, root / "AppData/ViceCapture/settings.json")
         test_replay_exports(base, env, root)
+        if "nvidia" in adapter.lower():
+            test_replay_exports(base, env, root, nvenc=True)
         log = run("Capture automatically recovers after an interrupted stream",
                   ["--test-pattern-dropout", "--no-framegen", "--no-rtx", "--scale", "linear",
                    "--stats", "--no-vsync"], "Reopening selected capture and audio devices", seconds=15)

@@ -60,6 +60,7 @@ pub struct ContextHandle {
     _library: Library,
 }
 pub struct Vendor {
+    sharpened: Option<crate::video::Texture>,
     context: ContextHandle,
     pub engine: Engine,
     last: Option<u64>,
@@ -284,6 +285,7 @@ impl Vendor {
         };
         Ok(Self {
             context: ContextHandle::new(video, mode, id, settings)?,
+            sharpened: None,
             engine,
             last: None,
         })
@@ -312,6 +314,11 @@ impl Vendor {
     ) -> Result<u32> {
         let motion = video.guidance(previous, current.index, quality)?;
         let tex = video.textures().context("Missing video frames")?;
+        let color = if self.engine == Engine::Xess {
+            video.sdk_color(current.index, &mut self.sharpened)?
+        } else {
+            tex[current.index].clone()
+        };
         let count = if let Some((raw, region)) = reference {
             let compose = self
                 .context
@@ -321,7 +328,7 @@ impl Vendor {
             let result = unsafe {
                 compose(
                     self.context.handle,
-                    tex[current.index].as_raw(),
+                    color.as_raw(),
                     motion.as_raw(),
                     raw.as_raw(),
                     region.as_ptr(),
@@ -338,8 +345,7 @@ impl Vendor {
             }
             result as u32
         } else {
-            self.context
-                .process(tex[current.index], motion, tex[2], options)?
+            self.context.process(&color, motion, tex[2], options)?
         };
         self.last = Some(current.input.sequence);
         Ok(count)

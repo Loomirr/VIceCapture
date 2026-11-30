@@ -83,6 +83,32 @@ impl Treatment {
 }
 impl Video {
     pub fn configure_treatment(&mut self, s: &Settings) -> Result<()> {
+        use crate::config::Sharpen;
+        self.sharpening = None;
+        if s.sharpen != Sharpen::Off && s.sharpen_strength > 0 {
+            let shader = unsafe {
+                pixel_from(
+                    &self.device,
+                    concat!(
+                        include_str!("../video.hlsl"),
+                        "\n",
+                        include_str!("sharpen.hlsl")
+                    ),
+                    if s.sharpen == Sharpen::Cas {
+                        s!("finalCas")
+                    } else {
+                        s!("finalLuma")
+                    },
+                )
+            }?;
+            self.sharpening = Some((
+                shader,
+                s.sharpen_strength,
+                (s.sharpen_radius & 255) | (s.sharpen_threshold << 8),
+            ));
+        } else {
+            self.sharpen_target = None;
+        }
         self.treatment = None;
         let Some(f) = &self.frames else { return Ok(()) };
         if s.smart_strength == 0
