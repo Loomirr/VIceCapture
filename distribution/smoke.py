@@ -116,7 +116,7 @@ def clip_format(path):
     raise ValueError("No video track")
 
 
-def test_replay_exports(base, env, root, nvenc=False):
+def test_replay_exports(base, env, root, nvenc=False, fruc=None):
     import ctypes
     from ctypes import wintypes
     from time import monotonic, sleep
@@ -136,13 +136,15 @@ def test_replay_exports(base, env, root, nvenc=False):
     config.write_text(json.dumps(dict(
         replay_seconds=5, replay_hd=True, replay_effects=True, clip_before=1, clip_after=1,
         replay_nvenc=nvenc, nvenc_before=1, nvenc_after=1, nvenc_history=5,
-        media_folder=str(folder), smart_strength=60, color_look="warm", sharpen="cas",
+        media_folder=str(folder), deband_strength=100, smart_strength=60, color_look="warm", sharpen="cas",
         protect_subtitles=True, protect_map=True,
         map_sample=dict(rect=[1/16, 3/4, 1/4, 337/360], edges=[230]*32)
     )), encoding="utf-8")
-    args = [*base, "--config", str(config), "--test-pattern-hud", "--seconds", "12", "--no-vsync"]
-    def wait_for(read):
-        until = monotonic() + 5
+    if fruc:
+        env = dict(env, VICE_CAPTURE_FRUC_DIR=str(fruc.resolve(strict=True)))
+    args = [*base, "--config", str(config), "--test-pattern-hud", "--seconds", "60" if fruc else "12", "--no-vsync"]
+    def wait_for(read, timeout=5):
+        until = monotonic() + timeout
         while monotonic() < until:
             if value := read():
                 return value
@@ -199,8 +201,22 @@ def test_replay_exports(base, env, root, nvenc=False):
             clip = wait_for(lambda: next(iter(movies() - first), None))
             size, fps, duration = clip_format(clip)
             assert size == expected_size and abs(fps - expected_fps) < .1 and .35 < duration < 1.5, (size, fps, duration)
+            if fruc:
+                speed = wait_for(lambda: user.GetDlgItem(rewind, 105))
+                for selection, factor in ((1, 2), (2, 4)):
+                    sleep(.1)
+                    assert user.SendMessageW(speed, 0x14E, selection, 0) == selection
+                    prior = movies()
+                    user.PostMessageW(rewind, 0x111, 102, 0)
+                    slow = wait_for(lambda: next(iter(movies() - prior), None), timeout=25)
+                    size, fps, seconds = clip_format(slow)
+                    assert (size, round(fps)) == (expected_size, expected_fps)
+                    assert abs(seconds - duration * factor) < .02, (slow, seconds, duration, factor)
+                print(f"F9 half- and quarter-speed NvOFFRUC at {expected_size[1]}p{expected_fps} passed", flush=True)
             user.PostMessageW(rewind, 0x111, 103, 0)
             wait_for(lambda: not window("VIceCapture.Rewind"))
+            if fruc:
+                user.PostMessageW(main, 0x10, 0, 0)  # Close only the hidden test process
             output, _ = proc.communicate(timeout=20)
             if proc.returncode or "Picture effects unavailable" in output or not re.search(r"originals [1-9][0-9]{2,}", output):
                 raise RuntimeError(output)
@@ -210,7 +226,7 @@ def test_replay_exports(base, env, root, nvenc=False):
     print(f"Hidden F4, {expected_size[1]}p{expected_fps} export, screenshot, trimming and preview passed", flush=True)
 
 
-def test_package(archive, adapter, nvidia, expected=None):
+def test_package(archive, adapter, nvidia, expected=None, fruc=None):
     if expected is None:
         legacy = archive.with_suffix(".zip.sha256")
         if not legacy.is_file():
@@ -256,9 +272,9 @@ def test_package(archive, adapter, nvidia, expected=None):
         if not (root / "AppData/ViceCapture/settings.json").is_file():
             raise RuntimeError("Fresh settings did not persist in the isolated user profile")
         test_docked_controls(base, env, root / "AppData/ViceCapture/settings.json")
-        test_replay_exports(base, env, root)
+        test_replay_exports(base, env, root, fruc=fruc)
         if "nvidia" in adapter.lower():
-            test_replay_exports(base, env, root, nvenc=True)
+            test_replay_exports(base, env, root, nvenc=True, fruc=fruc)
         log = run("Capture automatically recovers after an interrupted stream",
                   ["--test-pattern-dropout", "--no-framegen", "--no-rtx", "--scale", "linear",
                    "--stats", "--no-vsync"], "Reopening selected capture and audio devices", seconds=15)
@@ -324,5 +340,6 @@ if __name__ == "__main__":
     parser.add_argument("--zip-sha256", help="expected ZIP hash from packaging or the release notes")
     parser.add_argument("--nvidia", type=Path, nargs=3, metavar=("MAXINE", "DLSS_FG", "DLSS_NR"),
                         help="also verify first-run discovery with three installed model directories")
+    parser.add_argument("--fruc", type=Path, help="verify F9 slow-motion exports using this installed NvOFFRUC folder")
     args = parser.parse_args()
-    test_package(args.zip.resolve(), args.adapter, args.nvidia, args.zip_sha256)
+    test_package(args.zip.resolve(), args.adapter, args.nvidia, args.zip_sha256, args.fruc)

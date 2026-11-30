@@ -1,5 +1,6 @@
 use super::*;
-use crate::replay::{Snapshot, output_dir};
+use crate::replay::{ExportProgress, SlowMotion, SlowSpeed, Snapshot, output_dir};
+use std::sync::{Arc, atomic::Ordering};
 use std::thread::JoinHandle;
 use windows::Win32::UI::Controls::{TBM_SETPOS, TBM_SETRANGE, TRACKBAR_CLASSW};
 use windows::Win32::UI::WindowsAndMessaging::{WM_COMMAND, WM_HSCROLL};
@@ -9,6 +10,7 @@ const CLASS: PCWSTR = w!("VIceCapture.Rewind");
 pub struct Review {
     window: Option<HWND>,
     state: Option<Box<State>>,
+    slow: Option<Arc<ExportProgress>>,
     exports: Vec<JoinHandle<Result<std::path::PathBuf>>>,
 }
 struct State {
@@ -24,6 +26,8 @@ struct State {
     playing: Option<Instant>,
     audio: Option<std::sync::Arc<crate::replay::Sound>>,
     play_button: HWND,
+    speed: HWND,
+    progress_label: Option<u32>,
 }
 fn title(window: HWND, text: &str) {
     let txt: Vec<_> = text.encode_utf16().chain([0]).collect();
@@ -52,6 +56,8 @@ impl Review {
             playing: None,
             audio: None,
             play_button: HWND::default(),
+            speed: HWND::default(),
+            progress_label: None,
         });
         unsafe {
             use windows::Win32::UI::Controls::{
@@ -89,12 +95,12 @@ impl Review {
             self.state = Some(state);
             let s = self.state.as_mut().unwrap();
             let result = (|| -> Result<()> {
-                let child = |class, txt, id| -> Result<HWND> {
+                let child = |class, txt, id, style: WINDOW_STYLE| -> Result<HWND> {
                     Ok(CreateWindowExW(
                         WINDOW_EX_STYLE(0),
                         class,
                         txt,
-                        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
                         0,
                         0,
                         1,
@@ -105,12 +111,27 @@ impl Review {
                         None,
                     )?)
                 };
-                s.slider = child(TRACKBAR_CLASSW, w!("Seek"), 100)?;
-                s.play_button = child(w!("BUTTON"), w!("Play selection"), 104)?;
+                s.speed = child(
+                    w!("COMBOBOX"),
+                    w!("Export speed"),
+                    105,
+                    WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+                )?;
+                for label in [w!("Export 1×"), w!("Export ½×"), w!("Export ¼×")] {
+                    SendMessageW(
+                        s.speed,
+                        CB_ADDSTRING,
+                        None,
+                        Some(LPARAM(label.as_ptr() as isize)),
+                    );
+                }
+                SendMessageW(s.speed, CB_SETCURSEL, Some(WPARAM(0)), None);
+                s.slider = child(TRACKBAR_CLASSW, w!("Seek"), 100, WINDOW_STYLE(0))?;
+                s.play_button = child(w!("BUTTON"), w!("Play selection"), 104, WINDOW_STYLE(0))?;
                 s.buttons = [
-                    child(w!("BUTTON"), w!("Save screenshot"), 101)?,
-                    child(w!("BUTTON"), w!("Save clip"), 102)?,
-                    child(w!("BUTTON"), w!("Back to live"), 103)?,
+                    child(w!("BUTTON"), w!("Save screenshot"), 101, WINDOW_STYLE(0))?,
+                    child(w!("BUTTON"), w!("Save clip"), 102, WINDOW_STYLE(0))?,
+                    child(w!("BUTTON"), w!("Back to live"), 103, WINDOW_STYLE(0))?,
                 ];
                 SendMessageW(
                     s.slider,
@@ -170,13 +191,31 @@ impl Review {
     }
     #[cfg(test)]
     pub fn tick(&mut self, folder: &str) -> Option<String> {
-        self.advance(folder, &Default::default())
+        self.advance(
+            &Settings {
+                media_folder: folder.into(),
+                ..Default::default()
+            },
+            &Default::default(),
+            [0; 8],
+        )
     }
     pub fn advance(
         &mut self,
-        folder: &str,
+        settings: &Settings,
         audio: &std::sync::Arc<crate::replay::Sound>,
+        adapter: [u8; 8],
     ) -> Option<String> {
+        if let (Some(s), Some(job)) = (&mut self.state, &self.slow) {
+            let percent = job.percent.load(Ordering::Relaxed);
+            if s.progress_label != Some(percent) {
+                title(s.buttons[1], &format!("Cancel · {percent}%"));
+                s.progress_label = Some(percent);
+            }
+            if s.save.take() == Some(true) {
+                job.canceled.store(true, Ordering::Relaxed);
+            }
+        }
         if let (Some(s), Some(hwnd)) = (&mut self.state, self.window)
             && std::mem::take(&mut s.play_request)
         {
@@ -203,25 +242,62 @@ impl Review {
             && let Some(clip) = s.save.take()
             && self.exports.is_empty()
         {
-            let folder = folder.to_owned();
+            let folder = settings.media_folder.clone();
             let snap = if clip {
                 s.snapshot.trim(s.trim[0], s.trim[1]).ok()?
             } else {
                 s.snapshot.clone()
             };
             let index = s.selected;
+            let speed = match unsafe { SendMessageW(s.speed, CB_GETCURSEL, None, None).0 } {
+                1 if clip => Some(SlowSpeed::Half),
+                2 if clip => Some(SlowSpeed::Quarter),
+                _ => None,
+            };
+            let sdk = settings
+                .sdk_dir
+                .clone()
+                .or_else(|| settings.nvidia_runtimes.as_ref()?.vfg.clone());
+            let slow = speed.map(|speed| {
+                let progress = Arc::new(ExportProgress::default());
+                self.slow = Some(progress.clone());
+                (speed, progress)
+            });
             self.exports.push(std::thread::spawn(move || {
                 let _com = crate::platform::Com::init()?;
-                snap.export(&output_dir(&folder)?, index, clip)
+                let dir = output_dir(&folder)?;
+                if let Some((speed, progress)) = slow {
+                    snap.export_slow(
+                        &dir,
+                        &SlowMotion {
+                            speed,
+                            adapter,
+                            sdk,
+                            progress,
+                        },
+                    )
+                } else {
+                    snap.export(&dir, index, clip)
+                }
             }));
             if let Some(w) = self.window {
                 title(w, "VIce Capture · Saving…");
             }
         }
         if self.exports.first().is_some_and(|j| j.is_finished()) {
+            let canceled = self
+                .slow
+                .take()
+                .is_some_and(|p| p.canceled.load(Ordering::Relaxed));
+            if let Some(s) = &mut self.state
+                && s.progress_label.take().is_some()
+            {
+                title(s.buttons[1], "Save clip");
+            }
             let msg = match self.exports.remove(0).join() {
                 Ok(Ok(path)) => format!("Saved {}", path.display()),
-                Ok(Err(e)) => format!("Save failed · {e}"),
+                Ok(Err(_)) if canceled => "Slow-motion export canceled".into(),
+                Ok(Err(e)) => format!("Save failed · {e:#}"),
                 Err(_) => "Save worker stopped".into(),
             };
             if let Some(w) = self.window {
@@ -235,6 +311,9 @@ impl Review {
 impl Drop for Review {
     fn drop(&mut self) {
         self.close();
+        if let Some(job) = &self.slow {
+            job.canceled.store(true, Ordering::Relaxed);
+        }
         for j in self.exports.drain(..) {
             let _ = j.join();
         }
@@ -307,16 +386,21 @@ fn layout(w: HWND, s: &State) {
                 flags,
             );
         }
-        for (i, b) in s.buttons.iter().chain([&s.play_button]).enumerate() {
+        for (i, b) in s
+            .buttons
+            .iter()
+            .chain([&s.play_button, &s.speed])
+            .enumerate()
+        {
             if !b.is_invalid() {
-                let unit = (r.right - dp(24)) / 4;
+                let unit = (r.right - dp(24)) / 5;
                 let _ = SetWindowPos(
                     *b,
                     None,
                     dp(8) + unit * i as i32,
                     r.bottom - dp(44),
                     (unit - dp(5)).max(1),
-                    dp(32),
+                    if *b == s.speed { dp(120) } else { dp(32) },
                     flags,
                 );
             }

@@ -484,6 +484,7 @@ impl Playback {
             next.sharpen_threshold,
         ) || (
             before.smart_strength,
+            before.deband_strength,
             before.color_look,
             before.color_strength,
             &before.cube_path,
@@ -493,6 +494,7 @@ impl Playback {
             before.subtitle_region,
         ) != (
             next.smart_strength,
+            next.deband_strength,
             next.color_look,
             next.color_strength,
             &next.cube_path,
@@ -1458,7 +1460,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 Err(e) => ui.notice(&e.to_string()),
             }
         }
-        if let Some(msg) = review.advance(&settings.media_folder, &replay.sound) {
+        if let Some(msg) = review.advance(&settings, &replay.sound, playback.video.luid) {
             ui.notice(&msg);
             hitch_notice = Some((Instant::now(), msg));
         }

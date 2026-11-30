@@ -15,6 +15,10 @@ use std::{
 };
 
 #[cfg(test)]
+pub(crate) fn verify_slow_export(file: &Path, factor: u32) -> Result<()> {
+    mp4::verify_slow(file, factor)
+}
+#[cfg(test)]
 pub(crate) fn verify_export(file: &Path) -> Result<()> {
     mp4::verify(file)
 }
@@ -431,6 +435,30 @@ impl Replay {
         Some(self.range(start, end.min(available)))
     }
 }
+#[derive(Clone, Copy)]
+pub enum SlowSpeed {
+    Half,
+    Quarter,
+}
+impl SlowSpeed {
+    pub fn divisor(self) -> u32 {
+        match self {
+            Self::Half => 2,
+            Self::Quarter => 4,
+        }
+    }
+}
+#[derive(Default)]
+pub struct ExportProgress {
+    pub canceled: AtomicBool,
+    pub percent: AtomicU32,
+}
+pub struct SlowMotion {
+    pub speed: SlowSpeed,
+    pub adapter: [u8; 8],
+    pub sdk: Option<PathBuf>,
+    pub progress: Arc<ExportProgress>,
+}
 #[derive(Clone)]
 pub struct Snapshot {
     pub frames: Vec<Arc<Shot>>,
@@ -485,11 +513,27 @@ impl Snapshot {
         out
     }
     pub fn export(&self, folder: &Path, selected: usize, clip: bool) -> Result<PathBuf> {
+        self.export_file(folder, selected, clip, None)
+    }
+    pub fn export_slow(&self, folder: &Path, slow: &SlowMotion) -> Result<PathBuf> {
+        self.export_file(folder, 0, true, Some(slow))
+    }
+    fn export_file(
+        &self,
+        folder: &Path,
+        selected: usize,
+        clip: bool,
+        slow: Option<&SlowMotion>,
+    ) -> Result<PathBuf> {
         fs::create_dir_all(folder)?;
         static SERIAL: AtomicU32 = AtomicU32::new(0);
         let ext = if clip { "mp4" } else { "bmp" };
+        let speed_label = slow.map_or("", |s| match s.speed {
+            SlowSpeed::Half => "-half-speed",
+            SlowSpeed::Quarter => "-quarter-speed",
+        });
         let name = format!(
-            "VIce-{}-{}.{}",
+            "VIce-{}-{}{speed_label}.{}",
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
             SERIAL.fetch_add(1, Ordering::Relaxed),
             ext
@@ -500,7 +544,7 @@ impl Snapshot {
         let result = (|| {
             if clip {
                 drop(file);
-                mp4::save(self, &tmp)?;
+                mp4::save(self, &tmp, slow)?;
             } else {
                 let mut w = BufWriter::new(file);
                 bmp(
@@ -509,6 +553,10 @@ impl Snapshot {
                 )?;
                 w.flush()?;
             }
+            ensure!(
+                !slow.is_some_and(|job| job.progress.canceled.load(Ordering::Relaxed)),
+                "Slow-motion export canceled"
+            );
             fs::rename(&tmp, &dest)?;
             Ok(dest)
         })();

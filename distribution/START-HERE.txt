@@ -29,6 +29,9 @@ Picture and motion
 Gameplay tools
   F10 > Picture has Smart upscale strength and SDR color looks. Set the
   preview filter to Linear for adaptive edge scaling when enlarging a frame.
+  Picture > Sky and fog debanding smooths shallow steps in gradients. Drag
+  its strength slider or type 0-100. Zero turns it off. Enhanced replay
+  includes debanding in clips.
   Picture > Final sharpening adds AMD CAS or luma unsharp to any preview
   filter. Set the strength, and tune radius and threshold for luma unsharp.
   Warm film, Cool night and custom 3D .cube LUTs have a 0-100% blend.
@@ -51,13 +54,18 @@ Gameplay tools
   1080p60. Set its rewind history (5-120 seconds), time before F4 (0-120)
   and time after F4 (0-60). The encoder runs while you play. F9 uses small
   thumbnails to scrub. Saved videos and stills retain recording resolution.
+  For slow motion, install NvOFFRUC below. In F9, trim the selection,
+  choose Export 1/2x or 1/4x, then Save clip. A two-second selection becomes
+  four or eight seconds at the recording frame rate. Audio slows and drops
+  in pitch with the picture. To stop the export, click Cancel. F4 saves
+  at normal speed.
   Display > Save folder changes where screenshots and clips are saved.
   The default is your Windows Videos folder under VIce Capture.
   Display > Night audio controls quiet-sound gain and peak compression.
   Zero disables it. Clips retain the original game mix and ignore local mute.
 
 Optional NVIDIA features
-  To try NvOFFRUC at 2x, run Set up NvOFFRUC.ps1 from the app folder. It
+  For slow-motion export or live NvOFFRUC at 2x, run Set up NvOFFRUC.ps1 from the app folder. It
   downloads the pinned NVEnc 9.43 x64 archive (273 MiB) and installs three
   verified DLLs under runtime/fruc. Select the engine in F10 > Frame gen.
 

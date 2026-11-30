@@ -4,11 +4,30 @@ cbuffer Treatment : register(b1) {
     float4 grade;   // adaptive detail, look blend, look selector, LUT size
     float4 lutMin;
     float4 lutMax;
+    float4 deband;
 };
 float3 lookupSlice(float3 pos, float slice) {
     float n = grade.w;
     float2 uv = float2((pos.x + .5)/n, (slice*n + pos.y + .5)/(n*n));
     return image1.SampleLevel(smoothSampler, uv, 0).rgb;
+}
+// Sample both sides of shallow steps. Reject neighborhoods with contrasting
+// colors or fine detail. Stable sub-code-value dither survives 8-bit output.
+float3 debandGradient(float2 uv, float3 center, float strength) {
+    float radius = clamp(size.y / 125.0, 3.0, 13.0);
+    float2 dx = float2(radius, radius * .375) / size;
+    float2 dy = float2(-radius * .375, radius) / size;
+    float3 a = image0.SampleLevel(smoothSampler, uv + dx, 0).rgb;
+    float3 b = image0.SampleLevel(smoothSampler, uv - dx, 0).rgb;
+    float3 c = image0.SampleLevel(smoothSampler, uv + dy, 0).rgb;
+    float3 d = image0.SampleLevel(smoothSampler, uv - dy, 0).rgb;
+    float3 span = max(center,max(max(a,b),max(c,d))) - min(center,min(min(a,b),min(c,d)));
+    float range = max(span.r,max(span.g,span.b));
+    float gate = 1.0 - smoothstep(6.0/255.0, 14.0/255.0, range);
+    float3 mean = (a+b+c+d)*.25;
+    float noise = frac(52.9829189*frac(dot(floor(uv*size),float2(.06711056,.00583715))))-.5;
+    float mixAmount = strength * gate * saturate(range * 255.);
+    return saturate(center + mixAmount*(mean-center + noise/255.));
 }
 float4 gradeCapture(Vertex v) : SV_Target {
     float2 uv=v.uv;
@@ -27,6 +46,7 @@ float4 gradeCapture(Vertex v) : SV_Target {
         float soft=saturate((wide-narrow)*12.0)*smoothstep(.01,.07,wide);
         c=saturate(c+clamp(c-(l+r+t+b)*.25,-.08,.08)*(grade.x*2.5*soft));
     }
+    if (deband.x > 0) c = debandGradient(uv,c,deband.x);
     float3 color=c;
     if(grade.z==1) color=c*float3(1.055,1.015,.945)+float3(.012,0,-.008);
     if(grade.z==2) color=c*float3(.94,1.008,1.065)+float3(0,.005,.015);

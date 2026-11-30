@@ -676,7 +676,7 @@ pub fn reconnect_due(
 #[derive(Clone, Copy)]
 pub enum Pattern {
     Motion(u32),
-    Hud(u32),
+    Hud { repeat: u32, banded_sky: bool },
     VariableCadence,
     Dropout,
 }
@@ -685,7 +685,7 @@ impl Pattern {
     fn picture(self, tick: u64) -> u64 {
         match self {
             Self::Dropout => tick / 2,
-            Self::Motion(repeat) | Self::Hud(repeat) => tick / u64::from(repeat),
+            Self::Motion(repeat) | Self::Hud { repeat, .. } => tick / u64::from(repeat),
             Self::VariableCadence => {
                 // Each phase is 180 HDMI samples. At 60 Hz that is three seconds per phase.
                 let offset = tick % 180;
@@ -904,6 +904,21 @@ impl Inbox {
             [89, 64, 76, 255],
         ];
         for (y, row) in base.chunks_exact_mut(width * 4).enumerate() {
+            if matches!(
+                pattern,
+                Pattern::Hud {
+                    banded_sky: true,
+                    ..
+                }
+            ) && y < height / 2
+            {
+                // A shallow six-code-value staircase from the sky down to a hazy horizon.
+                let step = (y * 32 / height * 6) as u8;
+                for pixel in row.chunks_exact_mut(4) {
+                    pixel.copy_from_slice(&[110 + step, 83 + step, 63 + step, 255]);
+                }
+                continue;
+            }
             for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
                 let section = (x.div_ceil(48) + y.div_ceil(48)) % 2 + (2 * y / height) * 2;
                 pixel.copy_from_slice(&colors[section]);
@@ -932,7 +947,7 @@ impl Inbox {
                     });
                 }
             }
-            if matches!(pattern, Pattern::Hud(_)) {
+            if matches!(pattern, Pattern::Hud { .. }) {
                 game_hud(&mut bytes, width, height, picture);
             }
             self.deliver(

@@ -21,11 +21,14 @@ VIce Capture is a low-latency Windows app written in Rust for playing console ga
 - **Protect the game HUD.** Alt-drag around a visible minimap to learn its border. Under **Picture**, enable subtitle protection for outlined white captions. Ctrl+Alt-drag sets their search area. F7 pauses or resumes both protections.
 - **Tune the picture per game.** Smart upscale strength adapts to soft edges. With **Display → Linear**, it also reconstructs diagonal edges when enlarging the image. Pick a warm or cool look, or load a 3D `.cube` LUT and adjust its strength. Save the combination to a profile.
 - **Grab a moment.** F5 saves a clean, capture-resolution screenshot. Enable **Display → Instant replay** and press **F4** to save the last 8 seconds plus the next 2. Both times are adjustable. **F9** opens the last 5 or 10 seconds so you can drag the blue and pink trim handles, play the selection, and save it with game audio. Choose **360p15** or **720p30**, and **Clean capture** or **Enhanced**. For longer clips, turn on **Display → NVENC replay → 1080p60**. Set up to 120 seconds of rewind, 120 seconds before F4, and 60 seconds after. NVENC stores independently trimmable H.264 frames and exports them directly to MP4. Clips go to **Videos → VIce Capture**.
+- **Slow a clip down.** In **F9**, trim the moment, choose **Export ½×** or **Export ¼×**, then **Save clip**. NvOFFRUC fills in the motion at the recording’s frame rate. A two-second selection becomes four or eight seconds, with the game audio slowed to match. For a normal-speed highlight, press **F4**.
 - **Play late.** **Display → Night audio** lifts quiet sounds and softens peaks while keeping the original audio in saved clips.
+
+**Sky and fog debanding** in **Picture** softens visible bands in smooth gradients. Drag the strength slider or enter 0–100. Zero turns it off. Choose **Enhanced** replay to include the effect in clips.
 
 **Final sharpening** in **Picture** works alongside NIS, FSR and RTX. AMD CAS adjusts sharpening to local contrast. Luma unsharp lets you adjust strength, radius and the minimum brightness difference to sharpen.
 
-For an alternative 2× frame generator, run **Set up NvOFFRUC.ps1** from the portable folder, then choose **Frame gen → NVIDIA NvOFFRUC (2×)**. Setup fetches the pinned x64 NVEnc runtime package. [NVEnc release](https://github.com/rigaya/NVEnc/releases/tag/9.43)
+Run **Set up NvOFFRUC.ps1** from the portable folder once to enable slow-motion export on a compatible NVIDIA GPU. For live 2× interpolation with the same runtime, choose **Frame gen → NVIDIA NvOFFRUC (2×)**. Setup fetches the pinned x64 NVEnc runtime package. [NVEnc release](https://github.com/rigaya/NVEnc/releases/tag/9.43)
 
 ## Read the FPS overlay
 

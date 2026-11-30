@@ -18,6 +18,8 @@ pub struct Effects {
     #[serde(default)]
     smart_strength: u32,
     #[serde(default)]
+    deband_strength: u32,
+    #[serde(default)]
     sharpen: crate::config::Sharpen,
     #[serde(default = "default_sharpen_strength")]
     sharpen_strength: u32,
@@ -88,6 +90,7 @@ impl Effects {
         Self {
             subtitle_region: settings.subtitle_region,
             smart_strength: settings.smart_strength,
+            deband_strength: settings.deband_strength,
             sharpen: settings.sharpen,
             sharpen_strength: settings.sharpen_strength,
             sharpen_radius: settings.sharpen_radius,
@@ -126,6 +129,7 @@ impl Effects {
     pub fn apply(&self, settings: &mut Settings) {
         settings.subtitle_region = self.subtitle_region;
         settings.smart_strength = self.smart_strength;
+        settings.deband_strength = self.deband_strength;
         settings.sharpen = self.sharpen;
         settings.sharpen_strength = self.sharpen_strength;
         settings.sharpen_radius = self.sharpen_radius;
@@ -162,6 +166,7 @@ impl Effects {
     }
     fn valid(&self) -> bool {
         self.smart_strength <= 100
+            && self.deband_strength <= 100
             && self.sharpen_strength <= 100
             && (1..=4).contains(&self.sharpen_radius)
             && self.sharpen_threshold <= 100
@@ -262,6 +267,7 @@ pub fn defaults() -> Vec<Profile> {
     let direct = Effects {
         subtitle_region: crate::looks::default_subtitle_region(),
         smart_strength: 0,
+        deband_strength: 0,
         sharpen: crate::config::Sharpen::Off,
         sharpen_strength: 50,
         sharpen_radius: 1,

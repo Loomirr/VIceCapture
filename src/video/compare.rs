@@ -595,6 +595,127 @@ mod tests {
         })
     }
 
+    #[test]
+    #[ignore = "requires an explicitly selected hardware adapter"]
+    fn debanding_smooths_a_banded_ramp_and_preserves_edges() -> Result<()> {
+        hidden_video(|mut video| {
+            let mut settings = Settings {
+                width: 640,
+                height: 360,
+                ..Default::default()
+            };
+            let mode = Mode::pattern(&settings);
+            video.set_mode(mode)?;
+            let mut pixels = Vec::new();
+            for _ in 0..360 {
+                for x in 0..640 {
+                    let value = if x < 480 { 32 + (x / 12) * 4 } else { 226 };
+                    pixels.extend_from_slice(&[value as u8, value as u8, value as u8, 255]);
+                }
+            }
+            let frame = Frame::from_pattern(mode, pixels, 0);
+            let mut edges = vec![];
+            for strength in [0, 50, 100, 100, 0] {
+                settings.deband_strength = strength;
+                video.configure_treatment(&settings)?;
+                if edges.is_empty() {
+                    video.upload(&frame, 0)?;
+                }
+                let bytes = readback(&video, &video.frames.as_ref().unwrap().anchors[0].raw)?;
+                let mut jump = 0u64;
+                for y in 8..352 {
+                    for x in (12..468).step_by(12) {
+                        let i = (y * 640 + x) * 4;
+                        jump += u64::from(bytes[i].abs_diff(bytes[i - 4]));
+                    }
+                }
+                edges.push(jump);
+                assert_eq!(
+                    &bytes[479 * 4..481 * 4],
+                    &[188, 188, 188, 255, 226, 226, 226, 255]
+                );
+                assert_eq!(&bytes[510 * 4..511 * 4], &[226, 226, 226, 255]);
+            }
+            assert!(edges[0] > edges[1] && edges[1] > edges[2]);
+            assert_eq!((edges[0], edges[2]), (edges[4], edges[3]));
+            eprintln!(
+                "Ramp boundary contrast at off / 50 / 100: {:?}",
+                &edges[..3]
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly selected NVIDIA adapter and the optional NvOFFRUC runtime"]
+    fn slow_motion_replay_exports_moving_quarters_audio_and_cuts() -> Result<()> {
+        use crate::replay::{CaptureOptions, ExportProgress, Replay, Shot, SlowMotion, SlowSpeed};
+        use std::sync::{Arc, atomic::Ordering};
+        hidden_video(|v| {
+            let mut ring = Replay::default();
+            ring.configure(CaptureOptions {
+                seconds: 5,
+                hd: true,
+                ..Default::default()
+            });
+            let (w, h) = (640u32, 360u32);
+            let start = Instant::now();
+            for i in 0..24 {
+                let mut image = vec![128; (w * h * 3 / 2) as usize];
+                let left = 90 + i * 12;
+                for y in 0..h {
+                    for x in 0..w {
+                        let value = if i >= 16 {
+                            220
+                        } else if (left..left + 96).contains(&x) && (85..205).contains(&y) {
+                            160 + ((x - left) / 8 + y / 8) % 4 * 14
+                        } else {
+                            30 + (x / 24 + y / 20) % 2 * 24
+                        };
+                        image[(y * w + x) as usize] = value as u8;
+                    }
+                }
+                for uv in image[(w * h) as usize..].chunks_exact_mut(2) {
+                    uv.copy_from_slice(&[98, 147]);
+                }
+                ring.push(Shot {
+                    time: start + Duration::from_secs_f64(f64::from(i) / 30.),
+                    w,
+                    h,
+                    pixels: image.into(),
+                    nv12: true,
+                    encoded: None,
+                });
+            }
+            let sound = (0..48000)
+                .flat_map(|i| {
+                    let sample =
+                        (10000. * (i as f32 * std::f32::consts::TAU * 440. / 48000.).sin()) as i16;
+                    [sample, -sample]
+                })
+                .collect();
+            ring.sound.add(start, 48000, sound);
+            let clip = ring.snapshot()?.trim(2, 21)?;
+            let dir = std::env::temp_dir().join(format!("vice-fruc-test-{}", std::process::id()));
+            for speed in [SlowSpeed::Half, SlowSpeed::Quarter] {
+                let job = SlowMotion {
+                    speed,
+                    adapter: v.luid,
+                    sdk: None,
+                    progress: Arc::new(ExportProgress::default()),
+                };
+                let out = clip.export_slow(&dir, &job)?;
+                crate::replay::verify_slow_export(&out, speed.divisor())?;
+                std::fs::remove_file(out)?;
+                job.progress.canceled.store(true, Ordering::Relaxed);
+                assert!(clip.export_slow(&dir, &job).is_err());
+                assert_eq!(std::fs::read_dir(&dir)?.count(), 0);
+            }
+            std::fs::remove_dir(&dir)?;
+            Ok(())
+        })
+    }
+
     fn pattern(mode: Mode, step: u8) -> Frame {
         let mut data = Vec::with_capacity((mode.width * mode.height * 4) as usize);
         for y in 0..mode.height {

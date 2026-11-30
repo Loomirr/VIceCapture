@@ -67,7 +67,7 @@ def measure(args):
     config = json.loads(args.config.read_text(encoding="utf-8-sig")) if args.config else {}
     config.update(profiles=[], preferred_profile=None, auto_reconnect=False, stats=True,
                   hud_timing=True, hud_cpu=False, hud_gpu=False, hud_memory=False,
-                  smart_strength=0,color_look="original",protect_map=False,
+                  smart_strength=0,deband_strength=0,color_look="original",protect_map=False,
                   protect_subtitles=False,replay_seconds=0)
     # The synthetic map has a white perimeter against black on all 32 border probes.
     hud = dict(protect_map=True, protect_subtitles=True,
@@ -91,7 +91,10 @@ def measure(args):
         cases = dict(vfg60=dict(fg_multiplier=2),fruc60=dict(fg_multiplier=2,engine="nvoffruc"),
                      baseline={},cas=dict(sharpen="cas",sharpen_strength=65),
                      luma=dict(sharpen="luma",sharpen_strength=65),
-                     nvenc=nvenc, nvenc_cas=dict(**nvenc,sharpen="cas",sharpen_strength=65),
+                     nvenc=nvenc, deband50=dict(**nvenc,deband_strength=50),
+                     deband100=dict(**nvenc,deband_strength=100),
+                     deband_cas=dict(**nvenc,deband_strength=100,sharpen="cas",sharpen_strength=65),
+                     nvenc_cas=dict(**nvenc,sharpen="cas",sharpen_strength=65),
                      nvenc_luma=dict(**nvenc,sharpen="luma",sharpen_strength=65))
     if args.case:
         cases = {key: cases[key] for key in args.case}
@@ -113,6 +116,8 @@ def measure(args):
                    "--size","2560x1440","--test-output-size","2560x1440","--fps","60",
                    "--render-adapter",args.adapter,"--no-vsync","--no-audio","--seconds",
                    str(args.seconds),"--timing-csv",str(entries)]
+            if args.fog:
+                cmd.append("--test-pattern-fog")
             before = set(media.glob("*.mp4"))
             mark = key == "export720" or case.get("replay_nvenc", False)
             code, log, peak = run_viewer(cmd, media, mark, args.pre_roll+1 if case.get("replay_nvenc") else 4)
@@ -147,6 +152,7 @@ if __name__=="__main__":
     p.add_argument("--config",type=Path,help="Baseline settings and optional model directories")
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--seconds",type=int,default=12)
+    p.add_argument("--fog", action="store_true", help="Include a banded sky behind the moving HUD scene")
     p.add_argument("--replay", action="store_true",help="Compare replay quality, enhanced recording and F4 export")
     p.add_argument("--nvidia-features",action="store_true",help="Measure NvOFFRUC, VFG, sharpening and 1080p60 NVENC")
     p.add_argument("--pre-roll",type=int,default=3,help="Seconds before F4 for NVENC benchmark")

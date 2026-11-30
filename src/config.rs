@@ -236,6 +236,7 @@ pub enum BarPosition {
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub smart_strength: u32,
+    pub deband_strength: u32,
     pub sharpen: Sharpen,
     pub sharpen_strength: u32,
     pub sharpen_radius: u32,
@@ -355,6 +356,7 @@ impl Default for Settings {
         Self {
             profiles: crate::profiles::defaults(),
             smart_strength: 0,
+            deband_strength: 0,
             sharpen: Sharpen::Off,
             sharpen_strength: 50,
             sharpen_radius: 1,
@@ -488,6 +490,9 @@ pub struct Args {
     /// Moving gameplay, a framed minimap, outlined text and periodic menu cuts.
     #[arg(long, requires = "test_pattern", conflicts_with_all=["test_pattern_cadence","test_pattern_dropout"])]
     pub test_pattern_hud: bool,
+    /// Add a banded sky to the moving HUD scene for debanding comparisons.
+    #[arg(long, requires = "test_pattern_hud")]
+    pub test_pattern_fog: bool,
     /// Check the selected mode. Add --seconds to validate live samples without creating a window.
     #[arg(long)]
     pub probe: bool,
@@ -631,7 +636,10 @@ impl Args {
     pub fn pattern(&self) -> Option<crate::capture::Pattern> {
         self.test_pattern.then(|| {
             if self.test_pattern_hud {
-                crate::capture::Pattern::Hud(self.test_pattern_repeat.unwrap_or(2))
+                crate::capture::Pattern::Hud {
+                    repeat: self.test_pattern_repeat.unwrap_or(2),
+                    banded_sky: self.test_pattern_fog,
+                }
             } else if self.test_pattern_dropout {
                 crate::capture::Pattern::Dropout
             } else if self.test_pattern_cadence {
@@ -837,6 +845,7 @@ impl Args {
         );
         ensure!(
             settings.smart_strength <= 100
+                && settings.deband_strength <= 100
                 && settings.sharpen_strength <= 100
                 && (1..=4).contains(&settings.sharpen_radius)
                 && settings.sharpen_threshold <= 100

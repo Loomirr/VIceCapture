@@ -314,6 +314,13 @@ pub const PAGES: [&[Field]; 8] = [
             0,
             100
         ),
+        slider!(
+            "Sky and fog debanding",
+            "Smooth shallow color steps. Zero disables the effect.",
+            deband_strength,
+            0,
+            100
+        ),
         choices!("Final sharpening","After preview scaling, before protected HUD regions.",sharpen,["Off"=>Sharpen::Off,"AMD CAS"=>Sharpen::Cas,"Luma unsharp"=>Sharpen::Luma]),
         slider!(
             "Sharpening strength",
@@ -749,6 +756,7 @@ mod tests {
         let mut s = Settings::default();
         for (page, name, value) in [
             (1, "Smart upscale strength", "68"),
+            (1, "Sky and fog debanding", "75"),
             (1, "Color look", "1"),
             (1, "Color look strength", "35"),
             (1, "Subtitle protection", "1"),
@@ -761,6 +769,7 @@ mod tests {
         s.profiles[0].effects = crate::profiles::Effects::capture(&s);
         let mut restored: Settings = serde_json::from_str(&serde_json::to_string(&s)?)?;
         restored.smart_strength = 0;
+        restored.deband_strength = 0;
         restored.color_look = Look::Original;
         restored.protect_subtitles = false;
         restored.night_strength = 0;
@@ -768,13 +777,14 @@ mod tests {
         assert_eq!(
             (
                 restored.smart_strength,
+                restored.deband_strength,
                 restored.color_look,
                 restored.color_strength,
                 restored.protect_subtitles,
                 restored.night_strength,
                 restored.replay_seconds
             ),
-            (68, Look::Warm, 35, true, 42, 10)
+            (68, 75, Look::Warm, 35, true, 42, 10)
         );
         Ok(())
     }

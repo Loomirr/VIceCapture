@@ -1,5 +1,6 @@
-use super::{Shot, Snapshot};
+use super::{Shot, SlowMotion, Snapshot};
 use anyhow::{Context, Result};
+use std::sync::{Arc, atomic::Ordering};
 use std::{path::Path, time::Duration};
 use windows::{
     Win32::Media::MediaFoundation::*,
@@ -90,7 +91,7 @@ fn nv12(f: &Shot, w: usize, h: usize, data: &mut [u8]) {
         }
     }
 }
-pub(super) fn save(s: &Snapshot, path: &Path) -> Result<()> {
+pub(super) fn save(s: &Snapshot, path: &Path, slow: Option<&SlowMotion>) -> Result<()> {
     let _com = crate::platform::Com::init()?;
     let _mf = crate::capture::Foundation::start()?;
     let first = &s.frames[0];
@@ -101,7 +102,9 @@ pub(super) fn save(s: &Snapshot, path: &Path) -> Result<()> {
     let count = (s.end.duration_since(s.start).as_secs_f64() * s.fps as f64)
         .round()
         .max(1.) as u32;
+    let keep_encoded = coded.is_some() && slow.is_none();
     let per = 48000 / s.fps;
+    let factor = slow.map_or(1, |job| job.speed.divisor());
     let audio = s.audio(s.start, (count * per) as usize);
     unsafe {
         let mut attr = None;
@@ -110,12 +113,19 @@ pub(super) fn save(s: &Snapshot, path: &Path) -> Result<()> {
         attr.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 0)?;
         attr.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
         let writer = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &attr)?;
-        let video = writer.AddStream(&video_type(MFVideoFormat_H264, w, h, s.fps)?)?;
+        let output_type = video_type(MFVideoFormat_H264, w, h, s.fps)?;
+        if slow.is_some() {
+            output_type.SetUINT32(
+                &MF_MT_AVG_BITRATE,
+                (w * h * s.fps / 8).clamp(2_000_000, 20_000_000),
+            )?;
+        }
+        let video = writer.AddStream(&output_type)?;
         writer
             .SetInputMediaType(
                 video,
                 &video_type(
-                    if coded.is_some() {
+                    if keep_encoded {
                         MFVideoFormat_H264
                     } else {
                         MFVideoFormat_NV12
@@ -138,124 +148,365 @@ pub(super) fn save(s: &Snapshot, path: &Path) -> Result<()> {
         };
         writer.BeginWriting()?;
         let mut input = vec![0; (w * h * 3 / 2) as usize];
-        let mut index = 0;
-        let stamp = |i: u32| i64::from(i) * 10_000_000 / i64::from(s.fps);
-        for i in 0..count {
-            let at = s.start + Duration::from_secs_f64(i as f64 / s.fps as f64);
-            while index + 1 < s.frames.len() && s.frames[index + 1].time <= at {
-                index += 1;
-            }
-            let f = &s.frames[index];
-            let bytes: &[u8] = if let Some(packet) = &f.encoded {
-                &packet.h264
-            } else if f.nv12 {
-                &f.pixels
-            } else {
-                nv12(f, w as usize, h as usize, &mut input);
-                &input
-            };
-            let t = stamp(i);
-            let d = stamp(i + 1) - t;
+        let mut out_index = 0u32;
+        let mut emit = |bytes: &[u8]| -> Result<()> {
+            let stamp = |i: u32| i64::from(i) * 10_000_000 / i64::from(s.fps);
+            let t = stamp(out_index);
+            let d = stamp(out_index + 1) - t;
             let picture = sample(bytes, t, d)?;
-            if coded.is_some() {
+            if keep_encoded {
                 picture.SetUINT32(&MFSampleExtension_CleanPoint, 1)?;
             }
             writer.WriteSample(video, &picture)?;
             if let (Some(stream), Some(a)) = (sound, &audio) {
-                let p = (i * per * 2) as usize;
-                let bytes: Vec<_> = a[p..p + (per * 2) as usize]
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect();
-                writer.WriteSample(stream, &sample(&bytes, t, d)?)?;
+                let packet = audio_chunk(a, out_index, per, factor);
+                writer.WriteSample(stream, &sample(&packet, t, d)?)?;
+            }
+            out_index += 1;
+            Ok(())
+        };
+        let source_at = |i: u32| {
+            let at = s.start + Duration::from_secs_f64(f64::from(i) / f64::from(s.fps));
+            let k = s.frames.partition_point(|f| f.time <= at).saturating_sub(1);
+            if slow.is_some()
+                && let Some(next) = s.frames.get(k + 1)
+                && next.time.saturating_duration_since(at)
+                    < at.saturating_duration_since(s.frames[k].time)
+            {
+                next
+            } else {
+                &s.frames[k]
+            }
+        };
+        if let Some(job) = slow {
+            let mut flow = crate::nvidia::fruc::Offline::new(
+                job.adapter,
+                job.sdk.as_deref(),
+                w,
+                h,
+                factor == 4,
+            )?;
+            let mut decoder = None;
+            let mut get_pixels = |shot: &Shot| -> Result<Arc<[u8]>> {
+                if let Some(packet) = &shot.encoded {
+                    if decoder.is_none() {
+                        decoder = Some(IntraDecoder::new(w, h)?);
+                    }
+                    return Ok(decoder.as_ref().unwrap().read(shot, packet)?.pixels);
+                }
+                if shot.nv12 {
+                    return Ok(shot.pixels.clone());
+                }
+                nv12(shot, w as usize, h as usize, &mut input);
+                Ok(Arc::from(input.as_slice()))
+            };
+            let mut anchor = source_at(0);
+            let mut left = get_pixels(anchor)?;
+            for i in 0..count {
+                anyhow::ensure!(
+                    !job.progress.canceled.load(Ordering::Relaxed),
+                    "Slow-motion export canceled"
+                );
+                let next = source_at((i + 1).min(count - 1));
+                let right = if Arc::ptr_eq(anchor, next) {
+                    left.clone()
+                } else {
+                    get_pixels(next)?
+                };
+                emit(&left)?;
+                if Arc::ptr_eq(&left, &right) || left == right || hard_cut(&left, &right, w, h) {
+                    for _ in 1..factor {
+                        emit(&left)?;
+                    }
+                } else {
+                    for picture in flow.between(&left, &right, i)? {
+                        emit(&picture)?;
+                    }
+                }
+                left = right;
+                anchor = next;
+                job.progress
+                    .percent
+                    .store((i + 1) * 99 / count, Ordering::Relaxed);
+            }
+        } else {
+            for i in 0..count {
+                let f = source_at(i);
+                let bytes: &[u8] = if let Some(packet) = &f.encoded {
+                    &packet.h264
+                } else if f.nv12 {
+                    &f.pixels
+                } else {
+                    nv12(f, w as usize, h as usize, &mut input);
+                    &input
+                };
+                emit(bytes)?;
             }
         }
         writer.Finalize().context("Finishing MP4 clip")?;
         Ok(())
     }
 }
-/// Decode an independently seekable NVENC frame only when exporting a rewind screenshot.
+// Compare a coarse grid of luma samples. Interpolating unrelated shots creates a flash.
+fn hard_cut(left: &[u8], right: &[u8], w: u32, h: u32) -> bool {
+    let mut changed = 0;
+    for y in 0..12 {
+        for x in 0..16 {
+            let p = (((2 * y + 1) * h / 24) * w + (2 * x + 1) * w / 32) as usize;
+            changed += u32::from(left[p].abs_diff(right[p]) > 52);
+        }
+    }
+    changed > 144
+}
+fn audio_chunk(pcm: &[i16], frame: u32, per: u32, factor: u32) -> Vec<u8> {
+    let start = frame * per;
+    let mut out = Vec::with_capacity(per as usize * 4);
+    if factor == 1 {
+        for sample in &pcm[(start * 2) as usize..((start + per) * 2) as usize] {
+            out.extend(sample.to_le_bytes());
+        }
+    } else {
+        let last = pcm.len() / 2 - 1;
+        for n in start..start + per {
+            let i = (n / factor) as usize;
+            let frac = (n % factor) as i32;
+            for channel in 0..2 {
+                let a = i32::from(pcm[i * 2 + channel]);
+                let b = i32::from(pcm[(i + 1).min(last) * 2 + channel]);
+                let value = (a + (b - a) * frac / factor as i32) as i16;
+                out.extend(value.to_le_bytes());
+            }
+        }
+    }
+    out
+}
+// Each stored NVENC frame is an IDR. Keep the Windows decoder alive while
+// reading the selected anchors, including when the trimmer starts mid-buffer.
 pub(super) fn decode(shot: &Shot, packet: &super::AccessUnit) -> Result<Shot> {
-    use std::mem::ManuallyDrop;
-    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
     let _com = crate::platform::Com::init()?;
     let _mf = crate::capture::Foundation::start()?;
-    let (w, h) = (packet.width, packet.height);
-    unsafe {
-        let decoder: IMFTransform =
-            CoCreateInstance(&CMSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)?;
-        decoder.SetInputType(0, &video_type(MFVideoFormat_H264, w, h, 60)?, 0)?;
-        let select = || -> Result<IMFMediaType> {
+    IntraDecoder::new(packet.width, packet.height)?.read(shot, packet)
+}
+struct IntraDecoder(IMFTransform);
+impl IntraDecoder {
+    fn new(w: u32, h: u32) -> Result<Self> {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+        unsafe {
+            let decoder: IMFTransform =
+                CoCreateInstance(&CMSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)?;
+            decoder.SetInputType(0, &video_type(MFVideoFormat_H264, w, h, 60)?, 0)?;
+            let s = Self(decoder);
+            s.set_nv12()?;
+            s.0.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            Ok(s)
+        }
+    }
+    fn set_nv12(&self) -> Result<()> {
+        unsafe {
             for i in 0..32 {
-                let t = decoder.GetOutputAvailableType(0, i)?;
+                let t = self.0.GetOutputAvailableType(0, i)?;
                 if t.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_NV12 {
-                    return Ok(t);
+                    self.0.SetOutputType(0, &t, 0)?;
+                    return Ok(());
                 }
             }
             anyhow::bail!("Windows H.264 decoder has no NV12 output")
-        };
-        decoder.SetOutputType(0, &select()?, 0)?;
-        decoder.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-        decoder.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-        decoder.ProcessInput(0, &sample(&packet.h264, 0, 166667)?, 0)?;
-        decoder.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
-        decoder.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
-        for _ in 0..3 {
-            let info = decoder.GetOutputStreamInfo(0)?;
-            let s = MFCreateSample()?;
-            s.AddBuffer(&MFCreateMemoryBuffer(info.cbSize.max(w * h * 3 / 2))?)?;
-            let mut slot = MFT_OUTPUT_DATA_BUFFER {
-                pSample: ManuallyDrop::new(Some(s)),
-                ..Default::default()
-            };
-            let result = decoder.ProcessOutput(0, std::slice::from_mut(&mut slot), &mut 0);
-            let output = ManuallyDrop::take(&mut slot.pSample);
-            drop(ManuallyDrop::take(&mut slot.pEvents));
-            if let Err(ref e) = result
-                && e.code() == MF_E_TRANSFORM_STREAM_CHANGE
-            {
-                decoder.SetOutputType(0, &select()?, 0)?;
-                continue;
-            }
-            result?;
-            let ty = decoder.GetOutputCurrentType(0)?;
-            let frame = ty.GetUINT64(&MF_MT_FRAME_SIZE)?;
-            let stride = ty
-                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
-                .unwrap_or((frame >> 32) as u32)
-                .max(w) as usize;
-            let rows = (frame as u32).max(h) as usize;
-            let buf = output
-                .context("No decoded replay picture")?
-                .ConvertToContiguousBuffer()?;
-            let mut address = std::ptr::null_mut();
-            let mut len = 0;
-            buf.Lock(&mut address, None, Some(&mut len))?;
-            let data = std::slice::from_raw_parts(address, len as usize);
-            let packed = (|| -> Result<Vec<u8>> {
-                let mut out = Vec::with_capacity((w * h * 3 / 2) as usize);
-                for row in (0..h as usize).chain(rows..rows + h as usize / 2) {
-                    let at = row * stride;
-                    out.extend_from_slice(
-                        data.get(at..at + w as usize)
-                            .context("Short replay decode")?,
-                    );
-                }
-                Ok(out)
-            })();
-            buf.Unlock()?;
-            return Ok(Shot {
-                time: shot.time,
-                w,
-                h,
-                pixels: packed?.into(),
-                nv12: true,
-                encoded: None,
-            });
         }
     }
-    anyhow::bail!("Windows could not negotiate the replay frame format")
+    fn read(&self, shot: &Shot, packet: &super::AccessUnit) -> Result<Shot> {
+        use std::mem::ManuallyDrop;
+        let (w, h) = (packet.width, packet.height);
+        let decoder = &self.0;
+        unsafe {
+            decoder.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)?;
+            decoder.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            decoder.ProcessInput(0, &sample(&packet.h264, 0, 166667)?, 0)?;
+            decoder.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
+            decoder.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
+            for _ in 0..3 {
+                let info = decoder.GetOutputStreamInfo(0)?;
+                let s = MFCreateSample()?;
+                s.AddBuffer(&MFCreateMemoryBuffer(info.cbSize.max(w * h * 3 / 2))?)?;
+                let mut slot = MFT_OUTPUT_DATA_BUFFER {
+                    pSample: ManuallyDrop::new(Some(s)),
+                    ..Default::default()
+                };
+                let result = decoder.ProcessOutput(0, std::slice::from_mut(&mut slot), &mut 0);
+                let output = ManuallyDrop::take(&mut slot.pSample);
+                drop(ManuallyDrop::take(&mut slot.pEvents));
+                if let Err(ref e) = result
+                    && e.code() == MF_E_TRANSFORM_STREAM_CHANGE
+                {
+                    self.set_nv12()?;
+                    continue;
+                }
+                result?;
+                let ty = decoder.GetOutputCurrentType(0)?;
+                let frame = ty.GetUINT64(&MF_MT_FRAME_SIZE)?;
+                let stride = ty
+                    .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                    .unwrap_or((frame >> 32) as u32)
+                    .max(w) as usize;
+                let rows = (frame as u32).max(h) as usize;
+                let buf = output
+                    .context("No decoded replay picture")?
+                    .ConvertToContiguousBuffer()?;
+                let mut address = std::ptr::null_mut();
+                let mut len = 0;
+                buf.Lock(&mut address, None, Some(&mut len))?;
+                let data = std::slice::from_raw_parts(address, len as usize);
+                let packed = (|| -> Result<Vec<u8>> {
+                    let mut out = Vec::with_capacity((w * h * 3 / 2) as usize);
+                    for row in (0..h as usize).chain(rows..rows + h as usize / 2) {
+                        let at = row * stride;
+                        out.extend_from_slice(
+                            data.get(at..at + w as usize)
+                                .context("Short replay decode")?,
+                        );
+                    }
+                    Ok(out)
+                })();
+                buf.Unlock()?;
+                return Ok(Shot {
+                    time: shot.time,
+                    w,
+                    h,
+                    pixels: packed?.into(),
+                    nv12: true,
+                    encoded: None,
+                });
+            }
+        }
+        anyhow::bail!("Windows could not negotiate the replay frame format")
+    }
 }
+#[cfg(test)]
+pub(super) fn verify_slow(path: &Path, factor: u32) -> Result<()> {
+    let _com = crate::platform::Com::init()?;
+    let _mf = crate::capture::Foundation::start()?;
+    unsafe {
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None)?;
+        for (stream, major, format) in [
+            (
+                MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                MFMediaType_Video,
+                MFVideoFormat_NV12,
+            ),
+            (
+                MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+                MFMediaType_Audio,
+                MFAudioFormat_PCM,
+            ),
+        ] {
+            let video = major == MFMediaType_Video;
+            let stream = stream.0 as u32;
+            let native = reader.GetNativeMediaType(stream, 0)?;
+            if video {
+                assert_eq!(native.GetUINT64(&MF_MT_FRAME_SIZE)?, (640u64 << 32) | 360);
+                let rate = native.GetUINT64(&MF_MT_FRAME_RATE)?;
+                assert_eq!(rate >> 32, (rate as u32 * 30) as u64);
+            }
+            let t = MFCreateMediaType()?;
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &major)?;
+            t.SetGUID(&MF_MT_SUBTYPE, &format)?;
+            reader.SetCurrentMediaType(stream, None, &t)?;
+            let mut count = 0;
+            let mut errors = [0.; 4];
+            let mut samples = vec![];
+            let mut end = 0;
+            loop {
+                let mut frame = None;
+                let mut flags = 0;
+                let mut time = 0;
+                reader.ReadSample(
+                    stream,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    Some(&mut time),
+                    Some(&mut frame),
+                )?;
+                if let Some(frame) = frame {
+                    end = time + frame.GetSampleDuration()?;
+                    let buf = frame.ConvertToContiguousBuffer()?;
+                    let mut ptr = std::ptr::null_mut();
+                    let mut len = 0;
+                    buf.Lock(&mut ptr, None, Some(&mut len))?;
+                    let bytes = std::slice::from_raw_parts(ptr, len as usize).to_vec();
+                    buf.Unlock()?;
+                    if video {
+                        let row = &bytes[130 * 640..131 * 640];
+                        if count < 14 * factor {
+                            let x = row
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, v)| **v > 115)
+                                .map(|(x, _)| x)
+                                .collect::<Vec<_>>();
+                            assert!(!x.is_empty(), "Lost the moving object at frame {count}");
+                            let center = x.iter().sum::<usize>() as f64 / x.len() as f64;
+                            // Trim starts at anchor 2. Hold the last picture up to the hard cut.
+                            let logical = (count as f64 / f64::from(factor)).min(13.);
+                            let truth = 90. + (logical + 2.) * 12. + 47.5;
+                            if (factor..13 * factor).contains(&count) {
+                                errors[(count % factor) as usize] += (center - truth).abs();
+                            }
+                            if count >= 13 * factor {
+                                assert!((center - truth).abs() < 1.5);
+                            }
+                        } else {
+                            assert!(row.iter().all(|&y| y > 210));
+                        }
+                        let uv = &bytes[640 * 360..];
+                        // The decoder may pad the luma plane to a multiple of 16 rows.
+                        let mid = (uv.len() / 2) & !1;
+                        assert!(
+                            uv[mid].abs_diff(98) <= 4 && uv[mid + 1].abs_diff(147) <= 4,
+                            "Decoded chroma {} {}",
+                            uv[mid],
+                            uv[mid + 1]
+                        );
+                    } else {
+                        samples.extend(
+                            bytes
+                                .chunks_exact(4)
+                                .map(|s| i16::from_le_bytes([s[0], s[1]])),
+                        );
+                    }
+                    count += 1;
+                }
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    break;
+                }
+            }
+            let expected = f64::from(20 * factor) / 30.;
+            assert!(
+                (end as f64 / 1e7 - expected).abs() < 0.06,
+                "Stream duration {} expected {expected}",
+                end as f64 / 1e7
+            );
+            if video {
+                assert_eq!(count, 20 * factor);
+                for (phase, error) in errors.iter().take(factor as usize).enumerate() {
+                    let mae = error / 12.;
+                    eprintln!("1/{factor} speed phase {phase} center error {mae:.2} px");
+                    assert!(mae < 2.5, "Incorrect motion at phase {phase}: {mae} px");
+                }
+            } else {
+                let middle = &samples[6000..samples.len() - 6000];
+                let hz = middle.windows(2).filter(|a| a[0] <= 0 && a[1] > 0).count() as f64
+                    * 48000.
+                    / middle.len() as f64;
+                assert!(
+                    (hz - 440. / f64::from(factor)).abs() < 2.,
+                    "Unexpected tone frequency {hz}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(super) fn verify(path: &Path) -> Result<()> {
     let _com = crate::platform::Com::init()?;

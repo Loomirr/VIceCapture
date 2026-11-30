@@ -1,6 +1,8 @@
 use super::*;
+mod offline;
+pub use offline::Offline;
 
-// rigaya's NVEncNVOFFRUC C wrapper takes the address of each CUDA device pointer.
+// The NVEnc wrapper registers the address of each CUDA device pointer.
 #[repr(C)]
 struct FramePair {
     input: Handle,
@@ -10,28 +12,23 @@ struct FramePair {
 }
 type Operation = unsafe extern "system" fn(Handle) -> i32;
 
-pub struct Fruc {
-    api: Api,
-    cuda: Cuda,
-    _wrapper: Library,
-    _runtime: Library,
+struct Session {
+    handle: Handle,
+    resources: Box<[Handle; 3]>,
+    registered: bool,
     init: unsafe extern "system" fn(Handle, i32, i32, bool) -> i32,
     register: unsafe extern "system" fn(Handle, Handle, Handle, Handle) -> i32,
     process: unsafe extern "system" fn(Handle, *mut FramePair) -> i32,
     close: Operation,
     delete: unsafe extern "system" fn(Handle),
-    handle: Handle,
-    registered: bool,
-    mapped: [NvImage; 3],
-    images: [NvImage; 3],
-    _textures: [ID3D11Texture2D; 3],
-    mode: Mode,
-    previous: Option<u64>,
+    _wrapper: Library,
+    _runtime: Library,
 }
-impl Fruc {
-    pub fn new(video: &Video, mode: Mode, sdk: &Path) -> Result<Box<Self>> {
-        ensure!(video.vendor == 0x10de, "NvOFFRUC needs an NVIDIA adapter");
-        let dir = std::env::var_os("VICE_CAPTURE_FRUC_DIR")
+impl Session {
+    // The owner keeps the corresponding CUDA context current during creation,
+    // processing and destruction, and keeps all three device allocations alive.
+    fn new(sdk: Option<&Path>, w: u32, h: u32, nv12: bool, resources: [Handle; 3]) -> Result<Self> {
+        let root = std::env::var_os("VICE_CAPTURE_FRUC_DIR")
             .map(PathBuf::from)
             .or_else(|| {
                 std::env::current_exe()
@@ -40,55 +37,128 @@ impl Fruc {
                     .map(|p| p.join("runtime/fruc"))
                     .filter(|p| p.is_dir())
             })
-            .unwrap_or_else(|| sdk.parent().unwrap_or(sdk).join("fruc"));
+            .or_else(|| sdk?.parent().map(|p| p.join("fruc")))
+            .context("NvOFFRUC is missing. Run Set up NvOFFRUC.ps1 from the app folder")?;
+        let root = root.canonicalize().with_context(|| {
+            format!(
+                "Finding {}. Run Set up NvOFFRUC.ps1 from the app folder",
+                root.display()
+            )
+        })?;
         let open = |name: &str| {
             unsafe {
                 Library::load_with_flags(
-                    dir.join(name),
+                    root.join(name),
                     LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
                 )
             }
             .with_context(|| {
                 format!(
-                    "Loading {name} from {}. Place the x64 NVEnc FRUC runtime in runtime/fruc",
-                    dir.display()
+                    "Loading {name} from {}. Run Set up NvOFFRUC.ps1 from the app folder",
+                    root.display()
                 )
             })
         };
         let runtime = open("NvOFFRUC.dll")?;
         let wrapper = open("NVEncNVOFFRUC.dll")?;
-        let api = Api::load(sdk, "nvVFXVideoFrameGeneration.dll", None)?;
-        let cuda = Cuda::new(video.luid)?;
-        let _ctx = cuda.enter()?;
-        let textures = video
-            .textures()
-            .context("Missing FRUC textures")?
-            .map(Clone::clone);
         unsafe {
             let create: unsafe extern "system" fn(*mut Handle) -> i32 =
                 symbol(&wrapper, b"NVEncNVOFFRUCCreate")?;
             let load: Operation = symbol(&wrapper, b"NVEncNVOFFRUCLoad")?;
-            let mut f = Box::new(Self {
+            let mut s = Self {
                 init: symbol(&wrapper, b"NVEncNVOFFRUCCreateFURCHandle")?,
                 register: symbol(&wrapper, b"NVEncNVOFFRUCRegisterResource")?,
                 process: symbol(&wrapper, b"NVEncNVOFFRUCProc")?,
                 close: symbol(&wrapper, b"NVEncNVOFFRUCCloseFURCHandle")?,
                 delete: symbol(&wrapper, b"NVEncNVOFFRUCDelete")?,
-                _wrapper: wrapper,
-                _runtime: runtime,
-                api,
-                cuda,
                 handle: ptr::null_mut(),
                 registered: false,
-                mapped: Default::default(),
-                images: Default::default(),
-                _textures: textures,
-                mode,
-                previous: None,
-            });
-            check(create(&mut f.handle), "Creating FRUC wrapper")?;
-            check(load(f.handle), "Loading NVIDIA optical flow runtime")?;
-            for i in 0..3 {
+                resources: Box::new(resources),
+                _wrapper: wrapper,
+                _runtime: runtime,
+            };
+            check(create(&mut s.handle), "Creating NvOFFRUC session")?;
+            check(load(s.handle), "Loading NVIDIA optical flow runtime")?;
+            s.reset(w, h, nv12)?;
+            Ok(s)
+        }
+    }
+    fn reset(&mut self, w: u32, h: u32, nv12: bool) -> Result<()> {
+        unsafe {
+            if self.registered {
+                check((self.close)(self.handle), "Closing FRUC history")?;
+                self.registered = false;
+            }
+            check(
+                (self.init)(self.handle, w as i32, h as i32, nv12),
+                "Initializing NVIDIA FRUC",
+            )?;
+            let resources = self.resources.each_mut().map(|p| ptr::from_mut(p).cast());
+            check(
+                (self.register)(self.handle, resources[0], resources[1], resources[2]),
+                "Registering FRUC surfaces",
+            )?;
+            self.registered = true;
+        }
+        Ok(())
+    }
+    fn submit(&mut self, index: usize, time: i64, midpoint: i64) -> Result<()> {
+        let mut pair = FramePair {
+            input: ptr::from_mut(&mut self.resources[index]).cast(),
+            time,
+            output: ptr::from_mut(&mut self.resources[2]).cast(),
+            midpoint,
+        };
+        check(
+            unsafe { (self.process)(self.handle, &mut pair) },
+            "Generating NvOFFRUC picture",
+        )
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.handle.is_null() {
+                if self.registered {
+                    (self.close)(self.handle);
+                }
+                (self.delete)(self.handle);
+            }
+        }
+    }
+}
+pub struct Fruc {
+    api: Api,
+    cuda: Cuda,
+    session: Option<Session>,
+    mapped: [NvImage; 3],
+    images: [NvImage; 3],
+    textures: [ID3D11Texture2D; 3],
+    mode: Mode,
+    previous: Option<u64>,
+}
+impl Fruc {
+    pub fn new(video: &Video, mode: Mode, sdk: &Path) -> Result<Box<Self>> {
+        ensure!(video.vendor == 0x10de, "NvOFFRUC needs an NVIDIA adapter");
+        let api = Api::load(sdk, "nvVFXVideoFrameGeneration.dll", None)?;
+        let cuda = Cuda::new(video.luid)?;
+        let _current = cuda.enter()?;
+        let textures = video
+            .textures()
+            .context("Missing FRUC textures")?
+            .map(Clone::clone);
+        let mut f = Box::new(Self {
+            api,
+            cuda,
+            textures,
+            session: None,
+            mode,
+            previous: None,
+            mapped: Default::default(),
+            images: Default::default(),
+        });
+        for i in 0..3 {
+            unsafe {
                 check(
                     (f.api.allocate)(
                         &mut f.images[i],
@@ -107,41 +177,19 @@ impl Fruc {
                     "NvOFFRUC requires tightly packed RGBA"
                 );
                 check(
-                    (f.api.init_texture)(&mut f.mapped[i], f._textures[i].as_raw()),
+                    (f.api.init_texture)(&mut f.mapped[i], f.textures[i].as_raw()),
                     "Registering FRUC texture",
                 )?;
             }
-            f.restart()?;
-            Ok(f)
         }
-    }
-    fn restart(&mut self) -> Result<()> {
-        unsafe {
-            if self.registered {
-                check((self.close)(self.handle), "Closing FRUC history")?;
-                self.registered = false;
-            }
-            check(
-                (self.init)(
-                    self.handle,
-                    self.mode.width as i32,
-                    self.mode.height as i32,
-                    false,
-                ),
-                "Initializing NVIDIA FRUC",
-            )?;
-            let ptrs = self
-                .images
-                .each_mut()
-                .map(|i| ptr::from_mut(&mut i.pixels).cast());
-            check(
-                (self.register)(self.handle, ptrs[0], ptrs[1], ptrs[2]),
-                "Registering CUDA surfaces with FRUC",
-            )?;
-            self.registered = true;
-            self.previous = None;
-            Ok(())
-        }
+        f.session = Some(Session::new(
+            Some(sdk),
+            mode.width,
+            mode.height,
+            false,
+            f.images.each_ref().map(|i| i.pixels),
+        )?);
+        Ok(f)
     }
     fn submit(&mut self, idx: usize, time: i64, midpoint: i64) -> Result<()> {
         self.api.copy_texture(
@@ -150,18 +198,7 @@ impl Fruc {
             ptr::null_mut(),
             false,
         )?;
-        unsafe {
-            let mut pair = FramePair {
-                input: ptr::from_mut(&mut self.images[idx].pixels).cast(),
-                time,
-                output: ptr::from_mut(&mut self.images[2].pixels).cast(),
-                midpoint,
-            };
-            check(
-                (self.process)(self.handle, &mut pair),
-                "Interpolating with NVIDIA optical flow",
-            )
-        }
+        self.session.as_mut().unwrap().submit(idx, time, midpoint)
     }
     pub fn generate(&mut self, previous: (usize, u64), current: (usize, u64)) -> Result<()> {
         let _ctx = self.cuda.enter()?;
@@ -169,7 +206,10 @@ impl Fruc {
         let end = current.1 as i64 * 2;
         if self.previous != Some(previous.1) {
             if self.previous.is_some_and(|last| last >= previous.1) {
-                self.restart()?;
+                self.session
+                    .as_mut()
+                    .unwrap()
+                    .reset(self.mode.width, self.mode.height, false)?;
             }
             self.submit(previous.0, start, start)?;
         }
@@ -190,15 +230,8 @@ impl Fruc {
 }
 impl Drop for Fruc {
     fn drop(&mut self) {
-        if let Ok(_ctx) = self.cuda.enter() {
-            unsafe {
-                if !self.handle.is_null() {
-                    if self.registered {
-                        (self.close)(self.handle);
-                    }
-                    (self.delete)(self.handle);
-                }
-            }
+        if let Ok(_current) = self.cuda.enter() {
+            drop(self.session.take());
         }
         self.api.release(
             &self.cuda,

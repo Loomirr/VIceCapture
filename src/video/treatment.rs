@@ -11,6 +11,7 @@ struct Params {
     grade: [f32; 4],
     low: [f32; 4],
     high: [f32; 4],
+    deband: [f32; 4],
 }
 pub(super) struct Treatment {
     pub(super) raw: [Texture; 2],
@@ -62,7 +63,7 @@ impl Treatment {
     pub(super) fn capture(&self, v: &Video, frames: &Frames, index: usize) {
         let p = &self.params[index];
         unsafe {
-            if p.grade[0] > 0. || p.grade[2] > 0. {
+            if p.grade[0] > 0. || p.grade[2] > 0. || p.deband[0] > 0. {
                 self.bind(v, p);
                 v.set_constants(frames.mode, 0, 0);
                 v.draw(
@@ -109,13 +110,17 @@ impl Video {
         } else {
             self.sharpen_target = None;
         }
-        self.treatment = None;
+        let had_treatment = self.treatment.take().is_some();
         let Some(f) = &self.frames else { return Ok(()) };
         if s.smart_strength == 0
+            && s.deband_strength == 0
             && (s.color_look == Look::Original || s.color_strength == 0)
             && !s.protect_subtitles
             && !(s.protect_map && s.map_sample.is_some())
         {
+            if had_treatment && let Some((i, format, options)) = self.last_upload {
+                self.draw_capture(f, &f.anchors[i], format, options);
+            }
             return Ok(());
         }
         let src = concat!(
@@ -137,6 +142,7 @@ impl Video {
                 Some(&mut buf),
             )?;
             let mut p = Params {
+                deband: [s.deband_strength as f32 / 100., 0., 0., 0.],
                 grade: [
                     s.smart_strength as f32 / 100.,
                     s.color_strength as f32 / 100.,
