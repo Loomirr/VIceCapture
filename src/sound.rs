@@ -53,6 +53,26 @@ impl Pcm {
             _ => b.copy_from_slice(&((v * 2147483648.).round() as i32).to_le_bytes()),
         }
     }
+    pub fn write_preview(self, out: &mut [u8], stereo: &[i16], cursor: u64, rate: u32) -> u64 {
+        let frame_bytes = self.width * self.channels;
+        for (i, frame) in out.chunks_exact_mut(frame_bytes).enumerate() {
+            let src = ((cursor + i as u64) * 48_000 / u64::from(rate.max(1))) as usize * 2;
+            let left = f32::from(*stereo.get(src).unwrap_or(&0)) / 32768.;
+            let right = f32::from(*stereo.get(src + 1).unwrap_or(&0)) / 32768.;
+            for (c, channel) in frame.chunks_exact_mut(self.width).enumerate() {
+                self.write(
+                    channel,
+                    match (self.channels, c) {
+                        (1, _) => (left + right) * 0.5,
+                        (_, 0) => left,
+                        (_, 1) => right,
+                        _ => 0.,
+                    },
+                );
+            }
+        }
+        (out.len() / frame_bytes) as u64
+    }
     pub fn stereo(self, b: &[u8]) -> Vec<i16> {
         let mut out = Vec::with_capacity(b.len() / (self.width * self.channels) * 2);
         for f in b.chunks_exact(self.width * self.channels) {
@@ -100,6 +120,26 @@ impl Night {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selection_audio_routes_stereo_and_returns_to_live() {
+        let sound = crate::replay::Sound::default();
+        let pcm = Pcm {
+            width: 2,
+            float: false,
+            channels: 2,
+        };
+        let start = std::time::Instant::now();
+        sound.preview(start, Some(vec![100, -100, 200, -200]));
+        let mut buf = [0u8; 8];
+        assert!(sound.render_preview(Some(pcm), &mut buf, 96000, start));
+        assert_eq!(pcm.stereo(&buf), [100, -100, 100, -100]);
+        assert!(sound.render_preview(Some(pcm), &mut buf, 96000, start));
+        assert_eq!(pcm.stereo(&buf), [200, -200, 200, -200]);
+        sound.end_preview();
+        assert!(!sound.render_preview(Some(pcm), &mut buf, 96000, start));
+        assert_eq!(pcm.stereo(&buf), [200, -200, 200, -200]);
+    }
+
     #[test]
     fn night_lifts_dialogue_limits_first_peak_and_keeps_stereo() {
         let pcm = Pcm {

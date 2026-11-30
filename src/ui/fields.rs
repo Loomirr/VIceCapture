@@ -421,7 +421,23 @@ pub const PAGES: [&[Field]; 8] = [
             0,
             100
         ),
-        choices!("Instant replay", "Clean 360p clips with HDMI audio. F9 opens rewind.", replay_seconds,["Off" => 0, "5 seconds" => 5, "10 seconds" => 10]),
+        choices!("Instant replay", "F9 opens rewind. F4 saves a clip around the keypress.", replay_seconds,["Off" => 0, "5 seconds" => 5, "10 seconds" => 10]),
+        choices!("Replay quality","Resolution limit and saved video frame rate.",replay_hd,["360p15"=>false,"720p30"=>true]),
+        choices!("Clip picture","Enhanced samples the processed picture, including frame gen.",replay_effects,["Clean capture"=>false,"Enhanced"=>true]),
+        number!(
+            "Before F4",
+            "Seconds before the clip key · 0–15.",
+            clip_before,
+            |v| v <= 15,
+            "Enter 0 to 15 seconds"
+        ),
+        number!(
+            "After F4",
+            "Seconds to keep playing after the clip key · 0–10.",
+            clip_after,
+            |v| v <= 10,
+            "Enter 0 to 10 seconds"
+        ),
         Field {
             label: "Save folder",
             hint: "Screenshots and clips. Leave blank for Videos / VIce Capture.",

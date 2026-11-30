@@ -1031,6 +1031,7 @@ impl Playback {
         ) {
             Ok(count) => {
                 if count > 0 {
+                    self.video.replay_vendor_anchor(anchor.index)?;
                     if !redraw {
                         metrics.submit(anchor.input, false, None);
                         metrics.sdk_outputs(count - 1);
@@ -1379,7 +1380,10 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
     let mut pattern = args.pattern();
     let mut inbox = Inbox::start(settings.clone(), pattern)?;
     let mut replay = replay::Replay::default();
-    replay.reset(settings.replay_seconds);
+    replay.configure(replay::CaptureOptions::from_settings(&settings));
+    playback
+        .video
+        .reset_replay(replay::CaptureOptions::from_settings(&settings));
     let mut review = ui::rewind::Review::default();
     let mut map_request = None;
     let mut want_shot = false;
@@ -1413,10 +1417,23 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
         if timed.is_some() && end.is_none() && Instant::now() >= startup_deadline {
             bail!("Timed preview never became ready. {}", playback.rtx_status);
         }
-        if let Some(msg) = review.tick(&settings.media_folder) {
+        while let Some(shot) = playback.video.replay_frame() {
+            replay.push(shot);
+        }
+        if let Some(err) = playback.video.replay_error.take() {
+            ui.notice(&err);
+        }
+        if let Some(clip) = replay.take_clip(Instant::now(), false) {
+            match clip {
+                Ok(snap) => review.export_clip(snap, &settings.media_folder),
+                Err(e) => ui.notice(&e.to_string()),
+            }
+        }
+        if let Some(msg) = review.advance(&settings.media_folder, &replay.sound) {
             ui.notice(&msg);
             hitch_notice = Some((Instant::now(), msg));
         }
+
         let mut commands = ui.commands();
         let now = Instant::now();
         if commands.is_empty()
@@ -1708,6 +1725,19 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                         want_shot = true;
                     }
                 }
+                Command::QuickClip => {
+                    if review.saving() {
+                        ui.notice("Finishing the current export");
+                    } else {
+                        match replay.mark(Instant::now()) {
+                            Ok(()) => ui.notice(&format!(
+                                "Clip marked · {} s after press",
+                                settings.clip_after
+                            )),
+                            Err(e) => ui.notice(&e.to_string()),
+                        }
+                    }
+                }
                 Command::Rewind => {
                     if let Err(e) = review.toggle(ui.window, replay.snapshot()) {
                         ui.notice(&e.to_string());
@@ -1737,10 +1767,15 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 let recovering = matches!(command, Command::ReopenCapture);
                 if recovering
                     || source_changed
-                    || next.replay_seconds != settings.replay_seconds
+                    || replay::CaptureOptions::from_settings(&next)
+                        != replay::CaptureOptions::from_settings(&settings)
                     || next.audio_input != settings.audio_input
                 {
-                    replay.reset(next.replay_seconds);
+                    let options = replay::CaptureOptions::from_settings(&next);
+                    if replay.configure(options) {
+                        ui.notice("Clip canceled because capture settings changed");
+                    }
+                    playback.video.reset_replay(options);
                 }
                 if source_changed || recovering {
                     if recovering {
@@ -1882,7 +1917,10 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     }
                     first_open = false;
                     match_input = true;
-                    replay.reset(settings.replay_seconds);
+                    replay.configure(replay::CaptureOptions::from_settings(&settings));
+                    playback
+                        .video
+                        .reset_replay(replay::CaptureOptions::from_settings(&settings));
                     playback.set_mode(mode, &settings)?;
                     ui.source_size = Some((mode.width, mode.height));
                     next_overlay = Instant::now();
@@ -2043,6 +2081,10 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                             view.warning = true;
                         });
                     }
+                }
+                playback.video.queue_replay(frame.received, None, false);
+                if settings.replay_effects && settings.replay_seconds > 0 {
+                    replay.hold(frame.received);
                 }
                 if std::mem::take(&mut want_shot) {
                     review.screenshot(frame, &settings.media_folder);
@@ -2279,6 +2321,15 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
             actual.0,
             actual.1,
             settings.scale.label()
+        );
+    }
+    if let Some(Ok(clip)) = replay.take_clip(Instant::now(), true) {
+        review.export_clip(clip, &settings.media_folder);
+    }
+    if args.background_test {
+        println!(
+            "GPU replay samples · {} original · {} generated",
+            playback.video.replay_counts[0], playback.video.replay_counts[1]
         );
     }
     metrics.finish(args.timing_csv.as_deref())?;

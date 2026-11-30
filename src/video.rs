@@ -28,6 +28,7 @@ use crate::{
 
 mod compare;
 mod nis;
+mod replay;
 mod temporal;
 mod treatment;
 pub use compare::Comparison;
@@ -114,6 +115,11 @@ pub struct Video {
     context: ID3D11DeviceContext,
     swap_chain: IDXGISwapChain2,
     back_buffer: Option<ID3D11RenderTargetView>,
+    replay_view: Option<ID3D11ShaderResourceView>,
+    tap: Option<replay::Tap>,
+    replay_options: crate::replay::CaptureOptions,
+    pub replay_error: Option<String>,
+    pub replay_counts: [u64; 2],
     vertices: ID3D11VertexShader,
     blit: ID3D11PixelShader,
     fsr: Option<(ID3D11PixelShader, ID3D11PixelShader)>,
@@ -337,7 +343,7 @@ impl Video {
                     Count: 1,
                     Quality: 0,
                 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT,
                 BufferCount: 2,
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
@@ -390,6 +396,11 @@ impl Video {
                 context,
                 swap_chain,
                 back_buffer,
+                replay_view: None,
+                tap: None,
+                replay_options: Default::default(),
+                replay_error: None,
+                replay_counts: [0; 2],
                 vertices,
                 blit,
                 fsr: None,
@@ -429,6 +440,7 @@ impl Video {
     }
 
     pub fn set_mode(&mut self, mode: Mode) -> Result<()> {
+        self.tap = None;
         self.temporal = None;
         self.temporal_failure = None;
         self.temporal_logged = false;
@@ -959,6 +971,11 @@ impl Video {
                     };
                     self.retain_hud(i, &self.back_buffer, viewport);
                 }
+                self.queue_replay(
+                    std::time::Instant::now(),
+                    Some(viewport),
+                    image == Image::Generated,
+                );
                 if let Some(split) = compare
                     && let Some((latest, _, _)) = self.last_upload
                 {
@@ -977,6 +994,7 @@ impl Video {
         unsafe {
             self.context.ClearState();
             self.back_buffer = None;
+            self.replay_view = None;
             self.context.Flush();
             self.swap_chain.ResizeBuffers(
                 0,

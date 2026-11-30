@@ -325,7 +325,15 @@ fn run(settings: &Settings, controls: &Controls) -> Result<()> {
                     let output = sink.GetBuffer(free)?;
                     let bytes = free as usize * frame_bytes;
                     let written = bytes.min(queue.len().saturating_sub(delay_bytes));
-                    if written == 0 {
+                    if controls.sound.render_preview(
+                        pcm,
+                        std::slice::from_raw_parts_mut(output, bytes),
+                        samples_per_second,
+                        std::time::Instant::now(),
+                    ) {
+                        queue.drain(..written);
+                        sink.ReleaseBuffer(free, 0)?;
+                    } else if written == 0 {
                         sink.ReleaseBuffer(free, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
                     } else {
                         let (first, second) = queue.as_slices();

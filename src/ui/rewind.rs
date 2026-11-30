@@ -18,6 +18,12 @@ struct State {
     buttons: [HWND; 3],
     save: Option<bool>,
     closed: bool,
+    trim: [usize; 2],
+    drag: Option<usize>,
+    play_request: bool,
+    playing: Option<Instant>,
+    audio: Option<std::sync::Arc<crate::replay::Sound>>,
+    play_button: HWND,
 }
 fn title(window: HWND, text: &str) {
     let txt: Vec<_> = text.encode_utf16().chain([0]).collect();
@@ -40,6 +46,12 @@ impl Review {
             buttons: [HWND::default(); 3],
             save: None,
             closed: false,
+            trim: [0, selected],
+            drag: None,
+            play_request: false,
+            playing: None,
+            audio: None,
+            play_button: HWND::default(),
         });
         unsafe {
             use windows::Win32::UI::Controls::{
@@ -94,6 +106,7 @@ impl Review {
                     )?)
                 };
                 s.slider = child(TRACKBAR_CLASSW, w!("Seek"), 100)?;
+                s.play_button = child(w!("BUTTON"), w!("Play selection"), 104)?;
                 s.buttons = [
                     child(w!("BUTTON"), w!("Save screenshot"), 101)?,
                     child(w!("BUTTON"), w!("Save clip"), 102)?,
@@ -126,6 +139,9 @@ impl Review {
         }
     }
     fn close(&mut self) {
+        if let Some(s) = self.state.as_mut() {
+            s.stop();
+        }
         if let Some(w) = self.window.take() {
             unsafe {
                 let _ = DestroyWindow(w);
@@ -145,7 +161,41 @@ impl Review {
     pub fn saving(&self) -> bool {
         !self.exports.is_empty()
     }
+    pub fn export_clip(&mut self, snap: Snapshot, folder: &str) {
+        let folder = folder.to_owned();
+        self.exports.push(std::thread::spawn(move || {
+            let _com = crate::platform::Com::init()?;
+            snap.export(&output_dir(&folder)?, 0, true)
+        }));
+    }
+    #[cfg(test)]
     pub fn tick(&mut self, folder: &str) -> Option<String> {
+        self.advance(folder, &Default::default())
+    }
+    pub fn advance(
+        &mut self,
+        folder: &str,
+        audio: &std::sync::Arc<crate::replay::Sound>,
+    ) -> Option<String> {
+        if let (Some(s), Some(hwnd)) = (&mut self.state, self.window)
+            && std::mem::take(&mut s.play_request)
+        {
+            if s.playing.is_some() {
+                s.stop();
+            } else {
+                let range = s.snapshot.trim(s.trim[0], s.trim[1]).ok()?;
+                s.selected = s.trim[0];
+                unsafe {
+                    let samples = range.pcm();
+                    let start = Instant::now();
+                    audio.preview(start, samples);
+                    s.audio = Some(audio.clone());
+                    s.playing = Some(start);
+                    SetTimer(Some(hwnd), 1, 16, None);
+                    title(s.play_button, "Stop");
+                }
+            }
+        }
         if self.state.as_ref().is_some_and(|s| s.closed) {
             self.close();
         }
@@ -154,7 +204,11 @@ impl Review {
             && self.exports.is_empty()
         {
             let folder = folder.to_owned();
-            let snap = s.snapshot.clone();
+            let snap = if clip {
+                s.snapshot.trim(s.trim[0], s.trim[1]).ok()?
+            } else {
+                s.snapshot.clone()
+            };
             let index = s.selected;
             self.exports.push(std::thread::spawn(move || {
                 let _com = crate::platform::Com::init()?;
@@ -186,6 +240,28 @@ impl Drop for Review {
         }
     }
 }
+impl State {
+    fn stop(&mut self) {
+        if self.playing.take().is_some() {
+            title(self.play_button, "Play selection");
+        }
+        if let Some(audio) = self.audio.take() {
+            audio.end_preview();
+        }
+    }
+    fn update_seek(&self, w: HWND) {
+        unsafe {
+            SendMessageW(
+                self.slider,
+                TBM_SETPOS,
+                Some(WPARAM(1)),
+                Some(LPARAM(self.selected as isize)),
+            );
+            let _ = InvalidateRect(Some(w), None, false);
+        }
+        set_time(w, self);
+    }
+}
 fn set_time(w: HWND, s: &State) {
     let offset = s
         .snapshot
@@ -197,7 +273,15 @@ fn set_time(w: HWND, s: &State) {
         .as_secs_f32();
     title(
         w,
-        &format!("VIce Capture · Rewind · {offset:.2} s before live"),
+        &format!(
+            "VIce Capture · Rewind · {offset:.2} s before live · selection {:.2} s",
+            s.snapshot
+                .frames
+                .get(s.trim[1] + 1)
+                .map_or(s.snapshot.end, |f| f.time)
+                .duration_since(s.snapshot.frames[s.trim[0]].time.max(s.snapshot.start))
+                .as_secs_f32()
+        ),
     );
 }
 fn bounds(w: HWND) -> (RECT, i32) {
@@ -223,9 +307,9 @@ fn layout(w: HWND, s: &State) {
                 flags,
             );
         }
-        for (i, b) in s.buttons.iter().enumerate() {
+        for (i, b) in s.buttons.iter().chain([&s.play_button]).enumerate() {
             if !b.is_invalid() {
-                let unit = (r.right - dp(24)) / 3;
+                let unit = (r.right - dp(24)) / 4;
                 let _ = SetWindowPos(
                     *b,
                     None,
@@ -248,6 +332,74 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         let data = GetWindowLongPtrW(w, GWLP_USERDATA) as *mut State;
         if !data.is_null() {
             match msg {
+                WM_TIMER if wp.0 == 1 => {
+                    let s = &mut *data;
+                    if let Some(started) = s.playing {
+                        let start = s.snapshot.frames[s.trim[0]].time.max(s.snapshot.start);
+                        let now = start + started.elapsed();
+                        let end = s
+                            .snapshot
+                            .frames
+                            .get(s.trim[1] + 1)
+                            .map_or(s.snapshot.end, |f| f.time);
+                        if now >= end {
+                            s.selected = s.trim[1];
+                            s.stop();
+                        } else {
+                            s.selected = s
+                                .snapshot
+                                .frames
+                                .partition_point(|f| f.time <= now)
+                                .saturating_sub(1)
+                                .clamp(s.trim[0], s.trim[1]);
+                        }
+                        s.update_seek(w);
+                    } else {
+                        let _ = KillTimer(Some(w), 1);
+                    }
+                    return LRESULT(0);
+                }
+                WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP => {
+                    let s = &mut *data;
+                    let (r, dpi) = bounds(w);
+                    let dp = |v| v * dpi / 96;
+                    let x = lp.0 as i16 as i32;
+                    let y = (lp.0 >> 16) as i16 as i32;
+                    let len = s.snapshot.frames.len().saturating_sub(1);
+                    let pos = (((x - dp(22)) as f64 / (r.right - dp(44)).max(1) as f64)
+                        .clamp(0., 1.)
+                        * len as f64)
+                        .round() as usize;
+                    if msg == WM_LBUTTONDOWN && (r.bottom - dp(129)..r.bottom - dp(85)).contains(&y)
+                    {
+                        s.stop();
+                        s.drag = Some(if s.trim[0] == s.trim[1] {
+                            usize::from(pos >= s.trim[1])
+                        } else {
+                            usize::from(pos.abs_diff(s.trim[0]) > pos.abs_diff(s.trim[1]))
+                        });
+                        if IsWindowVisible(w).as_bool() {
+                            SetCapture(w);
+                        }
+                    }
+                    if let Some(edge) = s.drag {
+                        s.trim[edge] = if edge == 0 {
+                            pos.min(s.trim[1])
+                        } else {
+                            pos.max(s.trim[0])
+                        };
+                        s.selected = s.trim[edge];
+                        s.update_seek(w);
+                        if msg == WM_LBUTTONUP {
+                            s.drag = None;
+                            let _ = ReleaseCapture();
+                        }
+                        return LRESULT(0);
+                    }
+                }
+                WM_CAPTURECHANGED => {
+                    (*data).drag = None;
+                }
                 WM_NCDESTROY => {
                     SetWindowLongPtrW(w, GWLP_USERDATA, 0);
                 }
@@ -265,12 +417,14 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                         101 => (*data).save = Some(false),
                         102 => (*data).save = Some(true),
                         103 => (*data).closed = true,
+                        104 => (*data).play_request = true,
                         _ => {}
                     }
                     return LRESULT(0);
                 }
                 WM_HSCROLL => {
                     let s = &mut *data;
+                    s.stop();
                     s.selected = (SendMessageW(s.slider, WM_USER, None, None).0 as usize)
                         .min(s.snapshot.frames.len() - 1);
                     set_time(w, s);
@@ -286,7 +440,7 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     let brush = CreateSolidBrush(BLACK);
                     FillRect(dc, &r, brush);
                     let _ = DeleteObject(brush.into());
-                    let h = (r.bottom - 90 * dpi / 96).max(1);
+                    let h = (r.bottom - 133 * dpi / 96).max(1);
                     let scale = (r.right as f32 / f.w as f32).min(h as f32 / f.h as f32);
                     let dw = (f.w as f32 * scale) as i32;
                     let dh = (f.h as f32 * scale) as i32;
@@ -302,6 +456,7 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                         },
                         ..Default::default()
                     };
+                    let pixels = f.bgrx();
                     StretchDIBits(
                         dc,
                         (r.right - dw) / 2,
@@ -312,11 +467,43 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                         0,
                         f.w as i32,
                         f.h as i32,
-                        Some(f.pixels.as_ptr().cast()),
+                        Some(pixels.as_ptr().cast()),
                         &info,
                         DIB_RGB_COLORS,
                         SRCCOPY,
                     );
+                    let dp = |v| v * dpi / 96;
+                    let x = |i: usize| {
+                        dp(22)
+                            + (i as i32 * (r.right - dp(44)).max(1)
+                                / (s.snapshot.frames.len() as i32 - 1).max(1))
+                    };
+                    let y = r.bottom - dp(101);
+                    let block = |l, t, right, b, color| {
+                        let brush = CreateSolidBrush(color);
+                        FillRect(
+                            dc,
+                            &RECT {
+                                left: l,
+                                top: t,
+                                right,
+                                bottom: b,
+                            },
+                            brush,
+                        );
+                        let _ = DeleteObject(brush.into());
+                    };
+                    block(dp(22), y, r.right - dp(22), y + dp(4), MUTED);
+                    block(x(s.trim[0]), y, x(s.trim[1]), y + dp(4), BLUE);
+                    for (i, color) in [(s.trim[0], BLUE), (s.trim[1], PINK)] {
+                        block(x(i) - dp(5), y - dp(6), x(i) + dp(5), y + dp(10), color);
+                    }
+                    SetBkMode(dc, TRANSPARENT);
+                    SetTextColor(dc, BLUE);
+                    let text: Vec<_> = "Trim selection · drag the blue start and pink end"
+                        .encode_utf16()
+                        .collect();
+                    let _ = TextOutW(dc, dp(16), r.bottom - dp(131), &text);
                     let _ = EndPaint(w, &paint);
                     return LRESULT(0);
                 }

@@ -20,7 +20,7 @@ VIce Capture is a low-latency Windows app written in Rust for playing console ga
 
 - **Protect the game HUD.** Alt-drag around a visible minimap to learn its border. Under **Picture**, enable subtitle protection for outlined white captions. Ctrl+Alt-drag sets their search area. F7 pauses or resumes both protections.
 - **Tune the picture per game.** Smart upscale strength adapts to soft edges. With **Display → Linear**, it also reconstructs diagonal edges when enlarging the image. Pick a warm or cool look, or load a 3D `.cube` LUT and adjust its strength. Save the combination to a profile.
-- **Grab a moment.** F5 saves a clean, capture-resolution screenshot. Enable a 5- or 10-second buffer under **Display → Instant replay**, then press F9 to scrub, save a frame, or export an MP4 with game audio. The live feed keeps running. Replays use up to 640×360 at 15 FPS. Files go to **Videos → VIce Capture**.
+- **Grab a moment.** F5 saves a clean, capture-resolution screenshot. Enable **Display → Instant replay** and press **F4** to save the last 8 seconds plus the next 2. Both times are adjustable. **F9** opens the last 5 or 10 seconds so you can drag the blue and pink trim handles, play the selection, and save it with game audio. Choose **360p15** or **720p30**, and **Clean capture** or **Enhanced**. Clips go to **Videos → VIce Capture**.
 - **Play late.** **Display → Night audio** lifts quiet sounds and softens peaks while keeping the original audio in saved clips.
 
 ## Read the FPS overlay

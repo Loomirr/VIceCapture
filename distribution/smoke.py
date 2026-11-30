@@ -84,6 +84,38 @@ def test_docked_controls(base, env, saved_settings):
     print("Docked HUD peek, hitch bookmark, auto profile and hotkey capture switch passed", flush=True)
 
 
+def clip_format(path):
+    """Read the H.264 track dimensions and sample timing from the completed MP4."""
+    import struct
+
+    def boxes(data):
+        pos = 0
+        while pos < len(data):
+            size, tag = struct.unpack_from(">I4s", data, pos)
+            assert 8 <= size <= len(data) - pos, (tag, size)
+            yield tag, data[pos + 8:pos + size]
+            pos += size
+
+    movie = dict(boxes(path.read_bytes()))[b"moov"]
+    for tag, track in boxes(movie):
+        if tag != b"trak":
+            continue
+        media = dict(boxes(dict(boxes(track))[b"mdia"]))
+        if media[b"hdlr"][8:12] != b"vide":
+            continue
+        header = media[b"mdhd"]
+        scale = struct.unpack_from(">I", header, 20 if header[0] else 12)[0]
+        table = dict(boxes(dict(boxes(media[b"minf"]))[b"stbl"]))
+        codec, desc = next(boxes(table[b"stsd"][8:]))
+        assert codec == b"avc1"
+        size = struct.unpack_from(">HH", desc, 24)
+        timing = list(struct.iter_unpack(">II", table[b"stts"][8:]))
+        frames = sum(n for n, _ in timing)
+        duration = sum(n * dt for n, dt in timing) / scale
+        return size, frames / duration, duration
+    raise ValueError("No video track")
+
+
 def test_replay_exports(base, env, root):
     import ctypes
     from ctypes import wintypes
@@ -101,7 +133,8 @@ def test_replay_exports(base, env, root):
     folder = root / "media"
     config = root / "replay.json"
     config.write_text(json.dumps(dict(
-        replay_seconds=5, media_folder=str(folder), smart_strength=60, color_look="warm",
+        replay_seconds=5, replay_hd=True, replay_effects=True, clip_before=1, clip_after=1,
+        media_folder=str(folder), smart_strength=60, color_look="warm",
         protect_subtitles=True, protect_map=True,
         map_sample=dict(rect=[1/16, 3/4, 1/4, 337/360], edges=[230]*32)
     )), encoding="utf-8")
@@ -129,6 +162,12 @@ def test_replay_exports(base, env, root):
             user.PostMessageW(main, 0x100, 0x74, 0)  # F5, original screenshot
             screenshots = lambda: [p for p in folder.glob("*.bmp") if ".partial." not in p.name]
             wait_for(screenshots)
+            def movies():
+                return {p for p in folder.glob("*.mp4") if ".partial." not in p.name}
+            user.PostMessageW(main, 0x100, 0x73, 0)  # F4, one second on each side
+            first = wait_for(movies)
+            size, fps, duration = clip_format(next(iter(first)))
+            assert size == (1280, 720) and abs(fps - 30) < .1 and abs(duration - 2) < .04
             user.PostMessageW(main, 0x100, 0x78, 0)  # F9, snapshot the running buffer
             rewind = wait_for(lambda: window("VIceCapture.Rewind"))
             assert not user.IsWindowVisible(rewind)
@@ -139,10 +178,25 @@ def test_replay_exports(base, env, root):
             wait_for(lambda: len(screenshots()) == 2)
             before = sorted(p.read_bytes() for p in screenshots())
             assert before[0] != before[1]
-            sleep(.15)
+            user.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+            user.GetDpiForWindow.argtypes = [wintypes.HWND]
+            rect = wintypes.RECT()
+            assert user.GetClientRect(rewind, ctypes.byref(rect))
+            dpi = max(96, user.GetDpiForWindow(rewind))
+            margin = 22 * dpi // 96
+            span = rect.right - 2 * margin
+            y = rect.bottom - 101 * dpi // 96
+            def drag(start, end):
+                for msg, frac in [(0x201, start), (0x200, end), (0x202, end)]:
+                    user.SendMessageW(rewind, msg, 0, y << 16 | (margin + round(span * frac)))
+            drag(0, .25)
+            drag(1, .5)
+            user.PostMessageW(rewind, 0x111, 104, 0)  # Play selection
+            sleep(.22)
             user.PostMessageW(rewind, 0x111, 102, 0)
-            clip = wait_for(lambda: next((p for p in folder.glob("*.mp4") if ".partial." not in p.name), None))
-            assert b"ftyp" in clip.read_bytes()[:32]
+            clip = wait_for(lambda: next(iter(movies() - first), None))
+            size, fps, duration = clip_format(clip)
+            assert size == (1280, 720) and abs(fps - 30) < .1 and .35 < duration < 1.5, (size, fps, duration)
             user.PostMessageW(rewind, 0x111, 103, 0)
             wait_for(lambda: not window("VIceCapture.Rewind"))
             output, _ = proc.communicate(timeout=20)
@@ -151,7 +205,7 @@ def test_replay_exports(base, env, root):
         finally:
             if proc.poll() is None:
                 proc.kill()
-    print("Portable screenshot, scrub, MP4 export and return to live passed", flush=True)
+    print("Hidden F4 pre/post-roll, 720p30 export, screenshot, trim handles, preview and return to live passed", flush=True)
 
 
 def test_package(archive, adapter, nvidia, expected=None):

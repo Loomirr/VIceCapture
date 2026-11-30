@@ -9,6 +9,7 @@ const KEYS: &[(&str, &str)] = &[
     ("O", "Performance"),
     ("F8", "Save hitch"),
     ("F9", "Rewind"),
+    ("F4", "Save clip"),
     ("F5", "Screenshot"),
     ("F7", "Protect HUD"),
     ("Hold F6", "Full HUD"),

@@ -236,6 +236,10 @@ pub struct Settings {
     pub map_sample: Option<crate::looks::MapSample>,
     pub night_strength: u32,
     pub replay_seconds: u32,
+    pub replay_hd: bool,
+    pub replay_effects: bool,
+    pub clip_before: u32,
+    pub clip_after: u32,
     pub media_folder: String,
     #[serde(default = "crate::profiles::defaults")]
     pub profiles: Vec<crate::profiles::Profile>,
@@ -343,6 +347,10 @@ impl Default for Settings {
             map_sample: None,
             night_strength: 0,
             replay_seconds: 0,
+            replay_hd: false,
+            replay_effects: false,
+            clip_before: 8,
+            clip_after: 2,
             media_folder: String::new(),
             preferred_profile: None,
             profile_scope: crate::profiles::Scope::Effects,
@@ -806,7 +814,10 @@ impl Args {
             settings.smart_strength <= 100
                 && settings.color_strength <= 100
                 && settings.night_strength <= 100
-                && matches!(settings.replay_seconds, 0 | 5 | 10),
+                && matches!(settings.replay_seconds, 0 | 5 | 10)
+                && settings.clip_before <= 15
+                && settings.clip_after <= 10
+                && settings.clip_before + settings.clip_after > 0,
             "Invalid picture, audio or replay setting"
         );
         crate::profiles::validate(&settings.profiles)?;

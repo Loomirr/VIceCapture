@@ -1,0 +1,237 @@
+use super::*;
+use crate::replay::{CaptureOptions, Shot};
+use std::{collections::VecDeque, time::Instant};
+
+pub(super) struct Tap {
+    size: (u32, u32),
+    packed: Texture,
+    clean: Option<Texture>,
+    shader: ID3D11PixelShader,
+    slots: Vec<ID3D11Texture2D>,
+    pending: VecDeque<(usize, Instant)>,
+    next_slot: usize,
+    next_time: Option<Instant>,
+}
+impl Tap {
+    fn new(v: &Video, mode: Mode, opt: CaptureOptions) -> Result<Self> {
+        let height = if opt.hd { 720 } else { 360 };
+        let width = height * 16 / 9;
+        let factor = (width as f64 / mode.width as f64).min(height as f64 / mode.height as f64);
+        let w = ((mode.width as f64 * factor).round() as u32 / 4 * 4).max(4);
+        let h = ((mode.height as f64 * factor).round() as u32 / 2 * 2).max(2);
+        unsafe {
+            let packed = Texture::create(&v.device, w / 4, h + h / 2, COLOR, true)?;
+            let clean = if opt.effects {
+                None
+            } else {
+                Some(Texture::create(&v.device, w, h, COLOR, true)?)
+            };
+            let mut desc = Default::default();
+            packed.raw.GetDesc(&mut desc);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let mut slots = Vec::new();
+            for _ in 0..3 {
+                let mut t = None;
+                v.device.CreateTexture2D(&desc, None, Some(&mut t))?;
+                slots.push(t.context("Replay staging texture")?);
+            }
+            let shader = pixel_from(
+                &v.device,
+                concat!(
+                    include_str!("../video.hlsl"),
+                    "\n",
+                    include_str!("replay.hlsl")
+                ),
+                s!("packReplay"),
+            )?;
+            Ok(Self {
+                size: (w, h),
+                packed,
+                clean,
+                slots,
+                pending: VecDeque::new(),
+                next_slot: 0,
+                next_time: None,
+                shader,
+            })
+        }
+    }
+    fn queue(
+        &mut self,
+        v: &Video,
+        time: Instant,
+        viewport: Option<D3D11_VIEWPORT>,
+    ) -> Result<bool> {
+        let frames = v.frames.as_ref().context("Missing replay input")?;
+        let (w, h) = self.size;
+        let (view, origin, extent) = if let Some(area) = viewport {
+            let origin = (area.TopLeftX.round() as u32) | ((area.TopLeftY.round() as u32) << 16);
+            let extent = (area.Width.round() as u32) | ((area.Height.round() as u32) << 16);
+            (v.replay_view.clone(), origin, extent)
+        } else {
+            let Some((_, format, opts)) = v.last_upload else {
+                return Ok(false);
+            };
+            let target = self.clean.as_ref().context("Missing clean replay target")?;
+            unsafe {
+                v.set_constants(frames.mode, format, opts);
+                v.draw(
+                    &v.convert,
+                    &target.target,
+                    &[
+                        frames.source[0].view.clone(),
+                        frames.source.get(1).and_then(|s| s.view.clone()),
+                    ],
+                    full_view(w, h),
+                );
+            }
+            (target.view.clone(), 0, w | (h << 16))
+        };
+        unsafe {
+            v.set_constants(
+                Mode {
+                    width: w,
+                    height: h,
+                    ..frames.mode
+                },
+                origin,
+                extent,
+            );
+            v.draw(
+                &self.shader,
+                &self.packed.target,
+                &[view],
+                full_view(w / 4, h + h / 2),
+            );
+            v.context
+                .CopyResource(&self.slots[self.next_slot], &self.packed.raw);
+        }
+        self.pending.push_back((self.next_slot, time));
+        self.next_slot = (self.next_slot + 1) % self.slots.len();
+        Ok(true)
+    }
+    fn read(&mut self, ctx: &ID3D11DeviceContext) -> Result<Option<Shot>> {
+        let Some(&(slot, time)) = self.pending.front() else {
+            return Ok(None);
+        };
+        let tex = &self.slots[slot];
+        let mut data = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            if let Err(e) = ctx.Map(
+                tex,
+                0,
+                D3D11_MAP_READ,
+                D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                Some(&mut data),
+            ) {
+                if e.code() == DXGI_ERROR_WAS_STILL_DRAWING {
+                    return Ok(None);
+                }
+                return Err(e.into());
+            }
+            let (w, h) = self.size;
+            let rows = (h + h / 2) as usize;
+            let mut bytes = Vec::with_capacity(w as usize * rows);
+            for y in 0..rows {
+                bytes.extend_from_slice(std::slice::from_raw_parts(
+                    data.pData.cast::<u8>().add(y * data.RowPitch as usize),
+                    w as usize,
+                ));
+            }
+            ctx.Unmap(tex, 0);
+            self.pending.pop_front();
+            Ok(Some(Shot {
+                time,
+                w,
+                h,
+                pixels: bytes.into(),
+                nv12: true,
+            }))
+        }
+    }
+}
+impl Video {
+    pub fn reset_replay(&mut self, opt: CaptureOptions) {
+        self.tap = None;
+        self.replay_view = None;
+        self.replay_options = opt;
+        self.replay_error = None;
+    }
+    pub fn replay_frame(&mut self) -> Option<Shot> {
+        match self.tap.as_mut()?.read(&self.context) {
+            Ok(v) => v,
+            Err(e) => {
+                self.fail_replay(e);
+                None
+            }
+        }
+    }
+    fn fail_replay(&mut self, e: anyhow::Error) {
+        let msg = format!("Replay unavailable · {e:#}");
+        eprintln!("{msg}");
+        self.replay_error = Some(msg);
+        self.replay_options.seconds = 0;
+        self.tap = None;
+        self.replay_view = None;
+    }
+    pub fn queue_replay(&mut self, time: Instant, area: Option<D3D11_VIEWPORT>, generated: bool) {
+        let opt = self.replay_options;
+        if !opt.gpu() || opt.effects != area.is_some() || self.frames.is_none() {
+            return;
+        }
+        if self.tap.as_ref().is_some_and(|t| {
+            t.next_time.is_some_and(|n| time < n) || t.pending.len() >= t.slots.len()
+        }) {
+            return;
+        }
+        let result = (|| -> Result<()> {
+            if area.is_some() && self.replay_view.is_none() {
+                unsafe {
+                    let back: ID3D11Texture2D = self.swap_chain.GetBuffer(0)?;
+                    self.device.CreateShaderResourceView(
+                        &back,
+                        None,
+                        Some(&mut self.replay_view),
+                    )?;
+                }
+            }
+            let mut t = match self.tap.take() {
+                Some(t) => t,
+                None => Tap::new(self, self.frames.as_ref().unwrap().mode, opt)?,
+            };
+            if t.queue(self, time, area)? {
+                let next = t.next_time.unwrap_or(time) + opt.period();
+                t.next_time = Some(if next <= time {
+                    time + opt.period()
+                } else {
+                    next
+                });
+                self.replay_counts[usize::from(generated)] += 1;
+            }
+            self.tap = Some(t);
+            Ok(())
+        })();
+        if let Err(e) = result {
+            self.fail_replay(e);
+        }
+    }
+    pub fn replay_vendor_anchor(&mut self, index: usize) -> Result<()> {
+        if self.replay_options.effects
+            && self.replay_options.seconds > 0
+            && self.tap.as_ref().is_none_or(|t| {
+                t.next_time.is_none_or(|n| Instant::now() >= n) && t.pending.len() < t.slots.len()
+            })
+        {
+            self.render(
+                Some(Image::Anchor(index)),
+                Picture::Capture,
+                Scale::Linear,
+                0,
+                None,
+            )?;
+        }
+        Ok(())
+    }
+}

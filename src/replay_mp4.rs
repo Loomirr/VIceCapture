@@ -1,23 +1,26 @@
-use super::{FPS, Shot, Snapshot};
+use super::{Shot, Snapshot};
 use anyhow::{Context, Result};
 use std::{path::Path, time::Duration};
 use windows::{
     Win32::Media::MediaFoundation::*,
     core::{GUID, HSTRING},
 };
-fn video_type(subtype: GUID, w: u32, h: u32) -> Result<IMFMediaType> {
+fn video_type(subtype: GUID, w: u32, h: u32, fps: u32) -> Result<IMFMediaType> {
     unsafe {
         let t = MFCreateMediaType()?;
         t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         t.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
         t.SetUINT64(&MF_MT_FRAME_SIZE, ((w as u64) << 32) | h as u64)?;
-        t.SetUINT64(&MF_MT_FRAME_RATE, (u64::from(FPS) << 32) | 1)?;
+        t.SetUINT64(&MF_MT_FRAME_RATE, (u64::from(fps) << 32) | 1)?;
         t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
         t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
         t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
         if subtype == MFVideoFormat_H264 {
-            t.SetUINT32(&MF_MT_AVG_BITRATE, 1_800_000)?;
+            t.SetUINT32(
+                &MF_MT_AVG_BITRATE,
+                if fps >= 30 { 5_000_000 } else { 1_800_000 },
+            )?;
         }
         Ok(t)
     }
@@ -92,18 +95,11 @@ pub(super) fn save(s: &Snapshot, path: &Path) -> Result<()> {
     let _mf = crate::capture::Foundation::start()?;
     let first = &s.frames[0];
     let (w, h) = ((first.w + 1) & !1, (first.h + 1) & !1);
-    let count = (s
-        .frames
-        .last()
-        .unwrap()
-        .time
-        .duration_since(first.time)
-        .as_secs_f64()
-        * FPS as f64)
-        .round() as u32
-        + 1;
-    let per = 48000 / FPS;
-    let audio = s.audio(first.time, (count * per) as usize);
+    let count = (s.end.duration_since(s.start).as_secs_f64() * s.fps as f64)
+        .round()
+        .max(1.) as u32;
+    let per = 48000 / s.fps;
+    let audio = s.audio(s.start, (count * per) as usize);
     unsafe {
         let mut attr = None;
         MFCreateAttributes(&mut attr, 2)?;
@@ -111,9 +107,9 @@ pub(super) fn save(s: &Snapshot, path: &Path) -> Result<()> {
         attr.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 0)?;
         attr.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
         let writer = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &attr)?;
-        let video = writer.AddStream(&video_type(MFVideoFormat_H264, w, h)?)?;
+        let video = writer.AddStream(&video_type(MFVideoFormat_H264, w, h, s.fps)?)?;
         writer
-            .SetInputMediaType(video, &video_type(MFVideoFormat_NV12, w, h)?, None)
+            .SetInputMediaType(video, &video_type(MFVideoFormat_NV12, w, h, s.fps)?, None)
             .context("Opening Windows H.264 encoder")?;
         let sound = if audio.is_some() {
             let stream = writer.AddStream(&audio_type(MFAudioFormat_AAC)?)?;
@@ -127,16 +123,22 @@ pub(super) fn save(s: &Snapshot, path: &Path) -> Result<()> {
         writer.BeginWriting()?;
         let mut input = vec![0; (w * h * 3 / 2) as usize];
         let mut index = 0;
-        let stamp = |i: u32| i64::from(i) * 10_000_000 / i64::from(FPS);
+        let stamp = |i: u32| i64::from(i) * 10_000_000 / i64::from(s.fps);
         for i in 0..count {
-            let at = first.time + Duration::from_secs_f64(i as f64 / FPS as f64);
+            let at = s.start + Duration::from_secs_f64(i as f64 / s.fps as f64);
             while index + 1 < s.frames.len() && s.frames[index + 1].time <= at {
                 index += 1;
             }
-            nv12(&s.frames[index], w as usize, h as usize, &mut input);
+            let f = &s.frames[index];
+            let bytes = if f.nv12 {
+                &*f.pixels
+            } else {
+                nv12(f, w as usize, h as usize, &mut input);
+                &input
+            };
             let t = stamp(i);
             let d = stamp(i + 1) - t;
-            writer.WriteSample(video, &sample(&input, t, d)?)?;
+            writer.WriteSample(video, &sample(bytes, t, d)?)?;
             if let (Some(stream), Some(a)) = (sound, &audio) {
                 let p = (i * per * 2) as usize;
                 let bytes: Vec<_> = a[p..p + (per * 2) as usize]

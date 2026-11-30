@@ -35,10 +35,16 @@ Gameplay tools
   for bright outlined captions. Ctrl+Alt-drag sets the subtitle search area.
   F7 pauses or resumes both. Store the regions in each game's profile.
   F5 saves the next original frame as a full-resolution BMP. Enable Display >
-  Instant replay for a 5- or 10-second buffer, then F9 opens its scrubber.
-  Save clip exports H.264 MP4 with AAC when HDMI audio is available. Replays
-  are up to 640x360 at 15 FPS. The 10-second buffer uses up to 132 MiB for
-  pictures. A snapshot held open while playing can use up to another 132 MiB.
+  Instant replay, then F4 saves a clip around the press. Choose 0-15 seconds
+  before and 0-10 seconds after (defaults 8 and 2). At startup the clip uses
+  the history available. F9 opens the last 5 or 10 seconds. Drag the blue
+  and pink handles to trim, Play selection to review, then Save clip.
+  Choose 360p15 or 720p30 and Clean capture or Enhanced. Enhanced
+  samples the filtered game picture including supported generated frames.
+  With Intel XeSS-FG, replay uses enhanced originals. App controls and the
+  compare divider stay out of clips. MP4 export uses H.264 and, when HDMI
+  audio is available, AAC. At 720p30 allow about 40 MiB of RAM per second of
+  moving picture. An open review or export can hold another clip in memory.
   Display > Save folder changes where screenshots and clips are saved.
   The default is your Windows Videos folder under VIce Capture.
   Display > Night audio controls quiet-sound gain and peak compression.

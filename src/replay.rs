@@ -9,18 +9,21 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-pub const FPS: u32 = 15;
+const FPS: u32 = 15;
+#[cfg(test)]
 const PERIOD: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
+#[derive(Clone)]
 pub struct Shot {
     pub time: Instant,
     pub w: u32,
     pub h: u32,
-    pub pixels: Vec<u8>,
+    pub pixels: Arc<[u8]>,
+    pub nv12: bool,
 }
 impl Shot {
     fn capture(f: &Frame, full: bool) -> Result<Self> {
@@ -61,8 +64,36 @@ impl Shot {
             time: f.received,
             w,
             h,
-            pixels,
+            pixels: pixels.into(),
+            nv12: false,
         })
+    }
+}
+impl Shot {
+    pub fn bgrx(&self) -> std::borrow::Cow<'_, [u8]> {
+        if !self.nv12 {
+            return std::borrow::Cow::Borrowed(&self.pixels);
+        }
+        let (w, h) = (self.w as usize, self.h as usize);
+        let (ys, uv) = self.pixels.split_at(w * h);
+        let mut out = vec![0; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let yy = 298 * (i32::from(ys[y * w + x]) - 16);
+                let i = (y / 2) * w + (x & !1);
+                let u = i32::from(uv[i]) - 128;
+                let v = i32::from(uv[i + 1]) - 128;
+                let component = |extra: i32| ((yy + extra + 128_i32) >> 8).clamp(0, 255) as u8;
+                let dest = ((h - 1 - y) * w + x) * 4;
+                out[dest..dest + 4].copy_from_slice(&[
+                    component(541 * u),
+                    component(-55 * u - 136 * v),
+                    component(459 * v),
+                    255,
+                ]);
+            }
+        }
+        out.into()
     }
 }
 fn yuv(m: Mode, p: &Plane<'_>, row: usize, x: usize, y: usize) -> [u8; 4] {
@@ -107,12 +138,57 @@ struct Packet {
     rate: u32,
     samples: Vec<i16>,
 }
+struct Audition {
+    start: Instant,
+    samples: Option<Vec<i16>>,
+    cursor: Option<u64>,
+}
 #[derive(Default)]
 pub struct Sound {
     seconds: AtomicU32,
+    auditioning: AtomicBool,
+    audition: Mutex<Option<Audition>>,
     packets: Mutex<VecDeque<Arc<Packet>>>,
 }
 impl Sound {
+    pub fn preview(&self, start: Instant, samples: Option<Vec<i16>>) {
+        *self.audition.lock().unwrap() = Some(Audition {
+            start,
+            samples,
+            cursor: None,
+        });
+        self.auditioning.store(true, Ordering::Release);
+    }
+    pub fn end_preview(&self) {
+        self.auditioning.store(false, Ordering::Release);
+        *self.audition.lock().unwrap() = None;
+    }
+    pub fn render_preview(
+        &self,
+        pcm: Option<crate::sound::Pcm>,
+        out: &mut [u8],
+        rate: u32,
+        now: Instant,
+    ) -> bool {
+        if !self.auditioning.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut guard = self.audition.lock().unwrap();
+        let Some(a) = guard.as_mut() else {
+            return false;
+        };
+        if let Some(pcm) = pcm {
+            let cursor = a.cursor.get_or_insert_with(|| {
+                (now.saturating_duration_since(a.start).as_secs_f64() * f64::from(rate)).round()
+                    as u64
+            });
+            *cursor +=
+                pcm.write_preview(out, a.samples.as_deref().unwrap_or_default(), *cursor, rate);
+        } else {
+            out.fill(0);
+        }
+        true
+    }
     pub fn enabled(&self) -> bool {
         self.seconds.load(Ordering::Relaxed) > 0
     }
@@ -139,60 +215,222 @@ impl Sound {
 pub struct Replay {
     frames: VecDeque<Arc<Shot>>,
     next: Option<Instant>,
+    settings: CaptureOptions,
+    pending: Option<(Instant, Instant)>,
     pub sound: Arc<Sound>,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CaptureOptions {
+    pub seconds: u32,
+    pub hd: bool,
+    pub effects: bool,
+    pub before: u32,
+    pub after: u32,
+}
+impl CaptureOptions {
+    pub fn from_settings(s: &crate::config::Settings) -> Self {
+        Self {
+            seconds: s.replay_seconds,
+            hd: s.replay_hd,
+            effects: s.replay_effects,
+            before: s.clip_before,
+            after: s.clip_after,
+        }
+    }
+    pub fn fps(self) -> u32 {
+        if self.hd { 30 } else { FPS }
+    }
+    pub fn period(self) -> Duration {
+        Duration::from_nanos(1_000_000_000 / self.fps() as u64)
+    }
+    pub fn gpu(self) -> bool {
+        self.seconds > 0 && (self.effects || self.hd)
+    }
+}
 impl Replay {
+    #[cfg(test)]
     pub fn reset(&mut self, seconds: u32) {
-        self.sound.seconds.store(seconds, Ordering::Relaxed);
+        self.configure(CaptureOptions {
+            seconds,
+            ..Default::default()
+        });
+    }
+    pub fn configure(&mut self, opt: CaptureOptions) -> bool {
+        let canceled = self.pending.take().is_some();
+        self.settings = opt;
+        self.sound.seconds.store(
+            if opt.seconds == 0 {
+                0
+            } else {
+                opt.seconds.max(opt.before + opt.after) + 1
+            },
+            Ordering::Relaxed,
+        );
         self.frames.clear();
         self.sound.packets.lock().unwrap().clear();
         self.next = None;
+        canceled
     }
     pub fn record(&mut self, f: &Frame) -> Result<()> {
-        let seconds = self.sound.seconds.load(Ordering::Relaxed);
-        if seconds == 0 || self.next.is_some_and(|n| f.received < n) {
+        if self.settings.gpu()
+            || self.settings.seconds == 0
+            || self.next.is_some_and(|n| f.received < n)
+        {
             return Ok(());
         }
+        let period = self.settings.period();
         let due = self.next.unwrap_or(f.received);
-        self.next = Some(if f.received.saturating_duration_since(due) >= PERIOD {
-            f.received + PERIOD
+        self.next = Some(if f.received.saturating_duration_since(due) >= period {
+            f.received + period
         } else {
-            due + PERIOD
+            due + period
         });
-        let shot = Shot::capture(f, false)?;
+        self.push(Shot::capture(f, false)?);
+        Ok(())
+    }
+    pub fn push(&mut self, shot: Shot) {
         if self
             .frames
             .back()
             .is_some_and(|s| (s.w, s.h) != (shot.w, shot.h))
         {
             self.frames.clear();
+            self.pending = None;
         }
-        while self.frames.front().is_some_and(|s| {
-            shot.time.saturating_duration_since(s.time) >= Duration::from_secs(seconds as u64)
-        }) || self.frames.len() >= (seconds * FPS) as usize
+        if self.frames.back().is_some_and(|s| s.time >= shot.time) {
+            return;
+        }
+        let sec = self.settings.seconds.max(
+            self.settings.before
+                + if self.pending.is_some() {
+                    self.settings.after + 1
+                } else {
+                    0
+                },
+        );
+        let oldest = shot.time - Duration::from_secs(sec as u64);
+        while self.frames.get(1).is_some_and(|s| s.time <= oldest)
+            || self.frames.len() > (sec as usize + 1) * self.settings.fps() as usize
         {
             self.frames.pop_front();
         }
         self.frames.push_back(Arc::new(shot));
-        Ok(())
+    }
+    pub fn hold(&mut self, time: Instant) {
+        if let Some(last) = self.frames.back()
+            && time.saturating_duration_since(last.time) >= self.settings.period() * 2
+        {
+            let mut shot = (**last).clone();
+            shot.time = time;
+            self.push(shot);
+        }
+    }
+    fn range(&self, start: Instant, end: Instant) -> Result<Snapshot> {
+        let first = self
+            .frames
+            .front()
+            .context("Enable Instant replay in Display and let a few frames arrive")?;
+        let start = start.max(first.time);
+        ensure!(end > start, "Waiting for enough replay history");
+        let a = self
+            .frames
+            .partition_point(|f| f.time <= start)
+            .saturating_sub(1);
+        let b = self.frames.partition_point(|f| f.time < end);
+        ensure!(b > a, "No pictures in this interval");
+        Ok(Snapshot {
+            frames: self.frames.range(a..b).cloned().collect(),
+            audio: self
+                .sound
+                .packets
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| {
+                    p.start < end
+                        && p.start
+                            + Duration::from_secs_f64((p.samples.len() / 2) as f64 / p.rate as f64)
+                            > start
+                })
+                .cloned()
+                .collect(),
+            fps: self.settings.fps(),
+            start,
+            end,
+        })
     }
     pub fn snapshot(&self) -> Result<Snapshot> {
+        let last = self
+            .frames
+            .back()
+            .context("Enable Instant replay in Display and let a few frames arrive")?;
+        let end = last.time + self.settings.period();
+        self.range(
+            end - self.settings.period() * (self.settings.seconds * self.settings.fps()),
+            end,
+        )
+    }
+    pub fn mark(&mut self, now: Instant) -> Result<()> {
         ensure!(
-            !self.frames.is_empty(),
-            "Enable Instant replay in Display and let a few frames arrive"
+            self.settings.seconds > 0,
+            "Enable Instant replay in Display before using F4"
         );
-        Ok(Snapshot {
-            frames: self.frames.iter().cloned().collect(),
-            audio: self.sound.packets.lock().unwrap().iter().cloned().collect(),
-        })
+        ensure!(
+            self.pending.is_none(),
+            "Already capturing the end of a clip"
+        );
+        ensure!(
+            self.frames
+                .back()
+                .is_some_and(|s| now.saturating_duration_since(s.time) < Duration::from_secs(1)),
+            "Waiting for a live picture"
+        );
+        let end = now + Duration::from_secs(self.settings.after as u64);
+        self.pending = Some((now - Duration::from_secs(self.settings.before as u64), end));
+        Ok(())
+    }
+    pub fn take_clip(&mut self, now: Instant, finish: bool) -> Option<Result<Snapshot>> {
+        let (start, end) = self.pending?;
+        // Give the asynchronous GPU readback and last HDMI audio packet time to arrive.
+        if !finish && now < end + Duration::from_millis(100) {
+            return None;
+        }
+        self.pending = None;
+        let available = self.frames.back()?.time + self.settings.period();
+        Some(self.range(start, end.min(available)))
     }
 }
 #[derive(Clone)]
 pub struct Snapshot {
     pub frames: Vec<Arc<Shot>>,
     audio: Vec<Arc<Packet>>,
+    pub fps: u32,
+    pub start: Instant,
+    pub end: Instant,
 }
 impl Snapshot {
+    pub fn trim(&self, first: usize, last: usize) -> Result<Self> {
+        ensure!(
+            first <= last && last < self.frames.len(),
+            "Invalid trim selection"
+        );
+        Ok(Self {
+            frames: self.frames[first..=last].to_vec(),
+            audio: self.audio.clone(),
+            fps: self.fps,
+            start: self.frames[first].time.max(self.start),
+            end: self
+                .frames
+                .get(last + 1)
+                .map_or(self.end, |f| f.time.min(self.end)),
+        })
+    }
+    pub fn pcm(&self) -> Option<Vec<i16>> {
+        self.audio(
+            self.start,
+            (self.end.duration_since(self.start).as_secs_f64() * 48000.).round() as usize,
+        )
+    }
     fn audio(&self, start: Instant, count: usize) -> Option<Vec<i16>> {
         let end = start + Duration::from_secs_f64(count as f64 / 48000.);
         let mut out = None;
@@ -258,19 +496,23 @@ fn bitmap_info(s: &Shot) -> Vec<u8> {
 }
 fn bmp(w: &mut impl Write, s: &Shot) -> Result<()> {
     w.write_all(b"BM")?;
-    w.write_all(&(54 + s.pixels.len() as u32).to_le_bytes())?;
+    w.write_all(&(54 + s.w * s.h * 4).to_le_bytes())?;
     w.write_all(&[0; 4])?;
     w.write_all(&54u32.to_le_bytes())?;
     w.write_all(&bitmap_info(s))?;
-    w.write_all(&s.pixels)?;
+    w.write_all(&s.bgrx())?;
     Ok(())
 }
 pub fn screenshot(f: Frame, folder: &Path) -> Result<PathBuf> {
     let shot = Shot::capture(&f, true)?;
+    let time = shot.time;
     drop(f);
     Snapshot {
         frames: vec![Arc::new(shot)],
         audio: vec![],
+        fps: FPS,
+        start: time,
+        end: time + Duration::from_secs_f64(1. / FPS as f64),
     }
     .export(folder, 0, false)
 }
@@ -296,6 +538,56 @@ pub fn output_dir(custom: &str) -> Result<PathBuf> {
 mod tests {
     use super::*;
     use crate::{capture::Frame, config::Settings};
+    #[test]
+    fn clip_boundaries_trim_and_short_history() -> Result<()> {
+        let origin = Instant::now();
+        for (before, after) in [(3, 2), (0, 2), (3, 0), (15, 10)] {
+            let mut ring = Replay::default();
+            let options = CaptureOptions {
+                seconds: 5,
+                hd: true,
+                effects: true,
+                before,
+                after,
+            };
+            ring.configure(options);
+            let trigger = origin + Duration::from_secs(4);
+            for i in 0..=(4 + after) * 30 {
+                let time = origin + Duration::from_secs_f64(f64::from(i) / 30.);
+                ring.push(Shot {
+                    time,
+                    w: 4,
+                    h: 2,
+                    pixels: vec![128; 12].into(),
+                    nv12: true,
+                });
+                if i == 120 {
+                    ring.mark(trigger)?;
+                    assert!(ring.mark(trigger).is_err());
+                }
+            }
+            let end = trigger + Duration::from_secs(u64::from(after));
+            assert!(ring.take_clip(end, false).is_none());
+            let clip = ring
+                .take_clip(end + Duration::from_secs(1), false)
+                .unwrap()?;
+            assert_eq!(
+                clip.start,
+                origin.max(trigger - Duration::from_secs(u64::from(before)))
+            );
+            assert_eq!(clip.end, end);
+            let trimmed = clip.trim(1, 2)?;
+            assert_eq!(trimmed.frames.len(), 2);
+            assert_eq!(trimmed.start, clip.frames[1].time);
+            assert_eq!(trimmed.end, clip.frames[3].time);
+            assert!(clip.trim(2, 1).is_err());
+            assert!(ring.take_clip(end, true).is_none());
+            ring.mark(end)?;
+            assert!(ring.configure(options));
+        }
+        Ok(())
+    }
+
     #[test]
     fn hdmi_pixel_formats_and_full_resolution_screenshots() -> Result<()> {
         let m = Mode::pattern(&Settings {
@@ -359,7 +651,7 @@ mod tests {
             f.received = now + PERIOD * i as u32;
             ring.record(&f)?;
         }
-        let start = ring.frames.front().unwrap().time;
+        let start = ring.snapshot()?.start;
         ring.sound.add(
             start + Duration::from_millis(100),
             48000,
@@ -377,6 +669,8 @@ mod tests {
         assert_eq!(sound[9599], 0);
         assert_eq!(sound[9600], 999);
         assert_eq!(sound[19200], 0);
+        let trimmed = s.trim(2, 3)?;
+        assert_eq!(trimmed.pcm().unwrap()[..2], [-999, -999]);
         let bmp = s.export(&d, 3, false)?;
         let clip = s.export(&d, 0, true)?;
         assert_eq!(fs::read(&bmp)?[54], 33);

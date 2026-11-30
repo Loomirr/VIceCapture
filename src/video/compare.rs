@@ -299,6 +299,97 @@ mod tests {
         })
     }
 
+    #[test]
+    #[ignore = "requires an explicitly selected hardware adapter"]
+    fn replay_records_clean_processed_and_generated_pixels_before_compare() -> Result<()> {
+        hidden_video(|mut v| {
+            let m = Mode::pattern(&Settings {
+                width: 640,
+                height: 360,
+                ..Default::default()
+            });
+            let options = crate::replay::CaptureOptions {
+                seconds: 5,
+                hd: true,
+                ..Default::default()
+            };
+            v.set_mode(m)?;
+            v.begin_comparison()?;
+            v.upload(
+                &Frame::from_pattern(m, [25, 70, 153, 255].repeat(640 * 360), 0),
+                0,
+            )?;
+            let check = |v: &mut Video, expected: [u8; 3]| -> Result<()> {
+                unsafe {
+                    v.context.Flush();
+                }
+                let limit = Instant::now() + Duration::from_secs(2);
+                let shot = loop {
+                    if let Some(shot) = v.replay_frame() {
+                        break shot;
+                    }
+                    anyhow::ensure!(
+                        Instant::now() < limit,
+                        "Missing replay picture: {:?}",
+                        v.replay_error
+                    );
+                    std::thread::yield_now();
+                };
+                assert_eq!((shot.w, shot.h), (1280, 720));
+                let bytes = shot.bgrx();
+                for x in [60usize, 1120] {
+                    let offset = (300 * 1280 + x) * 4;
+                    for (got, want) in bytes[offset..offset + 3].iter().zip(expected) {
+                        assert!(
+                            got.abs_diff(want) <= 3,
+                            "Replay pixel {:?}, expected {expected:?}",
+                            &bytes[offset..offset + 3]
+                        );
+                    }
+                }
+                Ok(())
+            };
+            v.reset_replay(options);
+            v.queue_replay(Instant::now(), None, false);
+            check(&mut v, [25, 70, 153])?;
+            for (image, color, expected) in [
+                (Image::Anchor(0), [0., 1., 0., 1.], [0, 255, 0]),
+                (Image::Generated, [0., 0., 1., 1.], [255, 0, 0]),
+            ] {
+                v.reset_replay(crate::replay::CaptureOptions {
+                    effects: true,
+                    ..options
+                });
+                let frames = v.frames.as_ref().unwrap();
+                let target = if image == Image::Generated {
+                    &frames.generated
+                } else {
+                    &frames.anchors[0]
+                };
+                unsafe {
+                    v.context
+                        .ClearRenderTargetView(target.target.as_ref().unwrap(), &color);
+                }
+                v.render(
+                    Some(image),
+                    Picture::Capture,
+                    Scale::Linear,
+                    0,
+                    Some(Comparison {
+                        side: OriginalSide::Left,
+                        percent: 50,
+                    }),
+                )?;
+                check(&mut v, expected)?;
+            }
+            assert_eq!(v.replay_counts, [2, 1]);
+            unsafe {
+                v.resize((800, 450))?;
+            }
+            Ok(())
+        })
+    }
+
     fn pattern(mode: Mode, step: u8) -> Frame {
         let mut data = Vec::with_capacity((mode.width * mode.height * 4) as usize);
         for y in 0..mode.height {

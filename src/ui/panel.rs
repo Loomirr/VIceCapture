@@ -1235,6 +1235,10 @@ impl Panel {
                     self.note(&format!("Choose a valid custom LUT · {e}"));
                     return Ok(None);
                 }
+                if next.clip_before + next.clip_after == 0 {
+                    self.note("Choose at least one second before or after F4");
+                    return Ok(None);
+                }
                 self.next_profile = Some(select);
                 return Ok(Some(next));
             }
