@@ -51,7 +51,7 @@ Gameplay tools
   audio is available, AAC. At 720p30 allow about 40 MiB of RAM per second of
   moving picture. An open review or export can hold another clip in memory.
   For longer clips on NVIDIA, enable Instant replay and choose NVENC replay >
-  1080p60. Set its rewind history (5-120 seconds), time before F4 (0-120)
+  1080p60 or 1080p90. Select Enhanced to save generated frames. Set its rewind history (5-120 seconds), time before F4 (0-120)
   and time after F4 (0-60). The encoder runs while you play. F9 uses small
   thumbnails to scrub. Saved videos and stills retain recording resolution.
   For slow motion, install NvOFFRUC below. In F9, trim the selection,
@@ -59,10 +59,21 @@ Gameplay tools
   four or eight seconds at the recording frame rate. Audio slows and drops
   in pitch with the picture. To stop the export, click Cancel. F4 saves
   at normal speed.
+  Select a mic under Capture > Mic input to record game sound and voice in
+  separate AAC tracks. Adjust the two recording levels independently. The mic
+  is off by default and is only opened when replay is enabled.
   Display > Save folder changes where screenshots and clips are saved.
   The default is your Windows Videos folder under VIce Capture.
   Display > Night audio controls quiet-sound gain and peak compression.
   Zero disables it. Clips retain the original game mix and ignore local mute.
+
+HDR preview
+  Enable Windows HDR on the monitor showing VIce. Picture > HDR preview >
+  Native HDR displays the original 10-bit frames. On an HD60 X choose USB
+  capture 1080p60 P010. A 1440p monitor can display the upscaled result.
+  Native HDR treats untagged P010 as PQ when you explicitly choose it.
+  RTX Video HDR converts SDR using a supported NVIDIA driver. Screenshots
+  and clips are SDR. Check the Picture status to confirm the active path.
 
 Optional NVIDIA features
   For slow-motion export or live NvOFFRUC at 2x, run Set up NvOFFRUC.ps1 from the app folder. It

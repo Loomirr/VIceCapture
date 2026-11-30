@@ -1,4 +1,9 @@
-use super::{Shot, SlowMotion, Snapshot};
+use super::{Shot, SlowMotion, Snapshot, Track};
+#[cfg(test)]
+#[path = "replay_media_tests.rs"]
+mod media_tests;
+#[path = "replay_tracks.rs"]
+mod tracks;
 use anyhow::{Context, Result};
 use std::sync::{Arc, atomic::Ordering};
 use std::{path::Path, time::Duration};
@@ -103,9 +108,14 @@ pub(super) fn save(s: &Snapshot, path: &Path, slow: Option<&SlowMotion>) -> Resu
         .round()
         .max(1.) as u32;
     let keep_encoded = coded.is_some() && slow.is_none();
-    let per = 48000 / s.fps;
+    let sample_at = |frame: u32| ((u64::from(frame) * 48000) / u64::from(s.fps)) as u32;
     let factor = slow.map_or(1, |job| job.speed.divisor());
-    let audio = s.audio(s.start, (count * per) as usize);
+    let samples = (u64::from(count) * 48000).div_ceil(u64::from(s.fps)) as usize;
+    let game = s.audio(Track::Game, s.start, samples);
+    let mic = s.audio(Track::Mic, s.start, samples);
+    let separate = game.is_some() && mic.is_some();
+    let audio = game.as_ref().or(mic.as_ref());
+    let sidecar = tracks::Sidecar::new(path);
     unsafe {
         let mut attr = None;
         MFCreateAttributes(&mut attr, 2)?;
@@ -137,12 +147,20 @@ pub(super) fn save(s: &Snapshot, path: &Path, slow: Option<&SlowMotion>) -> Resu
                 None,
             )
             .context("Opening Windows H.264 encoder")?;
-        let sound = if audio.is_some() {
+        let add_audio = |writer: &IMFSinkWriter| -> Result<u32> {
             let stream = writer.AddStream(&audio_type(MFAudioFormat_AAC)?)?;
             writer
                 .SetInputMediaType(stream, &audio_type(MFAudioFormat_PCM)?, None)
                 .context("Opening Windows AAC encoder")?;
-            Some(stream)
+            Ok(stream)
+        };
+        let sound = audio.map(|_| add_audio(&writer)).transpose()?;
+        let mic_writer = if separate {
+            let sink =
+                MFCreateSinkWriterFromURL(&HSTRING::from(sidecar.path.as_os_str()), None, &attr)?;
+            let stream = add_audio(&sink)?;
+            sink.BeginWriting()?;
+            Some((sink, stream))
         } else {
             None
         };
@@ -158,8 +176,13 @@ pub(super) fn save(s: &Snapshot, path: &Path, slow: Option<&SlowMotion>) -> Resu
                 picture.SetUINT32(&MFSampleExtension_CleanPoint, 1)?;
             }
             writer.WriteSample(video, &picture)?;
-            if let (Some(stream), Some(a)) = (sound, &audio) {
-                let packet = audio_chunk(a, out_index, per, factor);
+            let start = sample_at(out_index);
+            let per = sample_at(out_index + 1) - start;
+            if let (Some((sink, stream)), Some(a)) = (&mic_writer, &mic) {
+                sink.WriteSample(*stream, &sample(&audio_chunk(a, start, per, factor), t, d)?)?;
+            }
+            if let (Some(stream), Some(a)) = (sound, audio) {
+                let packet = audio_chunk(a, start, per, factor);
                 writer.WriteSample(stream, &sample(&packet, t, d)?)?;
             }
             out_index += 1;
@@ -168,7 +191,7 @@ pub(super) fn save(s: &Snapshot, path: &Path, slow: Option<&SlowMotion>) -> Resu
         let source_at = |i: u32| {
             let at = s.start + Duration::from_secs_f64(f64::from(i) / f64::from(s.fps));
             let k = s.frames.partition_point(|f| f.time <= at).saturating_sub(1);
-            if slow.is_some()
+            if (slow.is_some() || s.fps == 90)
                 && let Some(next) = s.frames.get(k + 1)
                 && next.time.saturating_duration_since(at)
                     < at.saturating_duration_since(s.frames[k].time)
@@ -244,6 +267,12 @@ pub(super) fn save(s: &Snapshot, path: &Path, slow: Option<&SlowMotion>) -> Resu
             }
         }
         writer.Finalize().context("Finishing MP4 clip")?;
+        drop(writer);
+        if let Some((sink, _)) = mic_writer {
+            sink.Finalize()?;
+            drop(sink);
+            tracks::append_mic(path, &sidecar.path)?;
+        }
         Ok(())
     }
 }
@@ -258,8 +287,7 @@ fn hard_cut(left: &[u8], right: &[u8], w: u32, h: u32) -> bool {
     }
     changed > 144
 }
-fn audio_chunk(pcm: &[i16], frame: u32, per: u32, factor: u32) -> Vec<u8> {
-    let start = frame * per;
+fn audio_chunk(pcm: &[i16], start: u32, per: u32, factor: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(per as usize * 4);
     if factor == 1 {
         for sample in &pcm[(start * 2) as usize..((start + per) * 2) as usize] {

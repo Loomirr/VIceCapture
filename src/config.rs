@@ -232,11 +232,20 @@ pub enum BarPosition {
     Bottom,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Hdr {
+    #[default]
+    Off,
+    Native,
+    Rtx,
+}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub smart_strength: u32,
     pub deband_strength: u32,
+    pub hdr: Hdr,
     pub sharpen: Sharpen,
     pub sharpen_strength: u32,
     pub sharpen_radius: u32,
@@ -252,6 +261,7 @@ pub struct Settings {
     pub replay_seconds: u32,
     pub replay_hd: bool,
     pub replay_nvenc: bool,
+    pub nvenc_fps: u32,
     pub nvenc_history: u32,
     pub nvenc_before: u32,
     pub nvenc_after: u32,
@@ -272,6 +282,10 @@ pub struct Settings {
     pub fps: f64,
     pub pixel_format: Option<String>,
     pub audio_input: String,
+    pub mic_input: String,
+    pub mic_volume: u32,
+    pub record_game_audio: bool,
+    pub game_record_level: u32,
     pub audio_output: Option<String>,
     pub audio_delay_ms: u32,
     pub volume: u32,
@@ -357,6 +371,7 @@ impl Default for Settings {
             profiles: crate::profiles::defaults(),
             smart_strength: 0,
             deband_strength: 0,
+            hdr: Hdr::Off,
             sharpen: Sharpen::Off,
             sharpen_strength: 50,
             sharpen_radius: 1,
@@ -372,6 +387,7 @@ impl Default for Settings {
             replay_seconds: 0,
             replay_hd: false,
             replay_nvenc: false,
+            nvenc_fps: 60,
             nvenc_history: 30,
             nvenc_before: 20,
             nvenc_after: 5,
@@ -389,6 +405,10 @@ impl Default for Settings {
             height: 1080,
             fps: 60.0,
             pixel_format: None,
+            mic_input: "off".into(),
+            mic_volume: 100,
+            record_game_audio: true,
+            game_record_level: 100,
             audio_input: "Elgato HD60 X".into(),
             audio_output: None,
             audio_delay_ms: 0,
@@ -468,8 +488,8 @@ pub struct Args {
     /// Capture a test pattern instead of opening the capture card.
     #[arg(long, conflicts_with_all = ["list_devices", "list_modes"])]
     pub test_pattern: bool,
-    /// Run a timed synthetic benchmark with the preview window hidden.
-    #[arg(long, requires_all = ["test_pattern", "seconds"], conflicts_with = "fullscreen")]
+    /// Run a timed capture or synthetic benchmark with the preview window hidden.
+    #[arg(long, requires = "seconds", conflicts_with = "fullscreen")]
     pub background_test: bool,
     /// Exact hidden presentation surface in pixels, independent of desktop size and controls.
     #[arg(long, requires = "background_test", value_name = "WIDTHxHEIGHT", value_parser = parse_test_output)]
@@ -493,6 +513,9 @@ pub struct Args {
     /// Add a banded sky to the moving HUD scene for debanding comparisons.
     #[arg(long, requires = "test_pattern_hud")]
     pub test_pattern_fog: bool,
+    /// Generate separate game and mic test tones without opening audio endpoints.
+    #[arg(long, requires = "test_pattern")]
+    pub test_pattern_audio: bool,
     /// Check the selected mode. Add --seconds to validate live samples without creating a window.
     #[arg(long)]
     pub probe: bool,
@@ -511,7 +534,7 @@ pub struct Args {
     pub size: Option<String>,
     #[arg(long)]
     pub fps: Option<f64>,
-    #[arg(long, value_name = "NV12|YUY2|UYVY|RGB32|MJPG")]
+    #[arg(long, value_name = "NV12|YUY2|UYVY|RGB32|MJPG|P010")]
     pub pixel_format: Option<String>,
     #[arg(long)]
     pub audio_input: Option<String>,
@@ -852,6 +875,9 @@ impl Args {
                 && settings.color_strength <= 100
                 && settings.night_strength <= 100
                 && matches!(settings.replay_seconds, 0 | 5 | 10)
+                && matches!(settings.nvenc_fps, 60 | 90)
+                && settings.mic_volume <= 100
+                && settings.game_record_level <= 100
                 && (5..=120).contains(&settings.nvenc_history)
                 && settings.nvenc_before <= 120
                 && settings.nvenc_after <= 60

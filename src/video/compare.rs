@@ -540,7 +540,7 @@ mod tests {
                 ..Default::default()
             });
             let (w, h) = (1920, 1080);
-            let mut encoder = crate::nvidia::encoder::Worker::new(v.luid, w, h);
+            let mut encoder = crate::nvidia::encoder::Worker::new(v.luid, w, h, 60);
             let start = Instant::now();
             let raw = |base: u8| {
                 let mut data = vec![128u8; (w * h * 3 / 2) as usize];
@@ -712,6 +712,95 @@ mod tests {
                 assert_eq!(std::fs::read_dir(&dir)?.count(), 0);
             }
             std::fs::remove_dir(&dir)?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires a selected D3D11 test adapter"]
+    fn hdr10_p010_preserves_ten_bit_steps_and_tone_maps_sdr() -> Result<()> {
+        hidden_video(|mut v| {
+            let mut mode = Mode::pattern(&Settings {
+                width: 640,
+                height: 360,
+                ..Default::default()
+            });
+            mode.format = crate::capture::Format::P010;
+            mode.hdr10 = true;
+            mode.full_range = false;
+            mode.stride = 1280;
+            v.set_mode(mode)?;
+            let mut bytes = Vec::new();
+            for _ in 0..360 {
+                for x in 0..640 {
+                    let y = if x < 320 { 64 + x } else { 600 + x / 3 };
+                    bytes.extend_from_slice(&((y as u16) << 6).to_le_bytes());
+                }
+            }
+            for _ in 0..640 * 180 {
+                bytes.extend_from_slice(&(512u16 << 6).to_le_bytes());
+            }
+            let f = Frame::from_pattern(mode, bytes, 0);
+            v.upload(&f, 0)?;
+            let native = unsafe {
+                Texture::create(&v.device, 640, 360, DXGI_FORMAT_R10G10B10A2_UNORM, true)?
+            };
+            let frames = v.frames.as_ref().unwrap();
+            v.draw_capture(frames, &native, 6, 0);
+            let packed = readback(&v, &native.raw)?;
+            for x in [0, 1, 2, 75, 76, 77, 360, 630] {
+                let raw = u32::from_le_bytes(packed[x * 4..x * 4 + 4].try_into()?);
+                let y = if x < 320 { 64 + x } else { 600 + x / 3 };
+                let want = ((y - 64) as f32 * 1023. / 876.).round() as u32;
+                assert!(
+                    (raw & 1023).abs_diff(want) <= 1 && ((raw >> 10) & 1023).abs_diff(want) <= 1
+                );
+            }
+            let sdr = readback(&v, &frames.anchors[0].raw)?;
+            assert!(sdr[4 * 630] > sdr[4 * 100] && sdr[0] == 0);
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA TrueHDR driver capability"]
+    fn rtx_video_hdr_changes_offscreen_hdr10_pixels() -> Result<()> {
+        hidden_video(|v| unsafe {
+            let (w, h) = (1280, 720);
+            let src = Texture::create(&v.device, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, true)?;
+            let out = Texture::create(&v.device, w, h, DXGI_FORMAT_R10G10B10A2_UNORM, true)?;
+            let mut pixels = Vec::new();
+            for y in 0..h {
+                for x in 0..w {
+                    let val = if x > w * 3 / 4 && y > h / 2 {
+                        255
+                    } else {
+                        (x * 205 / w) as u8
+                    };
+                    pixels.extend_from_slice(&[val, val, val, 255]);
+                }
+            }
+            v.context
+                .UpdateSubresource(&src.raw, 0, None, pixels.as_ptr().cast(), w * 4, 0);
+            let read = |enabled| -> Result<Vec<u8>> {
+                let proc = super::super::hdr::Processor::open(&v, &src, &out.raw, enabled)?;
+                for _ in 0..3 {
+                    proc.render()?;
+                }
+                readback(&v, &out.raw)
+            };
+            let off = read(false)?;
+            let on = read(true)?;
+            let changed = off
+                .chunks_exact(4)
+                .zip(on.chunks_exact(4))
+                .filter(|(a, b)| a != b)
+                .count();
+            eprintln!("NVIDIA TrueHDR changed {changed} / {} PQ pixels", w * h);
+            anyhow::ensure!(
+                changed > 100,
+                "Driver accepted TrueHDR but produced the same pixels"
+            );
             Ok(())
         })
     }

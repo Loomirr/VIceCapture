@@ -20,6 +20,8 @@ pub struct Effects {
     #[serde(default)]
     deband_strength: u32,
     #[serde(default)]
+    hdr: crate::config::Hdr,
+    #[serde(default)]
     sharpen: crate::config::Sharpen,
     #[serde(default = "default_sharpen_strength")]
     sharpen_strength: u32,
@@ -91,6 +93,7 @@ impl Effects {
             subtitle_region: settings.subtitle_region,
             smart_strength: settings.smart_strength,
             deband_strength: settings.deband_strength,
+            hdr: settings.hdr,
             sharpen: settings.sharpen,
             sharpen_strength: settings.sharpen_strength,
             sharpen_radius: settings.sharpen_radius,
@@ -130,6 +133,7 @@ impl Effects {
         settings.subtitle_region = self.subtitle_region;
         settings.smart_strength = self.smart_strength;
         settings.deband_strength = self.deband_strength;
+        settings.hdr = self.hdr;
         settings.sharpen = self.sharpen;
         settings.sharpen_strength = self.sharpen_strength;
         settings.sharpen_radius = self.sharpen_radius;
@@ -203,9 +207,26 @@ struct Inputs {
     fps: f64,
     pixel_format: Option<String>,
     audio_input: String,
+    #[serde(default = "mic_off")]
+    mic_input: String,
+    #[serde(default = "mic_level")]
+    mic_volume: u32,
+    #[serde(default = "game_enabled")]
+    record_game_audio: bool,
+    #[serde(default = "mic_level")]
+    game_record_level: u32,
     audio_output: Option<String>,
     audio_delay_ms: u32,
     volume: u32,
+}
+fn game_enabled() -> bool {
+    true
+}
+fn mic_off() -> String {
+    "off".into()
+}
+fn mic_level() -> u32 {
+    100
 }
 impl Inputs {
     fn capture(s: &Settings) -> Self {
@@ -217,6 +238,10 @@ impl Inputs {
             fps: s.fps,
             pixel_format: s.pixel_format.clone(),
             audio_input: s.audio_input.clone(),
+            mic_input: s.mic_input.clone(),
+            mic_volume: s.mic_volume,
+            record_game_audio: s.record_game_audio,
+            game_record_level: s.game_record_level,
             audio_output: s.audio_output.clone(),
             audio_delay_ms: s.audio_delay_ms,
             volume: s.volume,
@@ -232,6 +257,10 @@ impl Inputs {
         self.apply_audio(s);
     }
     fn apply_audio(&self, s: &mut Settings) {
+        s.mic_input.clone_from(&self.mic_input);
+        s.mic_volume = self.mic_volume;
+        s.record_game_audio = self.record_game_audio;
+        s.game_record_level = self.game_record_level;
         s.audio_input.clone_from(&self.audio_input);
         s.audio_output.clone_from(&self.audio_output);
         s.audio_delay_ms = self.audio_delay_ms;
@@ -243,6 +272,8 @@ impl Inputs {
             && (16..=4320).contains(&self.height)
             && self.height.is_multiple_of(2)
             && (1.0..=240.0).contains(&self.fps)
+            && self.mic_volume <= 100
+            && self.game_record_level <= 100
             && self.audio_delay_ms <= 500
             && self.volume <= 100
     }
@@ -268,6 +299,7 @@ pub fn defaults() -> Vec<Profile> {
         subtitle_region: crate::looks::default_subtitle_region(),
         smart_strength: 0,
         deband_strength: 0,
+        hdr: Default::default(),
         sharpen: crate::config::Sharpen::Off,
         sharpen_strength: 50,
         sharpen_radius: 1,

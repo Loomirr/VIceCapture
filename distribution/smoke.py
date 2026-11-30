@@ -92,8 +92,14 @@ def clip_format(path):
         pos = 0
         while pos < len(data):
             size, tag = struct.unpack_from(">I4s", data, pos)
-            assert 8 <= size <= len(data) - pos, (tag, size)
-            yield tag, data[pos + 8:pos + size]
+            header = 8
+            if size == 1:
+                size, = struct.unpack_from(">Q", data, pos + 8)
+                header = 16
+            elif size == 0:
+                size = len(data) - pos
+            assert header <= size <= len(data) - pos, (tag, size)
+            yield tag, data[pos + header:pos + size]
             pos += size
 
     movie = dict(boxes(path.read_bytes()))[b"moov"]
@@ -116,7 +122,7 @@ def clip_format(path):
     raise ValueError("No video track")
 
 
-def test_replay_exports(base, env, root, nvenc=False, fruc=None):
+def test_replay_exports(base, env, root, nvenc=False, fruc=None, rate=60):
     import ctypes
     from ctypes import wintypes
     from time import monotonic, sleep
@@ -130,12 +136,12 @@ def test_replay_exports(base, env, root, nvenc=False, fruc=None):
     user.GetDlgItem.restype = wintypes.HWND
     user.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     user.IsWindowVisible.argtypes = [wintypes.HWND]
-    expected_size, expected_fps = ((1920, 1080), 60) if nvenc else ((1280, 720), 30)
-    folder = root / ("nvenc-media" if nvenc else "media")
+    expected_size, expected_fps = ((1920, 1080), rate) if nvenc else ((1280, 720), 30)
+    folder = root / (f"nvenc-{rate}-media" if nvenc else "media")
     config = root / "replay.json"
     config.write_text(json.dumps(dict(
         replay_seconds=5, replay_hd=True, replay_effects=True, clip_before=1, clip_after=1,
-        replay_nvenc=nvenc, nvenc_before=1, nvenc_after=1, nvenc_history=5,
+        replay_nvenc=nvenc, nvenc_fps=rate, nvenc_before=1, nvenc_after=1, nvenc_history=5,
         media_folder=str(folder), deband_strength=100, smart_strength=60, color_look="warm", sharpen="cas",
         protect_subtitles=True, protect_map=True,
         map_sample=dict(rect=[1/16, 3/4, 1/4, 337/360], edges=[230]*32)
@@ -143,6 +149,8 @@ def test_replay_exports(base, env, root, nvenc=False, fruc=None):
     if fruc:
         env = dict(env, VICE_CAPTURE_FRUC_DIR=str(fruc.resolve(strict=True)))
     args = [*base, "--config", str(config), "--test-pattern-hud", "--seconds", "60" if fruc else "12", "--no-vsync"]
+    if nvenc and rate == 90:
+        args.append("--test-pattern-audio")
     def wait_for(read, timeout=5):
         until = monotonic() + timeout
         while monotonic() < until:
@@ -275,6 +283,7 @@ def test_package(archive, adapter, nvidia, expected=None, fruc=None):
         test_replay_exports(base, env, root, fruc=fruc)
         if "nvidia" in adapter.lower():
             test_replay_exports(base, env, root, nvenc=True, fruc=fruc)
+            test_replay_exports(base, env, root, nvenc=True, fruc=fruc, rate=90)
         log = run("Capture automatically recovers after an interrupted stream",
                   ["--test-pattern-dropout", "--no-framegen", "--no-rtx", "--scale", "linear",
                    "--stats", "--no-vsync"], "Reopening selected capture and audio devices", seconds=15)

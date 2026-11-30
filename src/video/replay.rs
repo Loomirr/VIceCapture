@@ -57,7 +57,7 @@ impl Tap {
                 size: (w, h),
                 encoder: opt
                     .nvenc
-                    .then(|| crate::nvidia::encoder::Worker::new(v.luid, w, h)),
+                    .then(|| crate::nvidia::encoder::Worker::new(v.luid, w, h, opt.fps())),
                 packed,
                 clean,
                 slots,
@@ -200,14 +200,24 @@ impl Video {
             return;
         }
         if self.tap.as_ref().is_some_and(|t| {
-            t.next_time.is_some_and(|n| time < n) || t.pending.len() >= t.slots.len()
+            t.next_time.is_some_and(|n| {
+                time + if opt.record_90 {
+                    opt.period() / 2
+                } else {
+                    std::time::Duration::ZERO
+                } < n
+            }) || t.pending.len() >= t.slots.len()
         }) {
             return;
         }
         let result = (|| -> Result<()> {
             if area.is_some() && self.replay_view.is_none() {
                 unsafe {
-                    let back: ID3D11Texture2D = self.swap_chain.GetBuffer(0)?;
+                    let back: ID3D11Texture2D = if let Some(stage) = &self.hdr.stage {
+                        stage.raw.clone()
+                    } else {
+                        self.swap_chain.GetBuffer(0)?
+                    };
                     self.device.CreateShaderResourceView(
                         &back,
                         None,
@@ -219,7 +229,11 @@ impl Video {
                 Some(t) => t,
                 None => Tap::new(self, self.frames.as_ref().unwrap().mode, opt)?,
             };
-            if t.queue(self, time, area)? {
+            let scheduled = t
+                .next_time
+                .filter(|n| opt.record_90 && time.saturating_duration_since(*n) < opt.period())
+                .unwrap_or(time);
+            if t.queue(self, scheduled, area)? {
                 let next = t.next_time.unwrap_or(time) + opt.period();
                 t.next_time = Some(if next <= time {
                     time + opt.period()

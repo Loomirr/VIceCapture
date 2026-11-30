@@ -15,7 +15,7 @@ pub const CAP_WIDTH: usize = 5;
 pub const CAP_HEIGHT: usize = 6;
 pub const CAP_RATE: usize = 7;
 pub const CAP_FORMAT: usize = 8;
-pub const FORMATS: [&str; 6] = ["", "NV12", "YUY2", "UYVY", "RGB32", "MJPG"];
+pub const FORMATS: [&str; 7] = ["", "NV12", "YUY2", "UYVY", "RGB32", "MJPG", "P010"];
 pub const PROFILES: usize = 6;
 pub const COMPARE: usize = 7;
 pub const TABS: [&str; 8] = [
@@ -307,6 +307,7 @@ pub const PAGES: [&[Field]; 8] = [
             "NVIDIA RTX Remix download · 531 MiB",
             Input::SetupNeural,
         ),
+        choices!("HDR preview","Native uses original PQ capture frames. RTX converts SDR on an HDR display.",hdr,["Off"=>crate::config::Hdr::Off,"Native HDR"=>crate::config::Hdr::Native,"RTX Video HDR"=>crate::config::Hdr::Rtx]),
         slider!(
             "Smart upscale strength",
             "Adapts to soft edges. Zero disables it.",
@@ -452,7 +453,27 @@ pub const PAGES: [&[Field]; 8] = [
         ),
         choices!("Instant replay", "F9 opens rewind. F4 saves a clip around the keypress.", replay_seconds,["Off" => 0, "5 seconds" => 5, "10 seconds" => 10]),
         choices!("Replay quality","Resolution limit and saved video frame rate.",replay_hd,["360p15"=>false,"720p30"=>true]),
-        choices!("NVENC replay","Record up to 1080p60 with the NVIDIA hardware encoder. Requires Instant replay.",replay_nvenc,["Off"=>false,"1080p60"=>true]),
+        Field {
+            label: "NVENC replay",
+            hint: "Hardware recording. Choose Enhanced to include generated frames.",
+            input: Input::Choices(&["Off", "1080p60", "1080p90"]),
+            read: |s| {
+                if !s.replay_nvenc {
+                    "0"
+                } else if s.nvenc_fps == 90 {
+                    "2"
+                } else {
+                    "1"
+                }
+                .into()
+            },
+            write: |s, v| {
+                anyhow::ensure!(matches!(v, "0" | "1" | "2"), "Unknown recording mode");
+                s.replay_nvenc = v != "0";
+                s.nvenc_fps = if v == "2" { 90 } else { 60 };
+                Ok(())
+            },
+        },
         number!(
             "NVENC rewind",
             "Seconds available in F9 (5–120).",
@@ -645,7 +666,7 @@ pub const PAGES: [&[Field]; 8] = [
         Field {
             label: "Pixel format",
             hint: "Auto picks a supported input format.",
-            input: Input::Choices(&["Auto", "NV12", "YUY2", "UYVY", "RGB32", "MJPG"]),
+            input: Input::Choices(&["Auto", "NV12", "YUY2", "UYVY", "RGB32", "MJPG", "P010"]),
             read: |s| {
                 FORMATS
                     .iter()
@@ -665,6 +686,35 @@ pub const PAGES: [&[Field]; 8] = [
             "Reconnect automatically",
             "Retry the selected video and audio devices after signal loss.",
             auto_reconnect
+        ),
+        toggle!(
+            "Record game audio",
+            "Include the game mix in clips independently of speaker volume.",
+            record_game_audio
+        ),
+        slider!(
+            "Game recording level",
+            "Level of the saved game track.",
+            game_record_level,
+            0,
+            100
+        ),
+        Field {
+            label: "Mic input",
+            hint: "Optional PC input recorded as its own AAC track. Mic monitoring is off.",
+            input: Input::Device(super::devices::Kind::Input),
+            read: |s| s.mic_input.clone(),
+            write: |s, v| {
+                s.mic_input = v.to_owned();
+                Ok(())
+            },
+        },
+        slider!(
+            "Mic recording level",
+            "Applies to the mic track only.",
+            mic_volume,
+            0,
+            100
         ),
     ],
     &[

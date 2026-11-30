@@ -96,6 +96,7 @@ pub fn luma(mode: Mode, p: &Plane<'_>, x: usize, y: usize) -> i16 {
         }) * p.stride;
     match mode.format {
         Format::Nv12 => p.data[row + x] as i16,
+        Format::P010 => p.data[row + 2 * x + 1] as i16,
         Format::Yuy2 => p.data[row + x * 2] as i16,
         Format::Uyvy => p.data[row + x * 2 + 1] as i16,
         Format::Bgrx => {

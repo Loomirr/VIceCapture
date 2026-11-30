@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use windows::{
     Win32::{
         Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
-        Foundation::WAIT_FAILED,
+        Foundation::{WAIT_FAILED, WAIT_TIMEOUT},
         Media::Audio::*,
         System::{
             Com::{
@@ -21,7 +21,7 @@ use windows::{
             },
             Threading::{
                 AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
-                WaitForMultipleObjects,
+                WaitForMultipleObjects, WaitForSingleObject,
             },
         },
     },
@@ -42,12 +42,15 @@ struct Controls {
     night: AtomicU32,
     sound: Arc<crate::replay::Sound>,
     stop: Event,
+    mic_stop: Event,
     state: Mutex<String>,
+    mic_state: Mutex<String>,
 }
 
 pub struct Monitor {
     controls: Arc<Controls>,
     thread: Option<thread::JoinHandle<()>>,
+    mic: Option<thread::JoinHandle<()>>,
 }
 
 impl Monitor {
@@ -63,8 +66,44 @@ impl Monitor {
             muted: AtomicBool::new(muted),
             delay_ms: AtomicU32::new(settings.audio_delay_ms),
             stop: Event::new()?,
-            state: Mutex::new(String::from("Opening HDMI audio")),
+            mic_stop: Event::new()?,
+            state: Mutex::new(
+                if settings.audio_input == "off" {
+                    "Game audio off"
+                } else {
+                    "Opening HDMI audio"
+                }
+                .into(),
+            ),
+            mic_state: Mutex::new(String::new()),
         });
+        let mut monitor = Self {
+            controls: controls.clone(),
+            thread: None,
+            mic: None,
+        };
+        if settings.mic_input != "off" && settings.replay_seconds > 0 {
+            let worker = controls.clone();
+            let config = settings.clone();
+            monitor.mic = Some(
+                thread::Builder::new()
+                    .name("replay-microphone".into())
+                    .spawn(move || {
+                        while let Err(e) = microphone(&config, &worker) {
+                            *worker.mic_state.lock().unwrap() = format!("Mic unavailable · {e:#}");
+                            if !config.auto_reconnect
+                                || unsafe { WaitForSingleObject(worker.mic_stop.handle(), 5000) }
+                                    != WAIT_TIMEOUT
+                            {
+                                break;
+                            }
+                        }
+                    })?,
+            );
+        }
+        if settings.audio_input == "off" {
+            return Ok(monitor);
+        }
         let worker = controls.clone();
         let thread = thread::Builder::new()
             .name("hdmi-audio".into())
@@ -75,10 +114,8 @@ impl Monitor {
                     *worker.state.lock().unwrap() = status;
                 }
             })?;
-        Ok(Self {
-            controls,
-            thread: Some(thread),
-        })
+        monitor.thread = Some(thread);
+        Ok(monitor)
     }
 
     pub fn set(&self, volume: u32, muted: bool, delay_ms: u32, night: u32) {
@@ -89,7 +126,13 @@ impl Monitor {
     }
 
     pub fn status(&self) -> String {
-        self.controls.state.lock().unwrap().clone()
+        let game = self.controls.state.lock().unwrap().clone();
+        let mic = self.controls.mic_state.lock().unwrap();
+        if mic.is_empty() {
+            game
+        } else {
+            format!("{game} · {mic}")
+        }
     }
 
     pub fn stopped(&self) -> bool {
@@ -102,8 +145,12 @@ impl Monitor {
 impl Drop for Monitor {
     fn drop(&mut self) {
         self.controls.stop.signal();
+        self.controls.mic_stop.signal();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+        if let Some(mic) = self.mic.take() {
+            let _ = mic.join();
         }
     }
 }
@@ -258,40 +305,22 @@ fn run(settings: &Settings, controls: &Controls) -> Result<()> {
                     let mut qpc = 0u64;
                     source.GetBuffer(&mut data, &mut count, &mut flags, None, Some(&mut qpc))?;
                     let bytes = count as usize * frame_bytes;
-                    if controls.sound.enabled()
+                    if settings.record_game_audio
+                        && controls.sound.enabled()
                         && let Some(pcm) = pcm
                     {
-                        use std::time::{Duration, Instant};
-                        let now = Instant::now();
-                        let mut counter = 0;
-                        let mut freq = 0;
-                        use windows::Win32::System::Performance::{
-                            QueryPerformanceCounter, QueryPerformanceFrequency,
-                        };
-                        let fallback =
-                            Duration::from_secs_f64(count as f64 / samples_per_second as f64);
-                        let age = if flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0
-                            && qpc > 0
-                            && QueryPerformanceCounter(&mut counter).is_ok()
-                            && QueryPerformanceFrequency(&mut freq).is_ok()
-                            && freq > 0
-                        {
-                            let delta = counter as f64 / freq as f64 - qpc as f64 / 10_000_000.;
-                            if (0.0..1.0).contains(&delta) {
-                                Duration::from_secs_f64(delta)
-                            } else {
-                                fallback
-                            }
-                        } else {
-                            fallback
-                        };
-                        let samples =
-                            if data.is_null() || flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
-                                vec![0; count as usize * 2]
-                            } else {
-                                pcm.stereo(std::slice::from_raw_parts(data, bytes))
-                            };
-                        controls.sound.add(now - age, samples_per_second, samples);
+                        record_packet(
+                            &controls.sound,
+                            crate::replay::Track::Game,
+                            pcm,
+                            data,
+                            bytes,
+                            count,
+                            flags,
+                            qpc,
+                            samples_per_second,
+                            settings.game_record_level,
+                        );
                     }
                     if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
                         queue.resize(queue.len() + bytes, 0);
@@ -366,4 +395,107 @@ fn run(settings: &Settings, controls: &Controls) -> Result<()> {
         }
         execute
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn record_packet(
+    sound: &crate::replay::Sound,
+    track: crate::replay::Track,
+    pcm: crate::sound::Pcm,
+    data: *mut u8,
+    bytes: usize,
+    count: u32,
+    flags: u32,
+    qpc: u64,
+    samples_per_second: u32,
+    gain: u32,
+) {
+    unsafe {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut counter = 0;
+        let mut freq = 0;
+        use windows::Win32::System::Performance::{
+            QueryPerformanceCounter, QueryPerformanceFrequency,
+        };
+        let fallback = Duration::from_secs_f64(count as f64 / samples_per_second as f64);
+        let age = if flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0
+            && qpc > 0
+            && QueryPerformanceCounter(&mut counter).is_ok()
+            && QueryPerformanceFrequency(&mut freq).is_ok()
+            && freq > 0
+        {
+            let delta = counter as f64 / freq as f64 - qpc as f64 / 10_000_000.;
+            if (0.0..1.0).contains(&delta) {
+                Duration::from_secs_f64(delta)
+            } else {
+                fallback
+            }
+        } else {
+            fallback
+        };
+        let samples = if data.is_null() || flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+            vec![0; count as usize * 2]
+        } else {
+            pcm.stereo(std::slice::from_raw_parts(data, bytes))
+        };
+        let mut samples = samples;
+        if gain != 100 {
+            for v in &mut samples {
+                *v = (i32::from(*v) * gain as i32 / 100) as i16;
+            }
+        }
+        sound.add_track(track, now - age, samples_per_second, samples);
+    }
+}
+
+fn microphone(settings: &Settings, controls: &Controls) -> Result<()> {
+    let _com = Com::init()?;
+    let list = enumerator()?;
+    let input = endpoint(&list, eCapture, &settings.mic_input)?;
+    let event = Event::new()?;
+    unsafe {
+        let recorder: IAudioClient = input.Activate(CLSCTX_INPROC_SERVER, None)?;
+        let mix = Mix(recorder.GetMixFormat()?);
+        let pcm =
+            crate::sound::Pcm::from_mix(mix.0).context("Unsupported microphone sample format")?;
+        recorder.Initialize(AUDCLNT_SHAREMODE_SHARED, EVENTS, 0, 0, mix.0, None)?;
+        recorder.SetEventHandle(event.handle())?;
+        let source: IAudioCaptureClient = recorder.GetService()?;
+        let rate = (*mix.0).nSamplesPerSec;
+        let align = usize::from((*mix.0).nBlockAlign);
+        recorder.Start()?;
+        *controls.mic_state.lock().unwrap() = format!("Mic · {}", friendly_name(&input)?);
+        let events = [controls.mic_stop.handle(), event.handle()];
+        loop {
+            let wait = WaitForMultipleObjects(&events, false, 200);
+            if wait.0 == 0 {
+                break;
+            }
+            if wait == WAIT_FAILED {
+                return Err(windows::core::Error::from_thread().into());
+            }
+            while source.GetNextPacketSize()? > 0 {
+                let (mut data, mut count, mut flags, mut qpc) = (ptr::null_mut(), 0, 0, 0);
+                source.GetBuffer(&mut data, &mut count, &mut flags, None, Some(&mut qpc))?;
+                if controls.sound.enabled() {
+                    record_packet(
+                        &controls.sound,
+                        crate::replay::Track::Mic,
+                        pcm,
+                        data,
+                        count as usize * align,
+                        count,
+                        flags,
+                        qpc,
+                        rate,
+                        settings.mic_volume,
+                    );
+                }
+                source.ReleaseBuffer(count)?;
+            }
+        }
+        recorder.Stop()?;
+    }
+    Ok(())
 }

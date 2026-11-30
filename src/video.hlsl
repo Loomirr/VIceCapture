@@ -22,6 +22,18 @@ Vertex fullscreenVertex(uint id : SV_VertexID) {
     return vertex;
 }
 
+// ST 2084 EOTF, BT.2020 to BT.709, and a luminance-preserving SDR shoulder.
+float3 hdrToSdr(float3 pq) {
+    float3 p = pow(pq, 32.0 / 2523.0);
+    float3 pqPower = max(p - 3424.0 / 4096.0, 0) / (2413.0 / 128.0 - 2392.0 / 128.0 * p);
+    float3 nits = 10000.0 * pow(pqPower, 16384.0 / 2610.0);
+    float3 rgb = mul(float3x3(
+         1.66049, -0.58764, -0.07285,
+        -0.12455,  1.13290, -0.00835,
+        -0.01815, -0.10058,  1.11873), nits);
+    rgb = saturate(rgb / (100.0 + dot(nits, float3(0.2627, 0.6780, 0.0593))));
+    return lerp(12.92 * rgb, 1.055 * pow(rgb, 1.0 / 2.4) - 0.055, step(0.0031308, rgb));
+}
 float4 convert(Vertex vertex) : SV_Target {
     float2 uv = vertex.uv;
     if (options & 4) uv.y = 1 - uv.y;
@@ -29,6 +41,19 @@ float4 convert(Vertex vertex) : SV_Target {
 
     float luma;
     float2 chroma;
+    if (inputFormat >= 4) {
+        // P010 stores 10-bit codes in the high bits of each 16-bit component.
+        float y = image0.SampleLevel(smoothSampler, uv, 0).r * (65535.0 / 64.0);
+        float2 c = image1.SampleLevel(smoothSampler, uv, 0).rg * (65535.0 / 64.0) - 512.0;
+        y = (options & 1) ? y / 1023.0 : (y - 64.0) / 876.0;
+        c /= (options & 1) ? 1023.0 : 896.0;
+        float3 chromaRgb = inputFormat == 5
+            ? float3(1.5748 * c.y, -0.187324 * c.x - 0.468124 * c.y, 1.8556 * c.x)
+            : float3(1.4746 * c.y, -0.164553 * c.x - 0.571353 * c.y, 1.8814 * c.x);
+        float3 rgb = saturate(y + chromaRgb);
+        if (inputFormat == 4) return float4(hdrToSdr(rgb), 1);
+        return float4(rgb, 1);
+    }
     if (inputFormat == 1) {
         luma = image0.SampleLevel(pointSampler, uv, 0).r;
         chroma = image1.SampleLevel(smoothSampler, uv, 0).rg;

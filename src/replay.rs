@@ -113,6 +113,52 @@ impl Shot {
 }
 fn yuv(m: Mode, p: &Plane<'_>, row: usize, x: usize, y: usize) -> [u8; 4] {
     let d = p.data;
+    if m.format == Format::P010 {
+        let word = |i| f32::from(u16::from_le_bytes([d[i], d[i + 1]]) >> 6);
+        let uv = p.offset + p.stride * (m.height as usize + y / 2) + (x & !1) * 2;
+        let y = if m.full_range {
+            word(row + x * 2) / 1023.
+        } else {
+            (word(row + x * 2) - 64.) / 876.
+        };
+        let span = if m.full_range { 1023. } else { 896. };
+        let (u, v) = ((word(uv) - 512.) / span, (word(uv + 2) - 512.) / span);
+        let rgb = if m.hdr10 {
+            let [r, g, b] = [
+                y + 1.4746 * v,
+                y - 0.164553 * u - 0.571353 * v,
+                y + 1.8814 * u,
+            ]
+            .map(|x| {
+                let p = x.clamp(0., 1.).powf(32. / 2523.);
+                10000.
+                    * ((p - 3424. / 4096.).max(0.) / (2413. / 128. - 2392. / 128. * p))
+                        .powf(16384. / 2610.)
+            });
+            let k = 100. + 0.2627 * r + 0.678 * g + 0.0593 * b;
+            [
+                1.66049 * r - 0.58764 * g - 0.07285 * b,
+                -0.12455 * r + 1.13290 * g - 0.00835 * b,
+                -0.01815 * r - 0.10058 * g + 1.11873 * b,
+            ]
+            .map(|n| {
+                let a = (n / k).clamp(0., 1.);
+                if a <= 0.0031308 {
+                    12.92 * a
+                } else {
+                    1.055 * a.powf(1. / 2.4) - 0.055
+                }
+            })
+        } else {
+            [
+                y + 1.5748 * v,
+                y - 0.187324 * u - 0.468124 * v,
+                y + 1.8556 * u,
+            ]
+        };
+        let [r, g, b] = rgb.map(|n| (n * 255.).round() as u8);
+        return [b, g, r, 255];
+    }
     let (l, u, v) = match m.format {
         Format::Nv12 => {
             let uv = p.offset + p.stride * (m.height as usize + y / 2) + (x & !1);
@@ -148,7 +194,13 @@ fn yuv(m: Mode, p: &Plane<'_>, row: usize, x: usize, y: usize) -> [u8; 4] {
         255,
     ]
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Track {
+    Game,
+    Mic,
+}
 struct Packet {
+    track: Track,
     start: Instant,
     rate: u32,
     samples: Vec<i16>,
@@ -207,7 +259,11 @@ impl Sound {
     pub fn enabled(&self) -> bool {
         self.seconds.load(Ordering::Relaxed) > 0
     }
+    #[cfg(test)]
     pub fn add(&self, start: Instant, rate: u32, samples: Vec<i16>) {
+        self.add_track(Track::Game, start, rate, samples);
+    }
+    pub fn add_track(&self, track: Track, start: Instant, rate: u32, samples: Vec<i16>) {
         let seconds = self.seconds.load(Ordering::Relaxed);
         if seconds == 0 || rate == 0 {
             return;
@@ -220,6 +276,7 @@ impl Sound {
             q.pop_front();
         }
         q.push_back(Arc::new(Packet {
+            track,
             start,
             rate,
             samples,
@@ -228,6 +285,7 @@ impl Sound {
 }
 #[derive(Default)]
 pub struct Replay {
+    seen_through: Option<Instant>,
     frames: VecDeque<Arc<Shot>>,
     next: Option<Instant>,
     settings: CaptureOptions,
@@ -239,6 +297,7 @@ pub struct CaptureOptions {
     pub seconds: u32,
     pub hd: bool,
     pub nvenc: bool,
+    pub record_90: bool,
     pub effects: bool,
     pub before: u32,
     pub after: u32,
@@ -252,6 +311,7 @@ impl CaptureOptions {
                 s.replay_seconds
             },
             nvenc: s.replay_nvenc,
+            record_90: s.replay_nvenc && s.nvenc_fps == 90,
             hd: s.replay_hd,
             effects: s.replay_effects,
             before: if s.replay_nvenc {
@@ -267,7 +327,9 @@ impl CaptureOptions {
         }
     }
     pub fn fps(self) -> u32 {
-        if self.nvenc {
+        if self.record_90 {
+            90
+        } else if self.nvenc {
             60
         } else if self.hd {
             30
@@ -302,6 +364,7 @@ impl Replay {
             Ordering::Relaxed,
         );
         self.frames.clear();
+        self.seen_through = None;
         self.sound.packets.lock().unwrap().clear();
         self.next = None;
         canceled
@@ -330,6 +393,7 @@ impl Replay {
             .is_some_and(|s| (s.w, s.h) != (shot.w, shot.h))
         {
             self.frames.clear();
+            self.seen_through = None;
             self.pending = None;
         }
         if self.frames.back().is_some_and(|s| s.time >= shot.time) {
@@ -352,13 +416,14 @@ impl Replay {
         self.frames.push_back(Arc::new(shot));
     }
     pub fn hold(&mut self, time: Instant) {
-        if let Some(last) = self.frames.back()
-            && time.saturating_duration_since(last.time) >= self.settings.period() * 2
-        {
-            let mut shot = (**last).clone();
-            shot.time = time;
-            self.push(shot);
-        }
+        // GPU readback and NVENC can finish after the next live frame arrives.
+        // Advance the review clock without inserting a duplicate ahead of those pictures.
+        self.seen_through = Some(time);
+    }
+    fn latest(&self) -> Option<Instant> {
+        self.frames
+            .back()
+            .map(|f| self.seen_through.map_or(f.time, |t| t.max(f.time)))
     }
     fn range(&self, start: Instant, end: Instant) -> Result<Snapshot> {
         let first = self
@@ -373,8 +438,25 @@ impl Replay {
             .saturating_sub(1);
         let b = self.frames.partition_point(|f| f.time < end);
         ensure!(b > a, "No pictures in this interval");
+        let mut frames = Vec::with_capacity(b - a);
+        let period = self.settings.period();
+        for i in a..b {
+            let shot = &self.frames[i];
+            frames.push(shot.clone());
+            if self.seen_through.is_some() {
+                let until = self.frames.get(i + 1).map_or(end, |f| f.time.min(end));
+                let mut at = shot.time.max(start);
+                while until.saturating_duration_since(at) >= period * 2 {
+                    at += period;
+                    frames.push(Arc::new(Shot {
+                        time: at,
+                        ..(**shot).clone()
+                    }));
+                }
+            }
+        }
         Ok(Snapshot {
-            frames: self.frames.range(a..b).cloned().collect(),
+            frames,
             audio: self
                 .sound
                 .packets
@@ -396,10 +478,9 @@ impl Replay {
     }
     pub fn snapshot(&self) -> Result<Snapshot> {
         let last = self
-            .frames
-            .back()
+            .latest()
             .context("Enable Instant replay in Display and let a few frames arrive")?;
-        let end = last.time + self.settings.period();
+        let end = last + self.settings.period();
         self.range(
             end - self.settings.period() * (self.settings.seconds * self.settings.fps()),
             end,
@@ -415,9 +496,8 @@ impl Replay {
             "Already capturing the end of a clip"
         );
         ensure!(
-            self.frames
-                .back()
-                .is_some_and(|s| now.saturating_duration_since(s.time) < Duration::from_secs(1)),
+            self.latest()
+                .is_some_and(|s| now.saturating_duration_since(s) < Duration::from_secs(1)),
             "Waiting for a live picture"
         );
         let end = now + Duration::from_secs(self.settings.after as u64);
@@ -431,7 +511,7 @@ impl Replay {
             return None;
         }
         self.pending = None;
-        let available = self.frames.back()?.time + self.settings.period();
+        let available = self.latest()? + self.settings.period();
         Some(self.range(start, end.min(available)))
     }
 }
@@ -486,14 +566,15 @@ impl Snapshot {
     }
     pub fn pcm(&self) -> Option<Vec<i16>> {
         self.audio(
+            Track::Game,
             self.start,
             (self.end.duration_since(self.start).as_secs_f64() * 48000.).round() as usize,
         )
     }
-    fn audio(&self, start: Instant, count: usize) -> Option<Vec<i16>> {
+    fn audio(&self, track: Track, start: Instant, count: usize) -> Option<Vec<i16>> {
         let end = start + Duration::from_secs_f64(count as f64 / 48000.);
         let mut out = None;
-        for p in &self.audio {
+        for p in self.audio.iter().filter(|p| p.track == track) {
             let duration = Duration::from_secs_f64((p.samples.len() / 2) as f64 / p.rate as f64);
             if p.start >= end || p.start + duration <= start {
                 continue;
@@ -628,6 +709,7 @@ mod tests {
             let options = CaptureOptions {
                 seconds: 5,
                 nvenc: false,
+                record_90: false,
                 hd: true,
                 effects: true,
                 before,
@@ -668,6 +750,37 @@ mod tests {
             assert!(ring.take_clip(end, true).is_none());
             ring.mark(end)?;
             assert!(ring.configure(options));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_clock_keeps_delayed_encoder_pictures_and_extends_still_scenes() -> Result<()> {
+        let mut ring = Replay::default();
+        ring.configure(CaptureOptions {
+            seconds: 5,
+            nvenc: true,
+            record_90: true,
+            ..Default::default()
+        });
+        let start = Instant::now();
+        let period = ring.settings.period();
+        for i in 0..30u32 {
+            ring.hold(start + period * (i + 3));
+            ring.push(Shot {
+                time: start + period * i,
+                w: 4,
+                h: 2,
+                pixels: vec![i as u8; 12].into(),
+                nv12: true,
+                encoded: None,
+            });
+        }
+        let clip = ring.snapshot()?;
+        assert_eq!(clip.frames.len(), 33);
+        for (i, frame) in clip.frames.iter().enumerate() {
+            assert_eq!(frame.pixels[0], i.min(29) as u8);
+            assert_eq!(frame.time, start + period * i as u32);
         }
         Ok(())
     }
@@ -749,7 +862,7 @@ mod tests {
         let s = ring.snapshot()?;
         assert_eq!(s.frames.len(), 75);
         assert_eq!(s.frames[0].pixels[0], 30);
-        let sound = s.audio(start, 48000).unwrap();
+        let sound = s.audio(Track::Game, start, 48000).unwrap();
         assert_eq!(sound[9599], 0);
         assert_eq!(sound[9600], 999);
         assert_eq!(sound[19200], 0);

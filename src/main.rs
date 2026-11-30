@@ -386,6 +386,9 @@ impl Playback {
     }
 
     fn generation_status(&self, settings: &Settings) -> String {
+        if self.native_hdr(settings) {
+            return "Native HDR · original frames".into();
+        }
         if self.compare && !settings.compare_fg {
             return "Frame generation off in split view".into();
         }
@@ -412,6 +415,7 @@ impl Playback {
         self.scheduled = None;
         self.last_image = None;
         self.video.set_mode(mode)?;
+        self.video.configure_hdr(settings.hdr);
         self.configure_picture(settings);
         if self.compare {
             self.video.begin_comparison()?;
@@ -440,6 +444,9 @@ impl Playback {
             self.picture_error = Some(message);
         }
     }
+    fn native_hdr(&self, s: &Settings) -> bool {
+        s.hdr != crate::config::Hdr::Off && self.mode.is_some_and(|m| m.hdr10)
+    }
     fn configure_neural(&mut self, settings: &Settings) {
         self.neural = None;
         self.neural_input = None;
@@ -447,7 +454,7 @@ impl Playback {
         self.previous = None;
         self.scheduled = None;
         self.reset_pacing();
-        if !settings.neural {
+        if !settings.neural || self.native_hdr(settings) {
             return;
         }
         if settings.neural_strength == 0 {
@@ -596,6 +603,18 @@ impl Playback {
         self.last_image = self.previous.map(|anchor| Image::Anchor(anchor.index));
         self.fg_error = None;
         self.generation = Generation::Off;
+        if self.native_hdr(settings) {
+            return;
+        }
+        if settings.hdr != crate::config::Hdr::Off
+            && settings.framegen
+            && settings.engine == Engine::Xess
+        {
+            self.fg_error = Some(
+                "XeSS-FG owns its SDR swap chain · turn off HDR or choose another engine".into(),
+            );
+            return;
+        }
         if let Some(mode) = self.mode {
             match Generation::start(&mut self.video, mode, settings, self.display_height) {
                 Ok(generation) => self.generation = generation,
@@ -645,7 +664,7 @@ impl Playback {
         self.rtx_request = None;
         self.last_enhanced = false;
         self.rtx_status = "RTX off".into();
-        if !settings.rtx {
+        if !settings.rtx || self.native_hdr(settings) {
             self.video.clear_enhancement();
             return;
         }
@@ -1336,7 +1355,9 @@ fn update_panel_status(
             fault
                 .or(playback.fg_error.as_deref())
                 .unwrap_or(&playback.generation_status(settings)),
-            &if let Some(e) = &playback.picture_error {
+            &if let Some(hdr) = playback.video.hdr_status() {
+                hdr.to_owned()
+            } else if let Some(e) = &playback.picture_error {
                 e.clone()
             } else if settings.neural {
                 format!("{}   |   {}", playback.neural_status, playback.rtx_status)
@@ -1367,7 +1388,11 @@ fn open_audio(
     muted: bool,
     sound: &std::sync::Arc<replay::Sound>,
 ) -> Result<Option<audio::Monitor>> {
-    if args.test_pattern || args.no_audio || settings.audio_input == "off" {
+    if args.test_pattern
+        || args.no_audio
+        || (settings.audio_input == "off"
+            && (settings.mic_input == "off" || settings.replay_seconds == 0))
+    {
         return Ok(None);
     }
     Ok(Some(audio::Monitor::start(
@@ -1410,6 +1435,8 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
     let mut pattern = args.pattern();
     let mut inbox = Inbox::start(settings.clone(), pattern)?;
     let mut replay = replay::Replay::default();
+    let tone_origin = Instant::now();
+    let mut tone_cursor = 0u64;
     replay.configure(replay::CaptureOptions::from_settings(&settings));
     playback
         .video
@@ -1793,6 +1820,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     || next.width != settings.width
                     || next.height != settings.height
                     || next.fps != settings.fps
+                    || next.hdr != settings.hdr
                     || next.pixel_format != settings.pixel_format
                     || next.auto_capture_mode != settings.auto_capture_mode;
                 let recovering = matches!(command, Command::ReopenCapture);
@@ -1800,6 +1828,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     || source_changed
                     || replay::CaptureOptions::from_settings(&next)
                         != replay::CaptureOptions::from_settings(&settings)
+                    || next.mic_input != settings.mic_input
                     || next.audio_input != settings.audio_input
                 {
                     let options = replay::CaptureOptions::from_settings(&next);
@@ -1852,8 +1881,14 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     playback.effects_changed(&settings, &next);
                 }
                 if recovering
+                    || next.mic_input != settings.mic_input
                     || next.audio_input != settings.audio_input
                     || next.audio_output != settings.audio_output
+                    || next.record_game_audio != settings.record_game_audio
+                    || next.game_record_level != settings.game_record_level
+                    || next.mic_volume != settings.mic_volume
+                    || ((next.replay_seconds == 0) != (settings.replay_seconds == 0)
+                        && next.mic_input != "off")
                 {
                     drop(monitor.take());
                     monitor = open_audio(&args, &next, muted, &replay.sound)?;
@@ -1930,9 +1965,23 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                         if first_open {
                             args.apply_options(&mut next)?;
                         }
-                        if (settings.audio_input.as_str(), &settings.audio_output)
-                            != (next.audio_input.as_str(), &next.audio_output)
-                        {
+                        if (
+                            &settings.audio_input,
+                            &settings.audio_output,
+                            &settings.mic_input,
+                            settings.mic_volume,
+                            settings.record_game_audio,
+                            settings.game_record_level,
+                            settings.replay_seconds > 0,
+                        ) != (
+                            &next.audio_input,
+                            &next.audio_output,
+                            &next.mic_input,
+                            next.mic_volume,
+                            next.record_game_audio,
+                            next.game_record_level,
+                            next.replay_seconds > 0,
+                        ) {
                             drop(monitor.take());
                             monitor = open_audio(&args, &next, muted, &replay.sound)?;
                         }
@@ -2055,6 +2104,30 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 && playback.mode.is_some()
                 && let Some(frame) = inbox.take()
             {
+                if args.test_pattern_audio && replay.sound.enabled() {
+                    let end = (frame
+                        .received
+                        .saturating_duration_since(tone_origin)
+                        .as_secs_f64()
+                        * 48000.) as u64;
+                    let start = tone_cursor.max(end.saturating_sub(48000));
+                    tone_cursor = end;
+                    for (track, hz) in [(replay::Track::Game, 440.), (replay::Track::Mic, 880.)] {
+                        let samples = (start..end)
+                            .flat_map(|i| {
+                                let val = ((i as f64 * std::f64::consts::TAU * hz / 48000.).sin()
+                                    * 12000.) as i16;
+                                [val, val]
+                            })
+                            .collect();
+                        replay.sound.add_track(
+                            track,
+                            tone_origin + Duration::from_secs_f64(start as f64 / 48000.),
+                            48000,
+                            samples,
+                        );
+                    }
+                }
                 if let Err(e) = replay.record(&frame) {
                     eprintln!("Replay sample skipped · {e:#}");
                 }

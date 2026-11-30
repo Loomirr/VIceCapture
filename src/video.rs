@@ -27,6 +27,7 @@ use crate::{
 };
 
 mod compare;
+mod hdr;
 mod nis;
 mod replay;
 mod temporal;
@@ -114,6 +115,7 @@ pub struct Video {
     pub device: ID3D11Device,
     context: ID3D11DeviceContext,
     swap_chain: IDXGISwapChain2,
+    hdr: hdr::Output,
     back_buffer: Option<ID3D11RenderTargetView>,
     replay_view: Option<ID3D11ShaderResourceView>,
     pub bypass_sharpen: bool,
@@ -398,6 +400,7 @@ impl Video {
                 device,
                 context,
                 swap_chain,
+                hdr: Default::default(),
                 back_buffer,
                 replay_view: None,
                 bypass_sharpen: false,
@@ -458,6 +461,15 @@ impl Video {
                 Texture::create(&self.device, width, height, format, target)
             };
             let source = match mode.format {
+                Format::P010 => vec![
+                    make(mode.width, mode.height, DXGI_FORMAT_R16_UNORM, false)?,
+                    make(
+                        mode.width / 2,
+                        mode.height / 2,
+                        DXGI_FORMAT_R16G16_UNORM,
+                        false,
+                    )?,
+                ],
                 Format::Nv12 => vec![
                     make(mode.width, mode.height, DXGI_FORMAT_R8_UNORM, false)?,
                     make(
@@ -506,6 +518,7 @@ impl Video {
                 let y = ((i / 24) * 2 + 1) * height / 32;
                 let p = plane.offset + y * plane.stride;
                 *value = match frame.mode.format {
+                    Format::P010 => plane.data[p + 2 * x + 1],
                     Format::Nv12 => plane.data[p + x],
                     Format::Yuy2 => plane.data[p + x * 2],
                     Format::Uyvy => plane.data[p + x * 2 + 1],
@@ -536,6 +549,13 @@ impl Video {
             let format = match frame.mode.format {
                 Format::Bgrx => 0,
                 Format::Nv12 => 1,
+                Format::P010 => {
+                    if frame.mode.hdr10 {
+                        4
+                    } else {
+                        5
+                    }
+                }
                 Format::Yuy2 => 2,
                 Format::Uyvy => 3,
                 Format::Mjpeg => unreachable!(),
@@ -587,7 +607,7 @@ impl Video {
                 plane.stride as u32,
                 0,
             );
-            if frames.mode.format == Format::Nv12 {
+            if matches!(frames.mode.format, Format::Nv12 | Format::P010) {
                 let chroma = pixel_data.add(plane.stride * frames.mode.height as usize);
                 self.context.UpdateSubresource(
                     &frames.source[1].raw,
@@ -889,9 +909,7 @@ impl Video {
             return Ok(false);
         }
         unsafe {
-            if size != self.size {
-                self.resize(size)?;
-            }
+            self.refresh_output(size)?;
             let target = self
                 .back_buffer
                 .as_ref()
@@ -1063,6 +1081,10 @@ impl Video {
                     };
                     self.draw_reference(split, reference, &self.back_buffer, viewport);
                 }
+                self.show_hdr(viewport)?;
+            } else if let Some(target) = &self.hdr.target {
+                self.context
+                    .ClearRenderTargetView(target, &[0., 0., 0., 1.]);
             }
             Ok(true)
         }
@@ -1072,16 +1094,23 @@ impl Video {
         unsafe {
             self.context.ClearState();
             self.back_buffer = None;
+            self.hdr.processor = None;
+            self.hdr.stage = None;
+            self.hdr.target = None;
             self.replay_view = None;
             self.context.Flush();
             self.swap_chain.ResizeBuffers(
                 0,
                 size.0,
                 size.1,
-                DXGI_FORMAT_UNKNOWN,
+                if self.hdr.active == crate::config::Hdr::Off {
+                    COLOR
+                } else {
+                    DXGI_FORMAT_R10G10B10A2_UNORM
+                },
                 DXGI_SWAP_CHAIN_FLAG(self.swap_flags as i32),
             )?;
-            self.back_buffer = Some(back_buffer(&self.device, &self.swap_chain)?);
+            self.create_output_targets(size)?;
             self.context
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             self.context.VSSetShader(&self.vertices, None);

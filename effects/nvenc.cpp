@@ -33,7 +33,7 @@ struct Encoder
         if (status != NV_ENC_SUCCESS)                                                                                  \
             return int(status);                                                                                        \
     } while (0)
-extern "C" int vice_encoder_open(void *cuda, unsigned w, unsigned h, Encoder **result)
+extern "C" int vice_encoder_open(void *cuda, unsigned w, unsigned h, unsigned fps, Encoder **result)
 {
     *result = new (std::nothrow) Encoder();
     if (!*result)
@@ -67,8 +67,8 @@ extern "C" int vice_encoder_open(void *cuda, unsigned w, unsigned h, Encoder **r
     cfg.rcParams.enableLookahead = 0;
     cfg.rcParams.enableTemporalAQ = 0;
     cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
-    cfg.rcParams.averageBitRate = 24000000;
-    cfg.rcParams.maxBitRate = 48000000;
+    cfg.rcParams.averageBitRate = 400000 * fps;
+    cfg.rcParams.maxBitRate = 800000 * fps;
     cfg.rcParams.vbvBufferSize = 8000000;
     auto &h264 = cfg.encodeCodecConfig.h264Config;
     h264.idrPeriod = 1;
@@ -88,7 +88,7 @@ extern "C" int vice_encoder_open(void *cuda, unsigned w, unsigned h, Encoder **r
     init.encodeHeight = h;
     init.darWidth = w;
     init.darHeight = h;
-    init.frameRateNum = 60;
+    init.frameRateNum = fps;
     init.frameRateDen = 1;
     init.enablePTD = 1;
     init.encodeConfig = &cfg;

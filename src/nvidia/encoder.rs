@@ -6,7 +6,7 @@ use std::sync::{
 };
 
 unsafe extern "C" {
-    fn vice_encoder_open(context: Handle, w: u32, h: u32, encoder: *mut Handle) -> i32;
+    fn vice_encoder_open(context: Handle, w: u32, h: u32, fps: u32, encoder: *mut Handle) -> i32;
     fn vice_encoder_frame(
         encoder: Handle,
         nv12: *const u8,
@@ -30,11 +30,11 @@ pub struct Worker {
     encoded: u64,
 }
 impl Worker {
-    pub fn new(luid: [u8; 8], w: u32, h: u32) -> Self {
+    pub fn new(luid: [u8; 8], w: u32, h: u32, fps: u32) -> Self {
         let (input, frames) = sync_channel(3);
         let (tx, output) = sync_channel(4);
         std::thread::spawn(move || {
-            if let Err(err) = encode(luid, w, h, frames, &tx) {
+            if let Err(err) = encode(luid, w, h, fps, frames, &tx) {
                 let _ = tx.send(Err(err));
             }
         });
@@ -73,6 +73,7 @@ fn encode(
     luid: [u8; 8],
     w: u32,
     h: u32,
+    fps: u32,
     frames: Receiver<Shot>,
     out: &SyncSender<Result<Shot>>,
 ) -> Result<()> {
@@ -80,10 +81,10 @@ fn encode(
     let _ctx = cuda.enter()?;
     let mut encoder = Session(ptr::null_mut());
     check(
-        unsafe { vice_encoder_open(cuda.context, w, h, &mut encoder.0) },
+        unsafe { vice_encoder_open(cuda.context, w, h, fps, &mut encoder.0) },
         "Opening NVIDIA H.264 encoder",
     )?;
-    eprintln!("NVENC H.264 · {w}×{h} at 60 FPS");
+    eprintln!("NVENC H.264 · {w}×{h} at {fps} FPS");
     for mut shot in frames {
         ensure!(
             shot.nv12

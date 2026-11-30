@@ -106,6 +106,7 @@ unsafe fn attributes(size: u32) -> Result<IMFAttributes> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Nv12,
+    P010,
     Yuy2,
     Uyvy,
     Bgrx,
@@ -116,6 +117,7 @@ impl Format {
     #[allow(non_upper_case_globals)]
     fn from_guid(guid: GUID) -> Option<Self> {
         match guid {
+            MFVideoFormat_P010 => Some(Self::P010),
             MFVideoFormat_NV12 => Some(Self::Nv12),
             MFVideoFormat_YUY2 => Some(Self::Yuy2),
             MFVideoFormat_UYVY => Some(Self::Uyvy),
@@ -128,6 +130,7 @@ impl Format {
     pub fn label(self) -> &'static str {
         match self {
             Self::Nv12 => "NV12",
+            Self::P010 => "P010",
             Self::Yuy2 => "YUY2",
             Self::Uyvy => "UYVY",
             Self::Bgrx => "RGB32",
@@ -138,6 +141,7 @@ impl Format {
     fn priority(self) -> u8 {
         match self {
             Self::Nv12 => 0,
+            Self::P010 => 5,
             Self::Yuy2 => 1,
             Self::Uyvy => 2,
             Self::Bgrx => 3,
@@ -148,7 +152,7 @@ impl Format {
     fn row_bytes(self, width: u32) -> u32 {
         match self {
             Self::Nv12 => width,
-            Self::Yuy2 | Self::Uyvy => width * 2,
+            Self::P010 | Self::Yuy2 | Self::Uyvy => width * 2,
             Self::Bgrx => width * 4,
             Self::Mjpeg => 0,
         }
@@ -165,6 +169,7 @@ pub struct Mode {
     pub stride: i32,
     pub full_range: bool,
     pub matrix_601: bool,
+    pub hdr10: bool,
 }
 
 impl Mode {
@@ -214,6 +219,9 @@ impl Mode {
                     .GetUINT32(&MF_MT_DEFAULT_STRIDE)
                     .map(|stride| stride as i32)
                     .unwrap_or(format.row_bytes(width) as i32),
+                hdr10: format == Format::P010
+                    && ty.GetUINT32(&MF_MT_TRANSFER_FUNCTION).ok()
+                        == Some(MFVideoTransFunc_2084.0 as u32),
                 full_range: ty.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).ok()
                     == Some(MFNominalRange_0_255.0 as u32),
                 matrix_601: ty
@@ -236,6 +244,7 @@ impl Mode {
             stride: (settings.width * 4) as i32,
             full_range: true,
             matrix_601: false,
+            hdr10: false,
         }
     }
 }
@@ -397,13 +406,14 @@ impl Source {
             (
                 mode.width.abs_diff(settings.width) + mode.height.abs_diff(settings.height),
                 ((mode.fps() - settings.fps).abs() * 1_000_000.).round() as u64,
+                settings.hdr != crate::config::Hdr::Off && mode.format != Format::P010,
                 mode.format.priority(),
             )
         });
         let reader: IMFSourceReaderEx = self.reader.cast()?;
         let mut errors = Vec::new();
         for (ty, native) in candidates {
-            match self.configure_type(&reader, &ty, native) {
+            match self.configure_type(&reader, &ty, native, settings.hdr) {
                 Ok(modes) => return Ok(modes),
                 Err(error) => errors.push(format!("{native}: {error:#}")),
             }
@@ -427,6 +437,7 @@ impl Source {
         reader: &IMFSourceReaderEx,
         ty: &IMFMediaType,
         native: Mode,
+        hdr: crate::config::Hdr,
     ) -> Result<(Mode, Mode)> {
         unsafe {
             reader.SetNativeMediaType(VIDEO_STREAM, ty)?;
@@ -452,8 +463,30 @@ impl Source {
                 "Driver selected {device}"
             );
             let output_type = reader.GetCurrentMediaType(VIDEO_STREAM)?;
-            let output =
+            let mut output =
                 Mode::from_type(&output_type).context("Unsupported negotiated preview format")?;
+            // An explicit native-HDR request also handles capture drivers which omit PQ tags.
+            if output.format == Format::P010
+                && hdr == crate::config::Hdr::Native
+                && output_type.GetUINT32(&MF_MT_TRANSFER_FUNCTION).unwrap_or(0) == 0
+            {
+                output.hdr10 = true;
+            }
+            if output.format == Format::P010 {
+                let tf = output_type.GetUINT32(&MF_MT_TRANSFER_FUNCTION).ok();
+                let primaries = output_type.GetUINT32(&MF_MT_VIDEO_PRIMARIES).ok();
+                let matrix = output_type.GetUINT32(&MF_MT_YUV_MATRIX).ok();
+                eprintln!(
+                    "P010 capture · transfer {tf:?} · primaries {primaries:?} · matrix {matrix:?} · {}",
+                    if output.hdr10 && tf.unwrap_or(0) == 0 {
+                        "PQ assumed by Native HDR setting"
+                    } else if output.hdr10 {
+                        "PQ signaled by capture driver"
+                    } else {
+                        "SDR interpretation"
+                    }
+                );
+            }
             Ok((device, output))
         }
     }
@@ -484,7 +517,14 @@ impl Source {
         if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
             let current = unsafe { self.reader.GetCurrentMediaType(VIDEO_STREAM)? };
             ensure!(
-                Mode::from_type(&current) == Some(mode),
+                Mode::from_type(&current).map(|mut m| {
+                    if m.format == Format::P010
+                        && unsafe { current.GetUINT32(&MF_MT_TRANSFER_FUNCTION) }.unwrap_or(0) == 0
+                    {
+                        m.hdr10 = mode.hdr10;
+                    }
+                    m
+                }) == Some(mode),
                 "Capture format changed. Reopen this source."
             );
         }
@@ -633,7 +673,7 @@ impl Frame {
         } else {
             first_row
         };
-        let required = if self.mode.format == Format::Nv12 {
+        let required = if matches!(self.mode.format, Format::Nv12 | Format::P010) {
             ensure!(stride > 0, "Inverted NV12 capture is unsupported");
             pitch * (rows + rows / 2 - 1) + row_bytes
         } else {
