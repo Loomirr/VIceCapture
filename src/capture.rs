@@ -676,6 +676,7 @@ pub fn reconnect_due(
 #[derive(Clone, Copy)]
 pub enum Pattern {
     Motion(u32),
+    Hud(u32),
     VariableCadence,
     Dropout,
 }
@@ -684,7 +685,7 @@ impl Pattern {
     fn picture(self, tick: u64) -> u64 {
         match self {
             Self::Dropout => tick / 2,
-            Self::Motion(repeat) => tick / u64::from(repeat),
+            Self::Motion(repeat) | Self::Hud(repeat) => tick / u64::from(repeat),
             Self::VariableCadence => {
                 // Each phase is 180 HDMI samples. At 60 Hz that is three seconds per phase.
                 let offset = tick % 180;
@@ -931,6 +932,9 @@ impl Inbox {
                     });
                 }
             }
+            if matches!(pattern, Pattern::Hud(_)) {
+                game_hud(&mut bytes, width, height, picture);
+            }
             self.deliver(
                 Frame {
                     signature: None,
@@ -947,6 +951,79 @@ impl Inbox {
             deadline = (deadline + mode.period()).max(Instant::now());
         }
         Ok(())
+    }
+}
+
+// Deterministic scene with a bright rectangular map edge, outlined subtitle glyphs
+// and a menu that replaces both. The large moving bar supplies optical flow.
+pub(crate) fn game_hud(bytes: &mut [u8], width: usize, height: usize, picture: u64) {
+    let mut rect = |l: usize, t: usize, r: usize, b: usize, c: [u8; 4]| {
+        for y in t.min(height)..b.min(height) {
+            for p in bytes[(y * width + l.min(width)) * 4..(y * width + r.min(width)) * 4]
+                .chunks_exact_mut(4)
+            {
+                p.copy_from_slice(&c);
+            }
+        }
+    };
+    if picture % 120 >= 90 {
+        rect(0, 0, width, height, [47, 32, 22, 255]);
+        rect(
+            width / 4,
+            height / 4,
+            width * 3 / 4,
+            height * 3 / 4,
+            [80, 59, 43, 255],
+        );
+        // The menu cursor moves each game tick so target-rate tests keep a 30 FPS source.
+        let shade = if picture.is_multiple_of(2) { 90 } else { 104 };
+        rect(
+            width / 3,
+            height / 3,
+            width * 2 / 3,
+            height / 2,
+            [shade, shade, shade, 255],
+        );
+        return;
+    }
+    let (x, y, r, b) = (width / 16, height * 3 / 4, width / 4, height * 15 / 16);
+    rect(
+        x.saturating_sub(6),
+        y.saturating_sub(6),
+        r + 6,
+        b + 6,
+        [12, 12, 12, 255],
+    );
+    rect(x, y, r, b, [242, 242, 242, 255]);
+    rect(
+        x + 5,
+        y + 5,
+        r.saturating_sub(5).max(x + 5),
+        b.saturating_sub(5),
+        [55, 90, 61, 255],
+    );
+    let dx = (width / 640).max(1);
+    let top = height * 7 / 8;
+    for i in 0..16 {
+        let left = width * 3 / 8 + 8 * i * dx;
+        if left + 7 * dx >= width {
+            break;
+        }
+        rect(left, top, left + 7 * dx, top + 12 * dx, [12, 12, 12, 255]);
+        rect(
+            left + 2 * dx,
+            top + 2 * dx,
+            left + 4 * dx,
+            top + 10 * dx,
+            [244, 244, 244, 255],
+        );
+        rect(
+            left + 2 * dx,
+            top + 2 * dx,
+            left + 6 * dx,
+            top + 4 * dx,
+            [244, 244, 244, 255],
+        );
     }
 }
 

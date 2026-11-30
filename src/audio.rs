@@ -39,6 +39,8 @@ struct Controls {
     volume: AtomicU32,
     delay_ms: AtomicU32,
     muted: AtomicBool,
+    night: AtomicU32,
+    sound: Arc<crate::replay::Sound>,
     stop: Event,
     state: Mutex<String>,
 }
@@ -49,9 +51,15 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    pub fn start(settings: Settings, muted: bool) -> Result<Self> {
+    pub fn start(
+        settings: Settings,
+        muted: bool,
+        sound: Arc<crate::replay::Sound>,
+    ) -> Result<Self> {
         let controls = Arc::new(Controls {
             volume: AtomicU32::new(settings.volume),
+            night: AtomicU32::new(settings.night_strength),
+            sound,
             muted: AtomicBool::new(muted),
             delay_ms: AtomicU32::new(settings.audio_delay_ms),
             stop: Event::new()?,
@@ -73,7 +81,8 @@ impl Monitor {
         })
     }
 
-    pub fn set(&self, volume: u32, muted: bool, delay_ms: u32) {
+    pub fn set(&self, volume: u32, muted: bool, delay_ms: u32, night: u32) {
+        self.controls.night.store(night, Ordering::Relaxed);
         self.controls.delay_ms.store(delay_ms, Ordering::Relaxed);
         self.controls.volume.store(volume, Ordering::Relaxed);
         self.controls.muted.store(muted, Ordering::Relaxed);
@@ -213,6 +222,8 @@ fn run(settings: &Settings, controls: &Controls) -> Result<()> {
         let sink: IAudioRenderClient = player.GetService()?;
         let volume: ISimpleAudioVolume = player.GetService()?;
         let samples_per_second = (*mix.0).nSamplesPerSec;
+        let pcm = crate::sound::Pcm::from_mix(mix.0);
+        let mut night = crate::sound::Night::new(samples_per_second);
         let frame_bytes = usize::from((*mix.0).nBlockAlign);
         let output_frames = player.GetBufferSize()?;
         let output_bytes = output_frames as usize * frame_bytes;
@@ -244,8 +255,44 @@ fn run(settings: &Settings, controls: &Controls) -> Result<()> {
                     let mut data = ptr::null_mut();
                     let mut count = 0;
                     let mut flags = 0;
-                    source.GetBuffer(&mut data, &mut count, &mut flags, None, None)?;
+                    let mut qpc = 0u64;
+                    source.GetBuffer(&mut data, &mut count, &mut flags, None, Some(&mut qpc))?;
                     let bytes = count as usize * frame_bytes;
+                    if controls.sound.enabled()
+                        && let Some(pcm) = pcm
+                    {
+                        use std::time::{Duration, Instant};
+                        let now = Instant::now();
+                        let mut counter = 0;
+                        let mut freq = 0;
+                        use windows::Win32::System::Performance::{
+                            QueryPerformanceCounter, QueryPerformanceFrequency,
+                        };
+                        let fallback =
+                            Duration::from_secs_f64(count as f64 / samples_per_second as f64);
+                        let age = if flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0
+                            && qpc > 0
+                            && QueryPerformanceCounter(&mut counter).is_ok()
+                            && QueryPerformanceFrequency(&mut freq).is_ok()
+                            && freq > 0
+                        {
+                            let delta = counter as f64 / freq as f64 - qpc as f64 / 10_000_000.;
+                            if (0.0..1.0).contains(&delta) {
+                                Duration::from_secs_f64(delta)
+                            } else {
+                                fallback
+                            }
+                        } else {
+                            fallback
+                        };
+                        let samples =
+                            if data.is_null() || flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+                                vec![0; count as usize * 2]
+                            } else {
+                                pcm.stereo(std::slice::from_raw_parts(data, bytes))
+                            };
+                        controls.sound.add(now - age, samples_per_second, samples);
+                    }
                     if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
                         queue.resize(queue.len() + bytes, 0);
                     } else {
@@ -290,6 +337,13 @@ fn run(settings: &Settings, controls: &Controls) -> Result<()> {
                             written - first_len,
                         );
                         ptr::write_bytes(output.add(written), 0, bytes - written);
+                        if let Some(pcm) = pcm {
+                            night.process(
+                                pcm,
+                                std::slice::from_raw_parts_mut(output, written),
+                                controls.night.load(Ordering::Relaxed),
+                            );
+                        }
                         queue.drain(..written);
                         sink.ReleaseBuffer(free, 0)?;
                     }

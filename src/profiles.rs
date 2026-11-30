@@ -13,6 +13,24 @@ pub enum Scope {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Effects {
+    #[serde(default = "crate::looks::default_subtitle_region")]
+    subtitle_region: [f32; 4],
+    #[serde(default)]
+    smart_strength: u32,
+    #[serde(default)]
+    color_look: crate::looks::Look,
+    #[serde(default = "crate::config::default_color_strength")]
+    color_strength: u32,
+    #[serde(default)]
+    cube_path: String,
+    #[serde(default)]
+    protect_subtitles: bool,
+    #[serde(default)]
+    protect_map: bool,
+    #[serde(default)]
+    map_sample: Option<crate::looks::MapSample>,
+    #[serde(default)]
+    night_strength: u32,
     framegen: bool,
     engine: Engine,
     quality: Quality,
@@ -51,6 +69,15 @@ fn default_rate_priority() -> bool {
 impl Effects {
     pub fn capture(settings: &Settings) -> Self {
         Self {
+            subtitle_region: settings.subtitle_region,
+            smart_strength: settings.smart_strength,
+            color_look: settings.color_look,
+            color_strength: settings.color_strength,
+            cube_path: settings.cube_path.clone(),
+            protect_subtitles: settings.protect_subtitles,
+            protect_map: settings.protect_map,
+            map_sample: settings.map_sample.clone(),
+            night_strength: settings.night_strength,
             framegen: settings.framegen,
             engine: settings.engine,
             quality: settings.quality,
@@ -76,6 +103,15 @@ impl Effects {
         }
     }
     pub fn apply(&self, settings: &mut Settings) {
+        settings.subtitle_region = self.subtitle_region;
+        settings.smart_strength = self.smart_strength;
+        settings.color_look = self.color_look;
+        settings.color_strength = self.color_strength;
+        settings.cube_path = self.cube_path.clone();
+        settings.protect_subtitles = self.protect_subtitles;
+        settings.protect_map = self.protect_map;
+        settings.map_sample = self.map_sample.clone();
+        settings.night_strength = self.night_strength;
         settings.framegen = self.framegen;
         settings.engine = self.engine;
         settings.quality = self.quality;
@@ -100,7 +136,10 @@ impl Effects {
         settings.vsync = self.vsync;
     }
     fn valid(&self) -> bool {
-        (2..=8).contains(&self.fg_multiplier)
+        self.smart_strength <= 100
+            && self.night_strength <= 100
+            && self.color_strength <= 100
+            && (2..=8).contains(&self.fg_multiplier)
             && (25..=100).contains(&self.fg_budget_percent)
             && (0.0..=8.0).contains(&self.duplicate_threshold)
             && self.fsr_sharpness <= 100
@@ -193,6 +232,15 @@ impl Profile {
 }
 pub fn defaults() -> Vec<Profile> {
     let direct = Effects {
+        subtitle_region: crate::looks::default_subtitle_region(),
+        smart_strength: 0,
+        color_look: Default::default(),
+        color_strength: crate::config::default_color_strength(),
+        cube_path: String::new(),
+        protect_subtitles: false,
+        protect_map: false,
+        map_sample: None,
+        night_strength: 0,
         framegen: false,
         engine: Engine::Auto,
         quality: Quality::Low,

@@ -3,6 +3,7 @@ mod fields;
 mod footer;
 mod hud;
 mod panel;
+pub mod rewind;
 use crate::chrome;
 pub use panel::Event as PanelEvent;
 use std::{
@@ -41,6 +42,9 @@ const HUD: PCWSTR = w!("ViceCapture.Hud");
 const FOOTER: PCWSTR = w!("ViceCapture.Footer");
 const VIDEO: PCWSTR = w!("ViceCapture.Video");
 const VOLUME_EDIT: i32 = 71;
+const NOTICE: i32 = 79;
+// Win32 static control styles SS_CENTER, SS_CENTERIMAGE and SS_NOPREFIX.
+const NOTICE_STYLE: WINDOW_STYLE = WINDOW_STYLE(1 | 0x200 | 0x80);
 const BLACK: COLORREF = rgb(17, 15, 24);
 const PANEL: COLORREF = rgb(29, 26, 39);
 const BUTTON: COLORREF = rgb(38, 34, 49);
@@ -77,6 +81,10 @@ pub enum Command {
     Settings,
     Panel(PanelEvent),
     Redraw,
+    Rewind,
+    Screenshot,
+    Protection,
+    LearnMap([i32; 4], [i32; 2], bool),
 }
 
 const HUD_WIDTH: i32 = 320;
@@ -158,6 +166,8 @@ struct Shared {
     view: RefCell<View>,
     commands: RefCell<Vec<Command>>,
     dragging: Cell<bool>,
+    map_start: Cell<Option<([i32; 2], bool)>>,
+    guides: Cell<[HWND; 4]>,
     volume_edit: Cell<Option<HWND>>,
     hud_layout: Cell<Option<(hud::Layout, u32)>>,
     hud_drag: Cell<Option<hud::Drag>>,
@@ -174,6 +184,8 @@ impl Shared {
             view: RefCell::new(View::new(settings)),
             commands: RefCell::default(),
             dragging: Cell::default(),
+            guides: Cell::default(),
+            map_start: Cell::default(),
             volume_edit: Cell::default(),
             hud_layout: Cell::default(),
             hud_drag: Cell::default(),
@@ -431,6 +443,48 @@ impl Ui {
         }
     }
 
+    pub fn notice(&self, message: &str) {
+        let caption: Vec<u16> = format!("VIce Capture · {message}")
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        unsafe {
+            let _ = SetWindowTextW(self.window, PCWSTR(caption.as_ptr()));
+            let toast = GetDlgItem(Some(self.window), NOTICE).or_else(|_| {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE,
+                    w!("STATIC"),
+                    w!(""),
+                    WS_CHILD | NOTICE_STYLE,
+                    0,
+                    0,
+                    1,
+                    1,
+                    Some(self.window),
+                    Some(HMENU(NOTICE as usize as *mut c_void)),
+                    None,
+                    None,
+                )
+            });
+            if let Ok(h) = toast {
+                let d = GetDpiForWindow(self.window).max(96) as i32;
+                let mut r = RECT::default();
+                let _ = GetClientRect(self.window, &mut r);
+                let width = (r.right - 20).min(650 * d / 96).max(1);
+                let _ = SetWindowTextW(h, PCWSTR(caption.as_ptr()));
+                let _ = SetWindowPos(
+                    h,
+                    Some(HWND_TOP),
+                    (r.right - width) / 2,
+                    12 * d / 96,
+                    width,
+                    28 * d / 96,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                SetTimer(Some(self.window), NOTICE as usize, 4500, None);
+            }
+        }
+    }
     pub fn commands(&self) -> Vec<Command> {
         std::mem::take(&mut *self.shared.commands.borrow_mut())
     }
@@ -449,6 +503,19 @@ impl Ui {
                     && message.hwnd != edit
                 {
                     finish_volume(&self.shared, true);
+                }
+                if message.message == WM_KEYDOWN && matches!(message.wParam.0, 0x1b | 0x78) {
+                    let root = GetAncestor(message.hwnd, GA_ROOT);
+                    let mut name = [0u16; 64];
+                    let len = GetClassNameW(root, &mut name);
+                    if name[..len as usize]
+                        .iter()
+                        .copied()
+                        .eq("VIceCapture.Rewind".encode_utf16())
+                    {
+                        let _ = PostMessageW(Some(root), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        continue;
+                    }
                 }
                 if Some(message.hwnd) == self.shared.volume_edit.get()
                     && message.message == WM_KEYDOWN
@@ -999,6 +1066,21 @@ unsafe extern "system" fn main_proc(
     unsafe {
         let shared = window_data(window, message, lparam);
         match message {
+            WM_TIMER if wparam.0 == NOTICE as usize => {
+                let _ = KillTimer(Some(window), NOTICE as usize);
+                if let Ok(h) = GetDlgItem(Some(window), NOTICE) {
+                    let _ = ShowWindow(h, SW_HIDE);
+                }
+                let _ = SetWindowTextW(window, w!("VIce Capture"));
+                return LRESULT(0);
+            }
+            WM_CTLCOLORSTATIC if GetDlgCtrlID(HWND(lparam.0 as *mut c_void)) == NOTICE => {
+                let dc = HDC(wparam.0 as *mut c_void);
+                SetTextColor(dc, BLUE);
+                SetBkColor(dc, BLACK);
+                SetDCBrushColor(dc, BLACK);
+                return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
+            }
             WM_CLOSE => {
                 if let Some(shared) = shared {
                     let mut p = WINDOWPLACEMENT {
@@ -1064,6 +1146,9 @@ unsafe extern "system" fn main_proc(
                         (0x79, false) => Some(Command::Settings),
                         (0x4D, false) => Some(Command::Mute),
                         (0x4F, false) => Some(Command::Stats),
+                        (0x78, false) => Some(Command::Rewind),
+                        (0x74, false) => Some(Command::Screenshot),
+                        (0x76, false) => Some(Command::Protection),
                         (0x77, false) => Some(Command::BookmarkHitch),
                         (0x75, false) => Some(Command::HudPeek(true)),
                         (0x48, false) => Some(Command::Controls),
@@ -1134,7 +1219,98 @@ unsafe extern "system" fn video_proc(
 ) -> LRESULT {
     unsafe {
         let shared = window_data(window, message, lparam);
+        let point = [lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32];
         match message {
+            WM_LBUTTONDOWN
+                if windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x12) < 0 =>
+            {
+                if let Some(s) = shared {
+                    s.map_start.set(Some((
+                        point,
+                        windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) < 0,
+                    )));
+                    SetCapture(window);
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE => {
+                if let Some(s) = shared
+                    && let Some((a, _)) = s.map_start.get()
+                {
+                    let mut guides = s.guides.get();
+                    let l = a[0].min(point[0]);
+                    let t = a[1].min(point[1]);
+                    let w = a[0].abs_diff(point[0]) as i32;
+                    let h = a[1].abs_diff(point[1]) as i32;
+                    for (handle, (x, y, width, height)) in guides.iter_mut().zip([
+                        (l, t, w, 2),
+                        (l, t + h, w, 2),
+                        (l, t, 2, h),
+                        (l + w, t, 2, h),
+                    ]) {
+                        if handle.is_invalid() {
+                            *handle = CreateWindowExW(
+                                WS_EX_TRANSPARENT,
+                                w!("STATIC"),
+                                w!(""),
+                                WS_CHILD | WINDOW_STYLE(6),
+                                0,
+                                0,
+                                1,
+                                1,
+                                Some(window),
+                                None,
+                                None,
+                                None,
+                            )
+                            .unwrap_or_default();
+                        }
+                        if !handle.is_invalid() {
+                            let _ = SetWindowPos(
+                                *handle,
+                                Some(HWND_TOP),
+                                x,
+                                y,
+                                width.max(1),
+                                height.max(1),
+                                SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                            );
+                        }
+                    }
+                    s.guides.set(guides);
+                    return LRESULT(0);
+                }
+            }
+            WM_LBUTTONUP => {
+                if let Some(s) = shared
+                    && let Some((a, subtitles)) = s.map_start.take()
+                {
+                    let _ = ReleaseCapture();
+                    let mut r = RECT::default();
+                    let _ = GetClientRect(window, &mut r);
+                    s.commands.borrow_mut().push(Command::LearnMap(
+                        [
+                            a[0].min(point[0]),
+                            a[1].min(point[1]),
+                            a[0].max(point[0]),
+                            a[1].max(point[1]),
+                        ],
+                        [r.right, r.bottom],
+                        subtitles,
+                    ));
+                }
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                if let Some(s) = shared {
+                    s.map_start.set(None);
+                    for h in s.guides.take() {
+                        if !h.is_invalid() {
+                            let _ = DestroyWindow(h);
+                        }
+                    }
+                }
+            }
             WM_ERASEBKGND => return LRESULT(1),
             WM_PAINT => {
                 let mut paint = PAINTSTRUCT::default();

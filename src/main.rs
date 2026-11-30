@@ -5,12 +5,15 @@ mod capture;
 mod chrome;
 mod config;
 mod experimental;
+mod looks;
 mod neural_setup;
 mod nvidia;
 mod nvidia_discovery;
 mod pacing;
 mod platform;
 mod profiles;
+mod replay;
+mod sound;
 mod telemetry;
 mod timing;
 mod trial;
@@ -306,6 +309,7 @@ struct Playback {
     rtx_status: String,
     neural: Option<video::neural::NeuralPicture>,
     neural_status: String,
+    picture_error: Option<String>,
     compare: bool,
     redraw_xess_compare: bool,
     neural_input: Option<(Signature, Instant)>,
@@ -339,6 +343,7 @@ impl Playback {
             rtx_status: "RTX off".into(),
             neural: None,
             neural_status: String::new(),
+            picture_error: None,
             compare: false,
             redraw_xess_compare: false,
             neural_input: None,
@@ -391,6 +396,7 @@ impl Playback {
         self.scheduled = None;
         self.last_image = None;
         self.video.set_mode(mode)?;
+        self.configure_picture(settings);
         if self.compare {
             self.video.begin_comparison()?;
         }
@@ -401,6 +407,23 @@ impl Playback {
         Ok(())
     }
 
+    fn configure_picture(&mut self, s: &Settings) {
+        self.picture_error = None;
+        if let Err(e) = self.video.configure_treatment(s) {
+            let message = if s.color_look == looks::Look::Cube {
+                let mut other = s.clone();
+                other.color_look = looks::Look::Original;
+                match self.video.configure_treatment(&other) {
+                    Ok(()) => format!("Custom LUT unavailable · {e:#}"),
+                    Err(other) => format!("Picture effects unavailable · {other:#}"),
+                }
+            } else {
+                format!("Picture effects unavailable · {e:#}")
+            };
+            eprintln!("{message}");
+            self.picture_error = Some(message);
+        }
+    }
     fn configure_neural(&mut self, settings: &Settings) {
         self.neural = None;
         self.neural_input = None;
@@ -433,6 +456,37 @@ impl Playback {
     }
 
     fn effects_changed(&mut self, before: &Settings, next: &Settings) {
+        if (
+            before.smart_strength,
+            before.color_look,
+            before.color_strength,
+            &before.cube_path,
+            before.protect_map,
+            before.protect_subtitles,
+            &before.map_sample,
+            before.subtitle_region,
+        ) != (
+            next.smart_strength,
+            next.color_look,
+            next.color_strength,
+            &next.cube_path,
+            next.protect_map,
+            next.protect_subtitles,
+            &next.map_sample,
+            next.subtitle_region,
+        ) {
+            self.configure_picture(next);
+            if let Some(neural) = &mut self.neural {
+                neural.reset_history();
+            }
+            self.prepared_rtx = None;
+            if let Generation::Nvidia(v) = &mut self.generation {
+                v.reset_inputs();
+            }
+            self.previous = None;
+            self.scheduled = None;
+            self.reset_pacing();
+        }
         let running = |s: &Settings| s.neural && s.neural_strength > 0;
         if before.neural != next.neural
             || running(before) != running(next)
@@ -962,9 +1016,8 @@ impl Playback {
     ) -> Result<bool> {
         self.redraw_xess_compare = false;
         let mask = self
-            .comparison(settings)
-            .map(|split| self.video.sdk_reference(split, anchor.index))
-            .transpose()?;
+            .video
+            .presentation_mask(self.comparison(settings), anchor.index)?;
         let Generation::Vendor(v) = &mut self.generation else {
             unreachable!()
         };
@@ -1252,7 +1305,9 @@ fn update_panel_status(
             fault
                 .or(playback.fg_error.as_deref())
                 .unwrap_or(&playback.generation_status(settings)),
-            &if settings.neural {
+            &if let Some(e) = &playback.picture_error {
+                e.clone()
+            } else if settings.neural {
                 format!("{}   |   {}", playback.neural_status, playback.rtx_status)
             } else {
                 playback.rtx_status.clone()
@@ -1275,11 +1330,20 @@ fn scan_nvidia(settings: &mut Settings, config_path: &Path, persist: bool) -> Re
     Ok(summary)
 }
 
-fn open_audio(args: &Args, settings: &Settings, muted: bool) -> Result<Option<audio::Monitor>> {
+fn open_audio(
+    args: &Args,
+    settings: &Settings,
+    muted: bool,
+    sound: &std::sync::Arc<replay::Sound>,
+) -> Result<Option<audio::Monitor>> {
     if args.test_pattern || args.no_audio || settings.audio_input == "off" {
         return Ok(None);
     }
-    Ok(Some(audio::Monitor::start(settings.clone(), muted)?))
+    Ok(Some(audio::Monitor::start(
+        settings.clone(),
+        muted,
+        sound.clone(),
+    )?))
 }
 
 fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()> {
@@ -1314,7 +1378,12 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
     println!("Direct3D: {}", playback.video.adapter);
     let mut pattern = args.pattern();
     let mut inbox = Inbox::start(settings.clone(), pattern)?;
-    let mut monitor = open_audio(&args, &settings, false)?;
+    let mut replay = replay::Replay::default();
+    replay.reset(settings.replay_seconds);
+    let mut review = ui::rewind::Review::default();
+    let mut map_request = None;
+    let mut want_shot = false;
+    let mut monitor = open_audio(&args, &settings, false, &replay.sound)?;
     let mut first_open = true;
     let mut match_input = true;
     let mut opened_or_failed = None;
@@ -1344,6 +1413,10 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
         if timed.is_some() && end.is_none() && Instant::now() >= startup_deadline {
             bail!("Timed preview never became ready. {}", playback.rtx_status);
         }
+        if let Some(msg) = review.tick(&settings.media_folder) {
+            ui.notice(&msg);
+            hitch_notice = Some((Instant::now(), msg));
+        }
         let mut commands = ui.commands();
         let now = Instant::now();
         if commands.is_empty()
@@ -1356,7 +1429,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 commands.push(Command::ReopenCapture);
             } else if monitor.as_ref().is_some_and(audio::Monitor::stopped) {
                 drop(monitor.take());
-                monitor = open_audio(&args, &settings, muted)?;
+                monitor = open_audio(&args, &settings, muted, &replay.sound)?;
             }
         }
         if let Some(job) = &neural_setup {
@@ -1628,6 +1701,30 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                         }
                     }
                 }
+                Command::Screenshot => {
+                    if review.saving() {
+                        ui.notice("Finishing previous save");
+                    } else {
+                        want_shot = true;
+                    }
+                }
+                Command::Rewind => {
+                    if let Err(e) = review.toggle(ui.window, replay.snapshot()) {
+                        ui.notice(&e.to_string());
+                    }
+                }
+                Command::Protection => {
+                    playback.video.protection_paused = !playback.video.protection_paused;
+                    ui.notice(if playback.video.protection_paused {
+                        "HUD protection paused"
+                    } else {
+                        "HUD protection resumed"
+                    });
+                    redraw = true;
+                }
+                Command::LearnMap(rect, size, subtitles) => {
+                    map_request = Some((rect, size, subtitles));
+                }
                 Command::Redraw => redraw = true,
             }
             if let Some(next) = apply_settings {
@@ -1638,6 +1735,13 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     || next.pixel_format != settings.pixel_format
                     || next.auto_capture_mode != settings.auto_capture_mode;
                 let recovering = matches!(command, Command::ReopenCapture);
+                if recovering
+                    || source_changed
+                    || next.replay_seconds != settings.replay_seconds
+                    || next.audio_input != settings.audio_input
+                {
+                    replay.reset(next.replay_seconds);
+                }
                 if source_changed || recovering {
                     if recovering {
                         eprintln!("Reopening selected capture and audio devices");
@@ -1686,7 +1790,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     || next.audio_output != settings.audio_output
                 {
                     drop(monitor.take());
-                    monitor = open_audio(&args, &next, muted)?;
+                    monitor = open_audio(&args, &next, muted, &replay.sound)?;
                 }
                 settings = next;
                 if !recovering && let Some(panel) = &mut ui.panel {
@@ -1711,7 +1815,12 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 );
             }
             if let Some(audio) = &monitor {
-                audio.set(settings.volume, muted, settings.audio_delay_ms);
+                audio.set(
+                    settings.volume,
+                    muted,
+                    settings.audio_delay_ms,
+                    settings.night_strength,
+                );
             }
             ui.view(|view| {
                 view.framegen = playback.interpolating(&settings);
@@ -1759,10 +1868,10 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                             != (next.audio_input.as_str(), &next.audio_output)
                         {
                             drop(monitor.take());
-                            monitor = open_audio(&args, &next, muted)?;
+                            monitor = open_audio(&args, &next, muted, &replay.sound)?;
                         }
                         if let Some(audio) = &monitor {
-                            audio.set(next.volume, muted, next.audio_delay_ms);
+                            audio.set(next.volume, muted, next.audio_delay_ms, next.night_strength);
                         }
                         settings = next;
                         inbox.track(&settings);
@@ -1773,6 +1882,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     }
                     first_open = false;
                     match_input = true;
+                    replay.reset(settings.replay_seconds);
                     playback.set_mode(mode, &settings)?;
                     ui.source_size = Some((mode.width, mode.height));
                     next_overlay = Instant::now();
@@ -1876,6 +1986,50 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 && playback.mode.is_some()
                 && let Some(frame) = inbox.take()
             {
+                if let Err(e) = replay.record(&frame) {
+                    eprintln!("Replay sample skipped · {e:#}");
+                }
+                if let Some(([l, t, r, b], [w, h], subtitles)) = map_request.take() {
+                    let scale = (w as f32 / frame.mode.width as f32)
+                        .min(h as f32 / frame.mode.height as f32);
+                    let (pw, ph) = (
+                        frame.mode.width as f32 * scale,
+                        frame.mode.height as f32 * scale,
+                    );
+                    let x = |p: i32| ((p as f32 - (w as f32 - pw) * 0.5) / pw).clamp(0., 1.);
+                    let y = |p: i32| ((p as f32 - (h as f32 - ph) * 0.5) / ph).clamp(0., 1.);
+                    let rect = [x(l), y(t), x(r), y(b)];
+                    if subtitles {
+                        if looks::valid_region(rect) {
+                            let before = settings.clone();
+                            settings.subtitle_region = rect;
+                            settings.protect_subtitles = true;
+                            playback.effects_changed(&before, &settings);
+                            if let Err(e) = config::save(config_path, &settings) {
+                                ui.notice(&e.to_string());
+                            } else {
+                                ui.notice("Subtitle search area saved");
+                            }
+                        }
+                    } else {
+                        let result =
+                            frame.with_plane(|p| looks::MapSample::learn(rect, frame.mode, &p));
+                        match result {
+                            Ok(sample) => {
+                                let before = settings.clone();
+                                settings.map_sample = Some(sample);
+                                settings.protect_map = true;
+                                playback.effects_changed(&before, &settings);
+                                if let Err(e) = config::save(config_path, &settings) {
+                                    ui.notice(&format!("Map selected · save failed · {e}"));
+                                } else {
+                                    ui.notice("Minimap border saved");
+                                }
+                            }
+                            Err(e) => ui.notice(&e.to_string()),
+                        }
+                    }
+                }
                 match playback.accept(&frame, &settings, &mut metrics) {
                     Ok(presented) => used = presented,
                     Err(error) => {
@@ -1889,6 +2043,9 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                             view.warning = true;
                         });
                     }
+                }
+                if std::mem::take(&mut want_shot) {
+                    review.screenshot(frame, &settings.media_folder);
                 }
             }
             if !used

@@ -16,6 +16,13 @@ VIce Capture is a low-latency Windows app written in Rust for playing console ga
 - **Upscaling.** Press **R** to toggle RTX Video Super Resolution. Adjust its strength in **Picture**, or select NVIDIA Image Scaling or AMD FSR under **Display → Preview filter**. **Picture → Compare latency** measures how much time RTX adds on your setup.
 - **Profiles.** Press **P** to save your settings and **1–9** to recall them. In v0.1.2 you can save the card mode and audio devices too, so one key can switch between a 1440p60 setup and a 4K30 setup.
 
+## During play
+
+- **Protect the game HUD.** Alt-drag around a visible minimap to learn its border. Under **Picture**, enable subtitle protection for outlined white captions. Ctrl+Alt-drag sets their search area. F7 pauses or resumes both protections.
+- **Tune the picture per game.** Smart upscale strength adapts to soft edges. With **Display → Linear**, it also reconstructs diagonal edges when enlarging the image. Pick a warm or cool look, or load a 3D `.cube` LUT and adjust its strength. Save the combination to a profile.
+- **Grab a moment.** F5 saves a clean, capture-resolution screenshot. Enable a 5- or 10-second buffer under **Display → Instant replay**, then press F9 to scrub, save a frame, or export an MP4 with game audio. The live feed keeps running. Replays use up to 640×360 at 15 FPS. Files go to **Videos → VIce Capture**.
+- **Play late.** **Display → Night audio** lifts quiet sounds and softens peaks while keeping the original audio in saved clips.
+
 ## Read the FPS overlay
 
 Press **O** to show the overlay. Here’s how a 30 FPS game can look on a 60 Hz feed with 3× frame generation.

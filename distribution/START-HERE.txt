@@ -26,6 +26,24 @@ Picture and motion
   Press O to see the capture rate, estimated game FPS and measured output.
   The AMD and Intel frame generation integrations support up to 2x.
 
+Gameplay tools
+  F10 > Picture has Smart upscale strength and SDR color looks. Set the
+  preview filter to Linear for adaptive edge scaling when enlarging a frame.
+  Warm film, Cool night and custom 3D .cube LUTs have a 0-100% blend.
+  Alt-drag tightly around a visible minimap border. Protection switches off
+  when the sampled border disappears. In Picture, enable subtitle protection
+  for bright outlined captions. Ctrl+Alt-drag sets the subtitle search area.
+  F7 pauses or resumes both. Store the regions in each game's profile.
+  F5 saves the next original frame as a full-resolution BMP. Enable Display >
+  Instant replay for a 5- or 10-second buffer, then F9 opens its scrubber.
+  Save clip exports H.264 MP4 with AAC when HDMI audio is available. Replays
+  are up to 640x360 at 15 FPS. The 10-second buffer uses up to 132 MiB for
+  pictures. A snapshot held open while playing can use up to another 132 MiB.
+  Display > Save folder changes where screenshots and clips are saved.
+  The default is your Windows Videos folder under VIce Capture.
+  Display > Night audio controls quiet-sound gain and peak compression.
+  Zero disables it. Clips retain the original game mix and ignore local mute.
+
 Optional NVIDIA features
   The ZIP includes NVIDIA VFG, RTX Video Super Resolution and DLSS Frame
   Generation. VIce finds these automatically on a compatible NVIDIA GPU.

@@ -48,7 +48,11 @@ impl Video {
 
     pub fn restore_capture(&self) {
         if let (Some(frames), Some((index, format, options))) = (&self.frames, self.last_upload) {
-            self.draw_capture(frames, &frames.anchors[index], format, options);
+            if let Some(t) = &self.treatment {
+                t.capture(self, frames, index);
+            } else {
+                self.draw_capture(frames, &frames.anchors[index], format, options);
+            }
         }
     }
 
@@ -172,6 +176,127 @@ mod tests {
         let result = Video::new(hwnd, Some(&adapter)).and_then(test);
         unsafe { DestroyWindow(hwnd)? };
         result
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly selected hardware adapter"]
+    fn hidden_picture_grades_menu_masks_and_smart_scaling() -> Result<()> {
+        hidden_video(|mut v| {
+            let mut s = Settings {
+                width: 640,
+                height: 360,
+                protect_subtitles: true,
+                protect_map: true,
+                color_look: crate::looks::Look::Cool,
+                color_strength: 100,
+                smart_strength: 100,
+                ..Default::default()
+            };
+            let m = Mode::pattern(&s);
+            let scene = |step: u64| {
+                let mut b = [60, 80, 150, 255].repeat(640 * 360);
+                for y in 0..360 {
+                    for x in 200..400 {
+                        let p = (y * 640 + x) * 4;
+                        let val = [40, 40, 47, 68, 132, 153, 160, 160][(x / 2) % 8];
+                        b[p..p + 3].fill(val);
+                    }
+                }
+                for y in 30..90 {
+                    for x in 40..100 {
+                        let i = (y * 640 + x) * 4;
+                        let value = if x > y + 10 { 210 } else { 45 };
+                        b[i..i + 3].fill(value);
+                    }
+                }
+                crate::capture::game_hud(&mut b, 640, 360, step);
+                Frame::from_pattern(m, b, step)
+            };
+            let f = scene(0);
+            s.map_sample = Some(f.with_plane(|p| {
+                crate::looks::MapSample::learn([0.0625, 0.75, 0.25, 337. / 360.], m, &p)
+            })?);
+            v.set_mode(m)?;
+            v.configure_treatment(&s)?;
+            v.upload(&f, 0)?;
+            let anchor = readback(&v, &v.frames.as_ref().unwrap().anchors[0].raw)?;
+            assert!(anchor[0] < 150 && anchor[2] > 60);
+            let (mask, _) = v.presentation_mask(None, 0)?.unwrap();
+            let data = readback(&v, &mask)?;
+            let alpha = |x, y| data[(y * 640 + x) * 4 + 3];
+            assert_eq!(alpha(60usize, 300usize), 255u8);
+            assert_eq!(alpha(400, 40), 0);
+            assert!(
+                data.chunks_exact(4)
+                    .skip(315 * 640)
+                    .take(14 * 640)
+                    .enumerate()
+                    .any(|(i, p)| i % 640 > 240 && p[3] == 255)
+            );
+            v.protection_paused = true;
+            assert!(v.presentation_mask(None, 0)?.is_none());
+            v.protection_paused = false;
+            v.upload(&scene(100), 1)?;
+            assert!(v.presentation_mask(None, 1)?.is_none());
+            v.upload(&f, 0)?;
+            assert!(v.presentation_mask(None, 0)?.is_some());
+            s.color_look = crate::looks::Look::Original;
+            v.configure_treatment(&s)?;
+            v.upload(&f, 0)?;
+            let filtered = readback(&v, &v.frames.as_ref().unwrap().anchors[0].raw)?;
+            v.render(
+                Some(Image::Anchor(0)),
+                Picture::Capture,
+                Scale::Linear,
+                0,
+                None,
+            )?;
+            let back = unsafe { v.swap_chain.GetBuffer::<ID3D11Texture2D>(0)? };
+            let adaptive = readback(&v, &back)?;
+            s.smart_strength = 0;
+            v.configure_treatment(&s)?;
+            v.upload(&f, 0)?;
+            let direct = readback(&v, &v.frames.as_ref().unwrap().anchors[0].raw)?;
+            v.render(
+                Some(Image::Anchor(0)),
+                Picture::Capture,
+                Scale::Linear,
+                0,
+                None,
+            )?;
+            let plain = readback(&v, &back)?;
+            assert!(
+                (90..146).any(|y| (y + 14..y + 28).any(|x| {
+                    let i = (y * 1280 + x) * 4;
+                    adaptive[i] != plain[i]
+                })),
+                "Edge-directed scaling must change diagonal interpolation"
+            );
+            assert_ne!(filtered, direct);
+            assert_eq!(&filtered[..4], &direct[..4]);
+            let path =
+                std::env::temp_dir().join(format!("vice-lut-test-{}.cube", std::process::id()));
+            let mut cube = String::from("LUT_3D_SIZE 2\n");
+            for b in 0..2 {
+                for g in 0..2 {
+                    for r in 0..2 {
+                        cube += &format!("{} {} {}\n", 1 - r, 1 - g, 1 - b);
+                    }
+                }
+            }
+            std::fs::write(&path, cube)?;
+            s.cube_path = path.display().to_string();
+            s.color_look = crate::looks::Look::Cube;
+            let loaded = v.configure_treatment(&s);
+            std::fs::remove_file(path)?;
+            loaded?;
+            v.upload(&f, 0)?;
+            let inverted = readback(&v, &v.frames.as_ref().unwrap().anchors[0].raw)?;
+            for i in 0..3 {
+                assert!((i16::from(inverted[i]) + i16::from(direct[i]) - 255).abs() <= 1);
+            }
+            Ok(())
+        })
     }
 
     fn pattern(mode: Mode, step: u8) -> Frame {

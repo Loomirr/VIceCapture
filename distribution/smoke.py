@@ -84,6 +84,76 @@ def test_docked_controls(base, env, saved_settings):
     print("Docked HUD peek, hitch bookmark, auto profile and hotkey capture switch passed", flush=True)
 
 
+def test_replay_exports(base, env, root):
+    import ctypes
+    from ctypes import wintypes
+    from time import monotonic, sleep
+
+    user = ctypes.windll.user32
+    user.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user.FindWindowExW.restype = wintypes.HWND
+    user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
+    user.GetDlgItem.restype = wintypes.HWND
+    user.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user.IsWindowVisible.argtypes = [wintypes.HWND]
+    folder = root / "media"
+    config = root / "replay.json"
+    config.write_text(json.dumps(dict(
+        replay_seconds=5, media_folder=str(folder), smart_strength=60, color_look="warm",
+        protect_subtitles=True, protect_map=True,
+        map_sample=dict(rect=[1/16, 3/4, 1/4, 337/360], edges=[230]*32)
+    )), encoding="utf-8")
+    args = [*base, "--config", str(config), "--test-pattern-hud", "--seconds", "12", "--no-vsync"]
+    def wait_for(read):
+        until = monotonic() + 5
+        while monotonic() < until:
+            if value := read():
+                return value
+            sleep(.025)
+        raise RuntimeError("Hidden replay action timed out")
+
+    with subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW) as proc:
+        def window(name):
+            hwnd = None
+            while hwnd := user.FindWindowExW(None, hwnd, name, None):
+                pid = wintypes.DWORD()
+                user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value == proc.pid:
+                    return hwnd
+        try:
+            main = wait_for(lambda: window("ViceCapture.Main"))
+            sleep(1.8)
+            user.PostMessageW(main, 0x100, 0x74, 0)  # F5, original screenshot
+            screenshots = lambda: [p for p in folder.glob("*.bmp") if ".partial." not in p.name]
+            wait_for(screenshots)
+            user.PostMessageW(main, 0x100, 0x78, 0)  # F9, snapshot the running buffer
+            rewind = wait_for(lambda: window("VIceCapture.Rewind"))
+            assert not user.IsWindowVisible(rewind)
+            slider = wait_for(lambda: user.GetDlgItem(rewind, 100))
+            user.SendMessageW(slider, 0x405, 1, 1)  # TBM_SETPOS
+            user.PostMessageW(rewind, 0x114, 0, slider)  # WM_HSCROLL
+            user.PostMessageW(rewind, 0x111, 101, 0)
+            wait_for(lambda: len(screenshots()) == 2)
+            before = sorted(p.read_bytes() for p in screenshots())
+            assert before[0] != before[1]
+            sleep(.15)
+            user.PostMessageW(rewind, 0x111, 102, 0)
+            clip = wait_for(lambda: next((p for p in folder.glob("*.mp4") if ".partial." not in p.name), None))
+            assert b"ftyp" in clip.read_bytes()[:32]
+            user.PostMessageW(rewind, 0x111, 103, 0)
+            wait_for(lambda: not window("VIceCapture.Rewind"))
+            output, _ = proc.communicate(timeout=20)
+            if proc.returncode or "Picture effects unavailable" in output or not re.search(r"originals [1-9][0-9]{2,}", output):
+                raise RuntimeError(output)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    print("Portable screenshot, scrub, MP4 export and return to live passed", flush=True)
+
+
 def test_package(archive, adapter, nvidia, expected=None):
     if expected is None:
         legacy = archive.with_suffix(".zip.sha256")
@@ -130,6 +200,7 @@ def test_package(archive, adapter, nvidia, expected=None):
         if not (root / "AppData/ViceCapture/settings.json").is_file():
             raise RuntimeError("Fresh settings did not persist in the isolated user profile")
         test_docked_controls(base, env, root / "AppData/ViceCapture/settings.json")
+        test_replay_exports(base, env, root)
         log = run("Capture automatically recovers after an interrupted stream",
                   ["--test-pattern-dropout", "--no-framegen", "--no-rtx", "--scale", "linear",
                    "--stats", "--no-vsync"], "Reopening selected capture and audio devices", seconds=15)

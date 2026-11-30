@@ -638,7 +638,7 @@ impl Panel {
                             controls.push(h);
                         }
                     }
-                    Input::Number | Input::Slider(_, _) => {
+                    Input::Text | Input::Number | Input::Slider(_, _) => {
                         if let Input::Slider(min, max) = f.input {
                             let bar = ctrl(
                                 self.body,
@@ -670,7 +670,16 @@ impl Panel {
                             base + controls.len() as u16,
                             WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL as u32 | ES_CENTER as u32,
                         )?;
-                        SendMessageW(h, EM_SETLIMITTEXT, Some(WPARAM(24)), None);
+                        SendMessageW(
+                            h,
+                            EM_SETLIMITTEXT,
+                            Some(WPARAM(if matches!(f.input, Input::Text) {
+                                4096
+                            } else {
+                                24
+                            })),
+                            None,
+                        );
                         controls.push(h);
                     }
                 }
@@ -889,7 +898,7 @@ impl Panel {
                             | Input::ProfileList
                     ) {
                         260
-                    } else if matches!(field, Input::Number) {
+                    } else if matches!(field, Input::Number | Input::Text) {
                         24
                     } else {
                         30
@@ -913,7 +922,7 @@ impl Panel {
         for (i, row) in self.rows.iter().enumerate() {
             let h = row.controls[0];
             let value = match PAGES[self.page][i].input {
-                Input::Number | Input::NewProfile => Some(caption(h)),
+                Input::Number | Input::Text | Input::NewProfile => Some(caption(h)),
                 Input::ProfileName => {
                     if let Some(name) = self.profile_names.get_mut(self.selected_profile) {
                         let text = caption(h);
@@ -1214,6 +1223,16 @@ impl Panel {
                     }
                     self.reveal_row(CAP_MODE);
                     self.note(&reason);
+                    return Ok(None);
+                }
+                if next.color_look == crate::looks::Look::Cube
+                    && next.color_strength > 0
+                    && (s.color_look != next.color_look
+                        || s.cube_path != next.cube_path
+                        || s.color_strength == 0)
+                    && let Err(e) = crate::looks::Lut::load(&next.cube_path)
+                {
+                    self.note(&format!("Choose a valid custom LUT · {e}"));
                     return Ok(None);
                 }
                 self.next_profile = Some(select);

@@ -53,6 +53,9 @@ impl NeuralPicture {
         }
     }
 
+    pub fn reset_history(&mut self) {
+        self.last = None;
+    }
     pub fn height(&self) -> u32 {
         self.mode.height
     }

@@ -29,6 +29,7 @@ use crate::{
 mod compare;
 mod nis;
 mod temporal;
+mod treatment;
 pub use compare::Comparison;
 pub mod neural;
 
@@ -138,6 +139,8 @@ pub struct Video {
     frames: Option<Frames>,
     enhanced: Option<(Texture, (u32, u32))>,
     enhancement_input: Option<Texture>,
+    treatment: Option<treatment::Treatment>,
+    pub protection_paused: bool,
     comparison: Option<compare::References>,
     split_shader: Option<ID3D11PixelShader>,
     last_upload: Option<(usize, u32, u32)>,
@@ -412,6 +415,8 @@ impl Video {
                 frames: None,
                 enhanced: None,
                 enhancement_input: None,
+                treatment: None,
+                protection_paused: false,
                 comparison: None,
                 split_shader: None,
                 last_upload: None,
@@ -427,6 +432,7 @@ impl Video {
         self.temporal = None;
         self.temporal_failure = None;
         self.temporal_logged = false;
+        self.treatment = None;
         self.comparison = None;
         self.last_upload = None;
         unsafe {
@@ -500,11 +506,14 @@ impl Video {
     }
 
     pub fn upload(&mut self, frame: &Frame, index: usize) -> Result<()> {
-        let frames = self
-            .frames
-            .as_ref()
-            .context("Capture format is not initialized")?;
         let (format, options) = frame.with_plane(|plane| unsafe {
+            let frames = self
+                .frames
+                .as_ref()
+                .context("Capture format is not initialized")?;
+            if let Some(t) = &mut self.treatment {
+                t.observe(index, frames.mode, &plane);
+            }
             self.upload_planes(frames, &plane);
             let format = match frame.mode.format {
                 Format::Bgrx => 0,
@@ -516,10 +525,16 @@ impl Video {
             let options = u32::from(frame.mode.full_range)
                 | (u32::from(frame.mode.matrix_601) << 1)
                 | (u32::from(plane.flipped) << 2);
-            self.draw_capture(frames, &frames.anchors[index], format, options);
+            let raw = self
+                .treatment
+                .as_ref()
+                .map_or(&frames.anchors[index], |t| &t.raw[index]);
+            self.draw_capture(frames, raw, format, options);
             if let Some(split) = &self.comparison {
-                self.context
-                    .CopyResource(&split.raw[index].raw, &frames.anchors[index].raw);
+                self.context.CopyResource(&split.raw[index].raw, &raw.raw);
+            }
+            if let Some(t) = &self.treatment {
+                t.capture(self, frames, index);
             }
             Ok((format, options))
         })?;
@@ -913,6 +928,15 @@ impl Video {
                     self.fsr_target = None;
                     (&self.blit, texture.view.clone())
                 };
+                let shader = if scale == Scale::Linear
+                    && (output.0 > texture_size.width || output.1 > texture_size.height)
+                    && let Some(t) = &self.treatment
+                    && t.smart(self)
+                {
+                    &t.scaler
+                } else {
+                    shader
+                };
                 self.set_constants(texture_size, sharpness, options);
                 let viewport = D3D11_VIEWPORT {
                     TopLeftX: (w - width) * 0.5,
@@ -928,6 +952,13 @@ impl Video {
                     std::slice::from_ref(&source),
                     viewport,
                 );
+                if let Some((latest, _, _)) = self.last_upload {
+                    let i = match image {
+                        Image::Anchor(i) => i,
+                        Image::Generated => 1 - latest,
+                    };
+                    self.retain_hud(i, &self.back_buffer, viewport);
+                }
                 if let Some(split) = compare
                     && let Some((latest, _, _)) = self.last_upload
                 {

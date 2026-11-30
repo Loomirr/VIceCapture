@@ -1,4 +1,5 @@
 use crate::config::*;
+use crate::looks::Look;
 use anyhow::{Context, Result, ensure};
 
 pub const FG_OUTPUT: usize = 2;
@@ -31,6 +32,7 @@ pub enum Input {
     Choices(&'static [&'static str]),
     Selector(&'static [&'static str]),
     Number,
+    Text,
     Device(super::devices::Kind),
     NativeMode,
     ProfileList,
@@ -305,6 +307,47 @@ pub const PAGES: [&[Field]; 8] = [
             "NVIDIA RTX Remix download · 531 MiB",
             Input::SetupNeural,
         ),
+        slider!(
+            "Smart upscale strength",
+            "Adapts to soft edges. Zero disables it.",
+            smart_strength,
+            0,
+            100
+        ),
+        dropdown(
+            choices!("Color look", "SDR color grade saved with the game profile.", color_look, ["Original" => Look::Original, "Warm film" => Look::Warm, "Cool night" => Look::Cool, "Custom .cube" => Look::Cube]),
+        ),
+        Field {
+            label: "Custom LUT file",
+            hint: "Paste the full path to a 3D .cube file.",
+            input: Input::Text,
+            read: |s| s.cube_path.clone(),
+            write: |s, v| {
+                let path = v.trim().trim_matches('"');
+                if path != s.cube_path && !path.is_empty() {
+                    crate::looks::Lut::load(path)?;
+                }
+                s.cube_path = path.to_owned();
+                Ok(())
+            },
+        },
+        slider!(
+            "Color look strength",
+            "Blend original and graded color.",
+            color_strength,
+            0,
+            100
+        ),
+        toggle!(
+            "Subtitle protection",
+            "Ctrl + Alt + drag to set the text area. F7 pauses protection.",
+            protect_subtitles
+        ),
+        toggle!(
+            "Minimap protection",
+            "Alt + drag a tight box around the visible map to teach its border.",
+            protect_map
+        ),
     ],
     &[
         dropdown(choices!(
@@ -371,6 +414,29 @@ pub const PAGES: [&[Field]; 8] = [
             "Restore the last monitor, size and maximized state on launch.",
             remember_window
         ),
+        slider!(
+            "Night audio",
+            "Lift quiet sounds and tame peaks. Zero disables it.",
+            night_strength,
+            0,
+            100
+        ),
+        choices!("Instant replay", "Clean 360p clips with HDMI audio. F9 opens rewind.", replay_seconds,["Off" => 0, "5 seconds" => 5, "10 seconds" => 10]),
+        Field {
+            label: "Save folder",
+            hint: "Screenshots and clips. Leave blank for Videos / VIce Capture.",
+            input: Input::Text,
+            read: |s| s.media_folder.clone(),
+            write: |s, v| {
+                let folder = v.trim().trim_matches('"');
+                ensure!(
+                    folder.is_empty() || std::path::Path::new(folder).is_absolute(),
+                    "Enter a full folder path"
+                );
+                s.media_folder = folder.to_owned();
+                Ok(())
+            },
+        },
     ],
     &[
         choices!(
@@ -594,6 +660,40 @@ pub const PAGES: [&[Field]; 8] = [
 mod tests {
     use super::*;
     use clap::ValueEnum;
+    #[test]
+    fn game_look_hud_and_audio_survive_profile_recall() -> Result<()> {
+        let mut s = Settings::default();
+        for (page, name, value) in [
+            (1, "Smart upscale strength", "68"),
+            (1, "Color look", "1"),
+            (1, "Color look strength", "35"),
+            (1, "Subtitle protection", "1"),
+            (2, "Night audio", "42"),
+            (2, "Instant replay", "2"),
+        ] {
+            let field = PAGES[page].iter().find(|f| f.label == name).unwrap();
+            (field.write)(&mut s, value)?;
+        }
+        s.profiles[0].effects = crate::profiles::Effects::capture(&s);
+        let mut restored: Settings = serde_json::from_str(&serde_json::to_string(&s)?)?;
+        restored.smart_strength = 0;
+        restored.color_look = Look::Original;
+        restored.protect_subtitles = false;
+        restored.night_strength = 0;
+        crate::profiles::recall(&mut restored, 0);
+        assert_eq!(
+            (
+                restored.smart_strength,
+                restored.color_look,
+                restored.color_strength,
+                restored.protect_subtitles,
+                restored.night_strength,
+                restored.replay_seconds
+            ),
+            (68, Look::Warm, 35, true, 42, 10)
+        );
+        Ok(())
+    }
     #[test]
     fn ninety_fps_survives_settings_and_profile_recall() -> Result<()> {
         let field = &PAGES[0][FG_OUTPUT];

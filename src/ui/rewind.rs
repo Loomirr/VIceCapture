@@ -1,0 +1,377 @@
+use super::*;
+use crate::replay::{Snapshot, output_dir};
+use std::thread::JoinHandle;
+use windows::Win32::UI::Controls::{TBM_SETPOS, TBM_SETRANGE, TRACKBAR_CLASSW};
+use windows::Win32::UI::WindowsAndMessaging::{WM_COMMAND, WM_HSCROLL};
+
+const CLASS: PCWSTR = w!("VIceCapture.Rewind");
+#[derive(Default)]
+pub struct Review {
+    window: Option<HWND>,
+    state: Option<Box<State>>,
+    exports: Vec<JoinHandle<Result<std::path::PathBuf>>>,
+}
+struct State {
+    snapshot: Snapshot,
+    selected: usize,
+    slider: HWND,
+    buttons: [HWND; 3],
+    save: Option<bool>,
+    closed: bool,
+}
+fn title(window: HWND, text: &str) {
+    let txt: Vec<_> = text.encode_utf16().chain([0]).collect();
+    unsafe {
+        let _ = SetWindowTextW(window, PCWSTR(txt.as_ptr()));
+    }
+}
+impl Review {
+    pub fn toggle(&mut self, parent: HWND, snapshot: Result<Snapshot>) -> Result<()> {
+        if self.window.is_some() {
+            self.close();
+            return Ok(());
+        }
+        let snapshot = snapshot?;
+        let selected = snapshot.frames.len() - 1;
+        let mut state = Box::new(State {
+            snapshot,
+            selected,
+            slider: HWND::default(),
+            buttons: [HWND::default(); 3],
+            save: None,
+            closed: false,
+        });
+        unsafe {
+            use windows::Win32::UI::Controls::{
+                ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+            };
+            InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_BAR_CLASSES,
+            })
+            .ok()?;
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(proc),
+                hInstance: instance,
+                lpszClassName: CLASS,
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                CLASS,
+                w!("VIce Capture · Rewind"),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                720,
+                510,
+                Some(parent),
+                None,
+                Some(instance),
+                Some((&mut *state as *mut State).cast()),
+            )?;
+            self.window = Some(hwnd);
+            self.state = Some(state);
+            let s = self.state.as_mut().unwrap();
+            let result = (|| -> Result<()> {
+                let child = |class, txt, id| -> Result<HWND> {
+                    Ok(CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        class,
+                        txt,
+                        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                        0,
+                        0,
+                        1,
+                        1,
+                        Some(hwnd),
+                        Some(HMENU(id as *mut c_void)),
+                        Some(instance),
+                        None,
+                    )?)
+                };
+                s.slider = child(TRACKBAR_CLASSW, w!("Seek"), 100)?;
+                s.buttons = [
+                    child(w!("BUTTON"), w!("Save screenshot"), 101)?,
+                    child(w!("BUTTON"), w!("Save clip"), 102)?,
+                    child(w!("BUTTON"), w!("Back to live"), 103)?,
+                ];
+                SendMessageW(
+                    s.slider,
+                    TBM_SETRANGE,
+                    None,
+                    Some(LPARAM((selected << 16) as isize)),
+                );
+                SendMessageW(
+                    s.slider,
+                    TBM_SETPOS,
+                    Some(WPARAM(1)),
+                    Some(LPARAM(selected as isize)),
+                );
+                layout(hwnd, s);
+                set_time(hwnd, s);
+                if IsWindowVisible(parent).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = SetFocus(Some(s.slider));
+                }
+                Ok(())
+            })();
+            if result.is_err() {
+                self.close();
+            }
+            result
+        }
+    }
+    fn close(&mut self) {
+        if let Some(w) = self.window.take() {
+            unsafe {
+                let _ = DestroyWindow(w);
+            }
+        }
+        self.state = None;
+    }
+    pub fn screenshot(&mut self, frame: crate::capture::Frame, folder: &str) {
+        if self.exports.is_empty() {
+            let folder = folder.to_owned();
+            self.exports.push(std::thread::spawn(move || {
+                let _com = crate::platform::Com::init()?;
+                crate::replay::screenshot(frame, &output_dir(&folder)?)
+            }));
+        }
+    }
+    pub fn saving(&self) -> bool {
+        !self.exports.is_empty()
+    }
+    pub fn tick(&mut self, folder: &str) -> Option<String> {
+        if self.state.as_ref().is_some_and(|s| s.closed) {
+            self.close();
+        }
+        if let Some(s) = &mut self.state
+            && let Some(clip) = s.save.take()
+            && self.exports.is_empty()
+        {
+            let folder = folder.to_owned();
+            let snap = s.snapshot.clone();
+            let index = s.selected;
+            self.exports.push(std::thread::spawn(move || {
+                let _com = crate::platform::Com::init()?;
+                snap.export(&output_dir(&folder)?, index, clip)
+            }));
+            if let Some(w) = self.window {
+                title(w, "VIce Capture · Saving…");
+            }
+        }
+        if self.exports.first().is_some_and(|j| j.is_finished()) {
+            let msg = match self.exports.remove(0).join() {
+                Ok(Ok(path)) => format!("Saved {}", path.display()),
+                Ok(Err(e)) => format!("Save failed · {e}"),
+                Err(_) => "Save worker stopped".into(),
+            };
+            if let Some(w) = self.window {
+                title(w, &msg);
+            }
+            return Some(msg);
+        }
+        None
+    }
+}
+impl Drop for Review {
+    fn drop(&mut self) {
+        self.close();
+        for j in self.exports.drain(..) {
+            let _ = j.join();
+        }
+    }
+}
+fn set_time(w: HWND, s: &State) {
+    let offset = s
+        .snapshot
+        .frames
+        .last()
+        .unwrap()
+        .time
+        .duration_since(s.snapshot.frames[s.selected].time)
+        .as_secs_f32();
+    title(
+        w,
+        &format!("VIce Capture · Rewind · {offset:.2} s before live"),
+    );
+}
+fn bounds(w: HWND) -> (RECT, i32) {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetClientRect(w, &mut r);
+        (r, GetDpiForWindow(w).max(96) as i32)
+    }
+}
+fn layout(w: HWND, s: &State) {
+    let (r, dpi) = bounds(w);
+    let dp = |n| n * dpi / 96;
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+    unsafe {
+        if !s.slider.is_invalid() {
+            let _ = SetWindowPos(
+                s.slider,
+                None,
+                dp(10),
+                r.bottom - dp(84),
+                (r.right - dp(20)).max(1),
+                dp(32),
+                flags,
+            );
+        }
+        for (i, b) in s.buttons.iter().enumerate() {
+            if !b.is_invalid() {
+                let unit = (r.right - dp(24)) / 3;
+                let _ = SetWindowPos(
+                    *b,
+                    None,
+                    dp(8) + unit * i as i32,
+                    r.bottom - dp(44),
+                    (unit - dp(5)).max(1),
+                    dp(32),
+                    flags,
+                );
+            }
+        }
+    }
+}
+unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        if msg == WM_NCCREATE {
+            let cs = &*(lp.0 as *const CREATESTRUCTW);
+            SetWindowLongPtrW(w, GWLP_USERDATA, cs.lpCreateParams as isize);
+        }
+        let data = GetWindowLongPtrW(w, GWLP_USERDATA) as *mut State;
+        if !data.is_null() {
+            match msg {
+                WM_NCDESTROY => {
+                    SetWindowLongPtrW(w, GWLP_USERDATA, 0);
+                }
+                WM_CLOSE => {
+                    (*data).closed = true;
+                    return LRESULT(0);
+                }
+                WM_SIZE => {
+                    layout(w, &*data);
+                    let _ = InvalidateRect(Some(w), None, false);
+                }
+                WM_ERASEBKGND => return LRESULT(1),
+                WM_COMMAND => {
+                    match wp.0 & 0xffff {
+                        101 => (*data).save = Some(false),
+                        102 => (*data).save = Some(true),
+                        103 => (*data).closed = true,
+                        _ => {}
+                    }
+                    return LRESULT(0);
+                }
+                WM_HSCROLL => {
+                    let s = &mut *data;
+                    s.selected = (SendMessageW(s.slider, WM_USER, None, None).0 as usize)
+                        .min(s.snapshot.frames.len() - 1);
+                    set_time(w, s);
+                    let _ = InvalidateRect(Some(w), None, false);
+                    return LRESULT(0);
+                }
+                WM_PAINT => {
+                    let s = &*data;
+                    let f = &s.snapshot.frames[s.selected];
+                    let (r, dpi) = bounds(w);
+                    let mut paint = PAINTSTRUCT::default();
+                    let dc = BeginPaint(w, &mut paint);
+                    let brush = CreateSolidBrush(BLACK);
+                    FillRect(dc, &r, brush);
+                    let _ = DeleteObject(brush.into());
+                    let h = (r.bottom - 90 * dpi / 96).max(1);
+                    let scale = (r.right as f32 / f.w as f32).min(h as f32 / f.h as f32);
+                    let dw = (f.w as f32 * scale) as i32;
+                    let dh = (f.h as f32 * scale) as i32;
+                    let info = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER {
+                            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: f.w as i32,
+                            biHeight: f.h as i32,
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: BI_RGB.0,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    StretchDIBits(
+                        dc,
+                        (r.right - dw) / 2,
+                        (h - dh) / 2,
+                        dw,
+                        dh,
+                        0,
+                        0,
+                        f.w as i32,
+                        f.h as i32,
+                        Some(f.pixels.as_ptr().cast()),
+                        &info,
+                        DIB_RGB_COLORS,
+                        SRCCOPY,
+                    );
+                    let _ = EndPaint(w, &paint);
+                    return LRESULT(0);
+                }
+                _ => {}
+            }
+        }
+        DefWindowProcW(w, msg, wp, lp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        capture::{Frame, Mode},
+        config::Settings,
+        replay::Replay,
+    };
+    #[test]
+    fn hidden_rewind_scrubs_and_returns_to_live() -> Result<()> {
+        let s = Settings {
+            width: 640,
+            height: 360,
+            ..Default::default()
+        };
+        let ui = Ui::background_test(&s, Some((640, 360)))?;
+        let mode = Mode::pattern(&s);
+        let mut ring = Replay::default();
+        ring.reset(5);
+        let start = Instant::now();
+        for i in 0..4 {
+            let mut f = Frame::from_pattern(mode, [0, 0, i as u8, 255].repeat(640 * 360), i);
+            f.received = start + Duration::from_millis(80 * i);
+            ring.record(&f)?;
+        }
+        let mut review = Review::default();
+        review.toggle(ui.window, ring.snapshot())?;
+        let hwnd = review.window.unwrap();
+        let slider = review.state.as_ref().unwrap().slider;
+        unsafe {
+            assert!(!IsWindowVisible(hwnd).as_bool());
+            SendMessageW(slider, TBM_SETPOS, Some(WPARAM(1)), Some(LPARAM(1)));
+            SendMessageW(hwnd, WM_HSCROLL, None, Some(LPARAM(slider.0 as isize)));
+        }
+        assert_eq!(review.state.as_ref().unwrap().selected, 1);
+        let mut later = Frame::from_pattern(mode, vec![0; 640 * 360 * 4], 5);
+        later.received = start + Duration::from_secs(1);
+        ring.record(&later)?;
+        assert_eq!(review.state.as_ref().unwrap().snapshot.frames.len(), 4);
+        unsafe {
+            SendMessageW(hwnd, WM_COMMAND, Some(WPARAM(103)), None);
+        }
+        review.tick("");
+        assert!(review.window.is_none());
+        assert_eq!(ring.snapshot()?.frames.len(), 5);
+        Ok(())
+    }
+}

@@ -226,6 +226,17 @@ pub enum BarPosition {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
+    pub smart_strength: u32,
+    pub color_look: crate::looks::Look,
+    pub color_strength: u32,
+    pub cube_path: String,
+    pub protect_subtitles: bool,
+    pub protect_map: bool,
+    pub subtitle_region: [f32; 4],
+    pub map_sample: Option<crate::looks::MapSample>,
+    pub night_strength: u32,
+    pub replay_seconds: u32,
+    pub media_folder: String,
     #[serde(default = "crate::profiles::defaults")]
     pub profiles: Vec<crate::profiles::Profile>,
     pub preferred_profile: Option<usize>,
@@ -307,6 +318,9 @@ pub const fn default_neural_height() -> u32 {
     720
 }
 
+pub const fn default_color_strength() -> u32 {
+    75
+}
 pub const fn default_nis_sharpness() -> u32 {
     50
 }
@@ -319,6 +333,17 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             profiles: crate::profiles::defaults(),
+            smart_strength: 0,
+            color_look: Default::default(),
+            color_strength: default_color_strength(),
+            cube_path: String::new(),
+            subtitle_region: crate::looks::default_subtitle_region(),
+            protect_subtitles: false,
+            protect_map: false,
+            map_sample: None,
+            night_strength: 0,
+            replay_seconds: 0,
+            media_folder: String::new(),
             preferred_profile: None,
             profile_scope: crate::profiles::Scope::Effects,
             render_adapter: None,
@@ -427,6 +452,9 @@ pub struct Args {
     /// Interrupt the virtual card after two seconds to test automatic reconnection.
     #[arg(long, requires = "test_pattern", conflicts_with_all = ["test_pattern_repeat", "test_pattern_cadence"])]
     pub test_pattern_dropout: bool,
+    /// Moving gameplay, a framed minimap, outlined text and periodic menu cuts.
+    #[arg(long, requires = "test_pattern", conflicts_with_all=["test_pattern_cadence","test_pattern_dropout"])]
+    pub test_pattern_hud: bool,
     /// Check the selected mode. Add --seconds to validate live samples without creating a window.
     #[arg(long)]
     pub probe: bool,
@@ -569,7 +597,9 @@ fn parse_test_output(text: &str) -> Result<(u32, u32)> {
 impl Args {
     pub fn pattern(&self) -> Option<crate::capture::Pattern> {
         self.test_pattern.then(|| {
-            if self.test_pattern_dropout {
+            if self.test_pattern_hud {
+                crate::capture::Pattern::Hud(self.test_pattern_repeat.unwrap_or(2))
+            } else if self.test_pattern_dropout {
                 crate::capture::Pattern::Dropout
             } else if self.test_pattern_cadence {
                 crate::capture::Pattern::VariableCadence
@@ -771,6 +801,13 @@ impl Args {
                 .iter()
                 .all(|v| (0.0..=1.0).contains(v)),
             "HUD coordinates must be between 0 and 1"
+        );
+        ensure!(
+            settings.smart_strength <= 100
+                && settings.color_strength <= 100
+                && settings.night_strength <= 100
+                && matches!(settings.replay_seconds, 0 | 5 | 10),
+            "Invalid picture, audio or replay setting"
         );
         crate::profiles::validate(&settings.profiles)?;
         Ok(())
