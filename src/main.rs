@@ -13,6 +13,7 @@ mod pacing;
 mod platform;
 mod profiles;
 mod replay;
+mod shortcut;
 mod sound;
 mod telemetry;
 mod timing;
@@ -1618,6 +1619,9 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
         ui.video_window,
         settings.render_adapter.as_deref(),
     )?);
+    if std::env::args_os().len() == 1 {
+        shortcut::on_first_launch();
+    }
     if playback.video.vendor == 0x10de
         && nvidia_discovery::needs_scan(
             &std::env::current_exe()?,

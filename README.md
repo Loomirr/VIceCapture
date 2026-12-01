@@ -7,7 +7,7 @@ VIce Capture is a low-latency Windows app written in Rust for playing console ga
 ## Start playing
 
 1. Download the Windows x64 ZIP and extract the whole folder. [GitHub releases](https://github.com/Loomirr/VIceCapture/releases/latest)
-2. Open **VIce Capture.exe**. Press **F10 → Capture**, choose your card and audio devices, then save your settings.
+2. Open **VIce Capture.exe**. The first launch adds a **VIce Capture** shortcut to your desktop. Extract future updates into the same folder to keep using that shortcut. Press **F10 → Capture**, choose your card and audio devices, then save your settings.
 3. Press **F11** for fullscreen. Hold **C** to compare the original picture with your effects.
 
 ## Picture and motion

@@ -5,6 +5,8 @@ Keep the runtime folder beside the EXE. Windows 10 or 11, a current graphics
 driver and a Windows-compatible USB capture device are required for live play.
 
 First launch
+  Opening the EXE adds a VIce Capture shortcut to your Windows desktop once.
+  Extract future updates to the same folder to keep the shortcut working.
   1. Connect your console to the card's HDMI IN and the card to a USB 3 port.
   2. Press F10 and open Capture. The app starts with an HD60 X at 1080p60.
      For another card, select its video input and apply. Then pick a USB
