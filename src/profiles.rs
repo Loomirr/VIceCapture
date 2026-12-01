@@ -68,12 +68,18 @@ pub struct Effects {
     scale: Scale,
     #[serde(default = "crate::config::default_fsr_sharpness")]
     fsr_sharpness: u32,
+    #[serde(default = "default_sharp_filter")]
+    sharp_strength: u32,
     #[serde(default = "crate::config::default_nis_sharpness")]
     nis_sharpness: u32,
     #[serde(default = "crate::config::default_fsr_sharpness")]
     fsr31_sharpness: u32,
     vsync: bool,
 }
+fn default_sharp_filter() -> u32 {
+    42
+}
+
 fn default_rate_priority() -> bool {
     true
 }
@@ -124,6 +130,7 @@ impl Effects {
             rtx_height: settings.rtx_height,
             scale: settings.scale,
             fsr_sharpness: settings.fsr_sharpness,
+            sharp_strength: settings.sharp_strength,
             nis_sharpness: settings.nis_sharpness,
             fsr31_sharpness: settings.fsr31_sharpness,
             vsync: settings.vsync,
@@ -164,6 +171,7 @@ impl Effects {
         settings.rtx_height = self.rtx_height;
         settings.scale = self.scale;
         settings.fsr_sharpness = self.fsr_sharpness;
+        settings.sharp_strength = self.sharp_strength;
         settings.nis_sharpness = self.nis_sharpness;
         settings.fsr31_sharpness = self.fsr31_sharpness;
         settings.vsync = self.vsync;
@@ -180,6 +188,7 @@ impl Effects {
             && (25..=100).contains(&self.fg_budget_percent)
             && (0.0..=8.0).contains(&self.duplicate_threshold)
             && self.fsr_sharpness <= 100
+            && self.sharp_strength <= 100
             && self.nis_sharpness <= 100
             && self.fsr31_sharpness <= 100
             && self.neural_strength <= 100
@@ -279,6 +288,15 @@ impl Inputs {
     }
 }
 impl Profile {
+    pub fn scope(&self) -> Scope {
+        if self.auto_on_input {
+            Scope::Auto
+        } else if self.inputs.is_some() {
+            Scope::Full
+        } else {
+            Scope::Effects
+        }
+    }
     pub fn matches_inputs(&self, s: &Settings) -> bool {
         self.inputs
             .as_ref()
@@ -330,6 +348,7 @@ pub fn defaults() -> Vec<Profile> {
         rtx_height: 1440,
         scale: Scale::Linear,
         fsr_sharpness: crate::config::default_fsr_sharpness(),
+        sharp_strength: default_sharp_filter(),
         nis_sharpness: crate::config::default_nis_sharpness(),
         fsr31_sharpness: crate::config::default_fsr_sharpness(),
         vsync: true,
@@ -374,6 +393,15 @@ pub fn validate(profiles: &[Profile]) -> Result<()> {
     }
     Ok(())
 }
+pub fn update_loaded(s: &mut Settings) {
+    if let Some(i) = s.preferred_profile.filter(|&i| i < s.profiles.len()) {
+        let effects = Effects::capture(s);
+        let inputs = s.profiles[i].inputs.is_some().then(|| Inputs::capture(s));
+        s.profiles[i].effects = effects;
+        s.profiles[i].inputs = inputs;
+    }
+}
+
 pub fn recall(settings: &mut Settings, index: usize) -> bool {
     let Some(profile) = settings.profiles.get(index) else {
         return false;

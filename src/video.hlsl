@@ -90,7 +90,7 @@ float4 display(Vertex vertex) : SV_Target {
             + image0.SampleLevel(smoothSampler, vertex.uv - float2(texel.x, 0), 0).rgb
             + image0.SampleLevel(smoothSampler, vertex.uv + float2(0, texel.y), 0).rgb
             + image0.SampleLevel(smoothSampler, vertex.uv - float2(0, texel.y), 0).rgb;
-        center = saturate(center + (center - neighbors * 0.25) * 0.42);
+        center = saturate(center + (center - neighbors * 0.25) * (inputFormat / 100.0));
     }
     return float4(center, 1);
 }

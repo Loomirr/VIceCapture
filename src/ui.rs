@@ -67,6 +67,8 @@ pub enum Command {
     Escape,
     FrameGen,
     Rtx,
+    Neural,
+    Adjust(Quick),
     EditConfig,
     Mute,
     Volume(u32),
@@ -88,6 +90,33 @@ pub enum Command {
     LearnMap([i32; 4], [i32; 2], bool),
 }
 
+const BAR_WIDTH: i32 = 806;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quick {
+    Volume,
+    Rtx,
+    Neural,
+    Filter,
+    FrameGen,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EffectState {
+    Off,
+    On,
+    Selected(&'static str),
+}
+
+impl EffectState {
+    fn initial(selected: bool) -> Self {
+        if selected {
+            Self::Selected("Waiting")
+        } else {
+            Self::Off
+        }
+    }
+}
+
 const HUD_WIDTH: i32 = 320;
 const HUD_HEADER: i32 = 70;
 
@@ -106,11 +135,11 @@ pub struct View {
     pub framegen: bool,
     pub target: crate::config::FrameTarget,
     pub fg_multiplier: u32,
-    pub rtx: bool,
-    pub rtx_loading: bool,
+    pub rtx: EffectState,
+    pub neural: EffectState,
     pub comparing: bool,
     pub compare_side: crate::config::OriginalSide,
-    pub profile: Option<usize>,
+    profile: String,
     pub muted: bool,
     pub volume: u32,
     pub scale: Scale,
@@ -118,6 +147,15 @@ pub struct View {
 }
 
 impl View {
+    fn profile_name(s: &Settings) -> &str {
+        s.preferred_profile
+            .or_else(|| crate::profiles::active(s))
+            .and_then(|i| s.profiles.get(i))
+            .map_or("Profiles", |p| p.name.as_str())
+    }
+    pub fn set_profile(&mut self, s: &Settings) {
+        self.profile = Self::profile_name(s).to_string();
+    }
     fn hud_height(&self) -> i32 {
         if self.compact_hud && !self.hud_peek {
             return 34;
@@ -150,11 +188,11 @@ impl View {
             } else {
                 settings.fg_multiplier
             },
-            rtx: false,
-            rtx_loading: false,
+            rtx: EffectState::initial(settings.rtx),
+            neural: EffectState::initial(settings.neural),
             comparing: false,
             compare_side: settings.compare_side,
-            profile: crate::profiles::active(settings),
+            profile: Self::profile_name(settings).to_owned(),
             muted: false,
             volume: settings.volume,
             scale: settings.scale,
@@ -716,7 +754,7 @@ impl Ui {
             let _ = ClientToScreen(self.window, &mut origin);
             let dpi = GetDpiForWindow(self.window).max(96) as i32;
             let margin = 18 * dpi / 96;
-            let width = (730 * dpi / 96).min(bounds.right - margin * 2);
+            let width = (BAR_WIDTH * dpi / 96).min(bounds.right - margin * 2);
             let height = 58 * dpi / 96;
             let fullscreen = self.placement.is_some();
             let docked = settings.hud_docked && settings.stats && !fullscreen;
@@ -785,14 +823,16 @@ impl Ui {
             }
             if let Some(panel) = &mut self.panel {
                 panel.poll_devices();
-                let w = (720 * dpi / 96).min((video_bounds.right - video_bounds.left).max(1));
+                let (panel_width, panel_height) = panel.ideal_size();
+                let w =
+                    (panel_width * dpi / 96).min((video_bounds.right - video_bounds.left).max(1));
                 // A short preview can share the footer's space while Settings is open.
                 let panel_bottom = if video_bounds.bottom - video_bounds.top < 360 * dpi / 96 {
                     bounds.bottom - margin
                 } else {
                     video_bounds.bottom
                 };
-                let h = (630 * dpi / 96).min((panel_bottom - video_bounds.top).max(1));
+                let h = (panel_height * dpi / 96).min((panel_bottom - video_bounds.top).max(1));
                 let (left, top) = match self.shared.panel_position.get() {
                     Some([x, y]) => (
                         (f64::from((bounds.right - w).max(0)) * x.clamp(0.0, 1.0)).round() as i32,
@@ -959,6 +999,15 @@ impl Ui {
         Ok(())
     }
 
+    pub fn adjust(&mut self, kind: Quick, settings: &Settings) -> Result<()> {
+        if self.panel.is_none() {
+            self.panel = Some(panel::Panel::new(self.window, &self.shared, settings)?);
+        }
+        self.panel.as_mut().unwrap().select_quick(kind)?;
+        self.update_popups(settings, false)?;
+        self.reveal();
+        Ok(())
+    }
     pub fn toggle_settings(&mut self, settings: &Settings) -> Result<()> {
         if self.panel.take().is_none() {
             self.panel = Some(panel::Panel::new(self.window, &self.shared, settings)?);
@@ -1360,13 +1409,13 @@ fn edit_volume(bar: HWND, shared: &Shared) -> Result<()> {
         let mut r = RECT::default();
         GetClientRect(bar, &mut r)?;
         // Widen the editor over the end of the track while typing.
-        let x = 262 * r.right / 730;
+        let x = 262 * r.right / BAR_WIDTH;
         SetWindowPos(
             edit,
             Some(HWND_TOP),
             x,
             15 * r.bottom / 58,
-            304 * r.right / 730 - x,
+            304 * r.right / BAR_WIDTH - x,
             28 * r.bottom / 58,
             SWP_SHOWWINDOW | SWP_NOACTIVATE,
         )?;
@@ -1428,10 +1477,26 @@ unsafe extern "system" fn toolbar_proc(
                     paint_window(window, |canvas| draw_toolbar(canvas, &shared.view.borrow()));
                     return LRESULT(0);
                 }
+                WM_RBUTTONUP => {
+                    let mut rect = RECT::default();
+                    let _ = GetClientRect(window, &mut rect);
+                    let x = (lparam.0 as i16) as i32 * BAR_WIDTH / rect.right.max(1);
+                    if let Some(kind) = match x {
+                        148..=304 => Some(Quick::Volume),
+                        308..=363 => Some(Quick::Rtx),
+                        368..=439 => Some(Quick::Neural),
+                        444..=512 => Some(Quick::FrameGen),
+                        516..=591 => Some(Quick::Filter),
+                        _ => None,
+                    } {
+                        shared.commands.borrow_mut().push(Command::Adjust(kind));
+                    }
+                    return LRESULT(0);
+                }
                 WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE => {
                     let mut rect = RECT::default();
                     let _ = GetClientRect(window, &mut rect);
-                    let x = ((lparam.0 & 0xffff) as i16) as i32 * 730 / rect.right.max(1);
+                    let x = ((lparam.0 & 0xffff) as i16) as i32 * BAR_WIDTH / rect.right.max(1);
                     let drag = shared.dragging.get();
                     if message == WM_LBUTTONDOWN && shared.volume_edit.get().is_some() {
                         finish_volume(shared, true);
@@ -1453,11 +1518,12 @@ unsafe extern "system" fn toolbar_proc(
                                 None
                             }
                             308..=363 => Some(Command::Rtx),
-                            368..=436 => Some(Command::FrameGen),
-                            440..=515 => Some(Command::Scale),
-                            519..=566 => Some(Command::Fullscreen),
-                            570..=642 => Some(Command::Settings),
-                            646..=718 => Some(Command::Profiles),
+                            368..=439 => Some(Command::Neural),
+                            444..=512 => Some(Command::FrameGen),
+                            516..=591 => Some(Command::Scale),
+                            595..=642 => Some(Command::Fullscreen),
+                            646..=718 => Some(Command::Settings),
+                            722..=794 => Some(Command::Profiles),
                             _ => None,
                         }
                     } else {
@@ -1499,7 +1565,7 @@ unsafe fn paint_window(window: HWND, paint: impl FnOnce(&Canvas)) {
             surface: buffer,
             width: rect.right,
             height: rect.bottom,
-            base_width: 730,
+            base_width: BAR_WIDTH,
             base_height: 58,
         };
         paint(&canvas);
@@ -1578,10 +1644,10 @@ impl Canvas {
 }
 
 fn draw_toolbar(canvas: &Canvas, view: &View) {
-    chrome::fill(canvas.surface, canvas.rect(0, 0, 730, 58), STROKE);
+    chrome::fill(canvas.surface, canvas.rect(0, 0, BAR_WIDTH, 58), STROKE);
     chrome::fill(
         canvas.surface,
-        chrome::inset(canvas.rect(0, 0, 730, 58), 1),
+        chrome::inset(canvas.rect(0, 0, BAR_WIDTH, 58), 1),
         BLACK,
     );
     let signal = if view.warning { PINK } else { BLUE };
@@ -1616,9 +1682,7 @@ fn draw_toolbar(canvas: &Canvas, view: &View) {
         || format!("{}× FG", view.fg_multiplier),
         |fps| format!("{fps} FPS"),
     );
-    let profile = view
-        .profile
-        .map_or_else(|| "Profiles".into(), |i| format!("Profile {}", i + 1));
+
     let buttons = [
         (
             148,
@@ -1627,17 +1691,12 @@ fn draw_toolbar(canvas: &Canvas, view: &View) {
             view.muted,
             true,
         ),
+        (308, 363, "RTX", view.rtx != EffectState::Off, true),
+        (368, 439, "DLSS 5", view.neural != EffectState::Off, true),
+        (444, 512, &framegen, view.framegen, true),
         (
-            308,
-            363,
-            if view.rtx_loading { "RTX …" } else { "RTX" },
-            view.rtx,
-            true,
-        ),
-        (368, 436, &framegen, view.framegen, true),
-        (
-            440,
-            515,
+            516,
+            591,
             if view.xess_presentation {
                 "XeSS"
             } else {
@@ -1647,14 +1706,14 @@ fn draw_toolbar(canvas: &Canvas, view: &View) {
             true,
         ),
         (
-            519,
-            566,
+            595,
+            642,
             if view.fullscreen { "Exit" } else { "Full" },
             false,
             true,
         ),
-        (570, 642, "Settings", false, false),
-        (646, 718, profile.as_str(), false, false),
+        (646, 718, "Settings", false, false),
+        (722, 794, view.profile.as_str(), false, false),
     ];
     for (left, right, label, active, accent) in buttons {
         let rect = canvas.rect(left, 12, right, 46);
@@ -1664,6 +1723,30 @@ fn draw_toolbar(canvas: &Canvas, view: &View) {
             if active { PINK } else { BUTTON },
             if active { PINK } else { STROKE },
         );
+        let state = match left {
+            308 => view.rtx,
+            368 => view.neural,
+            _ => EffectState::Off,
+        };
+        if let EffectState::Selected(reason) = state {
+            canvas.text(
+                canvas.rect(left, 12, right, 31),
+                label,
+                BLACK,
+                12,
+                650,
+                true,
+            );
+            canvas.text(
+                canvas.rect(left, 29, right, 45),
+                reason,
+                BLACK,
+                10,
+                500,
+                true,
+            );
+            continue;
+        }
         canvas.text(
             rect,
             label,

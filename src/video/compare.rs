@@ -802,6 +802,15 @@ mod tests {
             let mode = Pattern::Hdr(2).mode(&s);
             let mut p = Playback::new(video);
             p.set_mode(mode, &s)?;
+            let selected = Settings {
+                rtx: true,
+                neural: true,
+                ..s.clone()
+            };
+            let mut view = crate::ui::View::new(&selected);
+            p.toolbar_effects(&mut view, &selected);
+            assert!(view.rtx == crate::ui::EffectState::Selected("SDR only"));
+            assert!(view.neural == crate::ui::EffectState::Selected("SDR only"));
             let before = s.clone();
             s.framegen = true;
             p.effects_changed(&before, &s);

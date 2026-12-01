@@ -13,7 +13,11 @@ First launch
      pointer to the bottom edge for controls. Press O for input and output FPS.
 
 Picture and motion
-  Picture > Upscaling filter offers FSR 1, NVIDIA Image Scaling and experimental
+  Click RTX or DLSS 5 to toggle the effect. Right-click to adjust strength.
+  Pink means selected. SDR only means native HDR has paused the effect.
+  Press P to create or load a profile. Your last saved or loaded profile opens
+  next time. Manage lets you rename and reorder profiles.
+  Picture > Scaling & HDR > Upscaling filter offers FSR 1, NVIDIA Image Scaling and experimental
   AMD FSR 3.1.6. Each has a sharpness slider and a number box. Hold C for a
   split comparison. HDMI motion and depth guidance are approximations.
   In Frame gen, Auto can use the built-in GPU optical-flow engine. AMD FSR
@@ -27,19 +31,19 @@ Picture and motion
   The AMD and Intel frame generation integrations support up to 2x.
 
 Gameplay tools
-  F10 > Picture has Smart upscale strength and SDR color looks. Set the
+  F10 > Picture > Finishing has Smart upscale strength and SDR color looks. Set the
   upscaling filter to Linear for adaptive edge scaling when enlarging a frame.
-  Picture > Sky and fog debanding smooths shallow steps in gradients. Drag
+  Picture > Finishing > Sky and fog debanding smooths shallow steps in gradients. Drag
   its strength slider or type 0-100. Zero turns it off. Enhanced replay
   includes debanding in clips.
-  Picture > Final sharpening adds AMD CAS or luma unsharp to any preview
+  Picture > Finishing > Final sharpening adds AMD CAS or luma unsharp to any preview
   filter. Set the strength, and tune radius and threshold for luma unsharp.
   Warm film, Cool night and custom 3D .cube LUTs have a 0-100% blend.
   Alt-drag tightly around a visible minimap border. Protection switches off
   when the sampled border disappears. In Picture, enable subtitle protection
   for bright outlined captions. Ctrl+Alt-drag sets the subtitle search area.
   F7 pauses or resumes both. Store the regions in each game's profile.
-  F5 saves the next original frame as a full-resolution BMP. Enable Display >
+  F5 saves the next original frame as a full-resolution BMP. Enable Playback > Clips >
   Instant replay, then F4 saves a clip around the press. Choose 0-15 seconds
   before and 0-10 seconds after (defaults 8 and 2). At startup the clip uses
   the history available. F9 opens the last 5 or 10 seconds. Drag the blue
@@ -50,7 +54,7 @@ Gameplay tools
   compare divider stay out of clips. MP4 export uses H.264 and, when HDMI
   audio is available, AAC. At 720p30 allow about 40 MiB of RAM per second of
   moving picture. An open review or export can hold another clip in memory.
-  For longer clips on NVIDIA, choose Display > Instant replay >
+  For longer clips on NVIDIA, choose Playback > Clips > Instant replay >
   1080p60 or 1080p90. Select Enhanced to save generated frames. Set its rewind history (5-120 seconds), time before F4 (0-120)
   and time after F4 (0-60). The encoder runs while you play. F9 uses small
   thumbnails to scrub. Saved videos and stills retain recording resolution.
@@ -59,20 +63,20 @@ Gameplay tools
   four or eight seconds at the recording frame rate. Audio slows and drops
   in pitch with the picture. To stop the export, click Cancel. F4 saves
   at normal speed.
-  Select a mic under Capture > Mic input to record game sound and voice in
+  Select a mic under Capture > Audio > Mic input to record game sound and voice in
   separate AAC tracks. Adjust the two recording levels independently. The mic
   is off by default and is only opened when replay is enabled.
-  Display > Save folder changes where screenshots and clips are saved.
+  Playback > Clips > More options > Save folder changes where screenshots and clips are saved.
   The default is your Windows Videos folder under VIce Capture.
-  Display > Night audio controls quiet-sound gain and peak compression.
+  Playback > Sound > Night audio controls quiet-sound gain and peak compression.
   Zero disables it. Clips retain the original game mix and ignore local mute.
 
 Picture settings
-  Choose Picture > Upscaling filter. FSR and NIS each remember their sharpness.
-  Advanced reveals additional settings for the options you have selected.
+  Choose Picture > Scaling & HDR > Upscaling filter. FSR and NIS each remember their sharpness.
+  More options shows additional settings for the selected section.
 
 HDR preview
-  Enable Windows HDR on the monitor showing VIce. Picture > HDR preview >
+  Enable Windows HDR on the monitor showing VIce. Picture > Scaling & HDR > HDR preview >
   Native HDR displays the original 10-bit frames. On an HD60 X choose USB
   capture 1080p60 P010. A 1440p monitor can display the upscaled result.
   VIce checks the HD60 X HDMI signal and temporarily disables the card's SDR
@@ -90,14 +94,14 @@ Optional NVIDIA features
   For 3x, pick Frame gen > NVIDIA VFG > Fixed > 3x. DLSS FG supports 2x
   in this app. If files are missing, extract the entire release ZIP again.
 
-  For experimental DLSS 5 enhancement, go to F10 > Picture > Set up DLSS 5.
+  For experimental DLSS 5 enhancement, go to F10 > Picture > DLSS 5 > Set up DLSS 5.
   Setup downloads the x64 RTX Remix 1.6.1 archive from NVIDIA (531 MiB),
   verifies the archive and model, and saves the model for your Windows
   account. Allow about 800 MiB of free space during setup. When the scan
-  lists DLSS 5, select On and Apply & save. Future launches reuse the model.
+  lists DLSS 5, select On and save your settings. Future launches reuse the model.
   https://github.com/NVIDIAGameWorks/rtx-remix/releases/tag/remix-1.6.1
   For offline setup, place the original nvngx_dlssnr.dll from that x64 ZIP
-  in runtime\neural-rendering beside the EXE and choose Picture > Scan again.
+  in runtime\neural-rendering beside the EXE and choose Picture > DLSS 5 > More options > Scan again.
 
   NVIDIA supplies the Video Effects libraries under the agreements included
   in licenses/NVIDIA-VFX. NVIDIA's DLSS and NGX SDK portions are supplied
@@ -107,7 +111,7 @@ Optional NVIDIA features
   NVIDIA RTX is a trademark of NVIDIA Corporation.
 
 Settings and support
-  Apply & save stores the settings and profiles on your PC under
+  Save settings or Save to profile stores your choices under
   %LOCALAPPDATA%\ViceCapture\settings.json. F10 opens Settings even without
   a signal. Supported capture modes depend on the card and its USB connection.
   For a moving demo without a card, run this in PowerShell in the extracted folder:

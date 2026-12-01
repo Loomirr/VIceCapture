@@ -7,27 +7,27 @@ VIce Capture is a low-latency Windows app written in Rust for playing console ga
 ## Start playing
 
 1. Download the Windows x64 ZIP and extract the whole folder. [GitHub releases](https://github.com/Loomirr/VIceCapture/releases/latest)
-2. Open **VIce Capture.exe**. Press **F10 → Capture**, choose your card and audio devices, then select **Apply & save**.
+2. Open **VIce Capture.exe**. Press **F10 → Capture**, choose your card and audio devices, then save your settings.
 3. Press **F11** for fullscreen. Hold **C** to compare the original picture with your effects.
 
 ## Picture and motion
 
 - **Frame generation.** Pick a fixed multiplier or an output target in **Settings → Frame gen**. For a 30 FPS game on an RTX card, try **NVIDIA VFG → Fixed → 3×** for around 90 FPS. Starting with v0.1.2, **Target 90** adjusts as the game’s frame rate changes. The experimental DLSS, FSR and XeSS frame generators support 2×.
-- **Upscaling.** Press **R** to toggle RTX Video Super Resolution. Adjust its strength in **Picture**, or select NVIDIA Image Scaling or AMD FSR under **Picture → Upscaling filter**. **Picture → Advanced → Compare latency** measures how much time RTX adds on your setup.
-- **Profiles.** Press **P** to save your settings and **1–9** to recall them. In v0.1.2 you can save the card mode and audio devices too, so one key can switch between a 1440p60 setup and a 4K30 setup.
+- **Picture controls.** Click **RTX** or **DLSS 5** to toggle the effect. A pink button means it’s selected. During native HDR, both show **SDR only**. Right-click either button to change its strength, or right-click the filter for sharpening. Each slider also accepts a typed value. Find upscalers under **Picture → Scaling & HDR** and the latency test under **Picture → RTX → More options**.
+- **Profiles.** Press **P**, name your setup and click **Create**. Select a profile and click **Load**, or press **1–9** during play. VIce opens with the last profile you loaded or saved. **Save to profile** keeps your edits in the loaded profile. **Manage** has renaming, ordering and options for remembering capture and audio devices.
 
 ## During play
 
-- **Protect the game HUD.** Alt-drag around a visible minimap to learn its border. Under **Picture**, enable subtitle protection for outlined white captions. Ctrl+Alt-drag sets their search area. F7 pauses or resumes both protections.
-- **Tune the picture per game.** Smart upscale strength adapts to soft edges. With **Picture → Upscaling filter → Linear**, it also reconstructs diagonal edges when enlarging the image. Pick a warm or cool look, or load a 3D `.cube` LUT and adjust its strength. Save the combination to a profile.
-- **Grab a moment.** F5 saves a clean, capture-resolution screenshot. Enable **Display → Instant replay** and press **F4** to save the last 8 seconds plus the next 2. Both times are adjustable. **F9** opens the last 5 or 10 seconds so you can drag the blue and pink trim handles, play the selection, and save it with game audio. Choose **360p15** or **720p30**, and **Clean capture** or **Enhanced**. For longer clips, choose **Display → Instant replay → 1080p60 or 1080p90**. Choose **Enhanced** to record generated frames. Set up to 120 seconds of rewind, 120 seconds before F4, and 60 seconds after. NVENC stores independently trimmable H.264 frames and exports them directly to MP4. Clips go to **Videos → VIce Capture**.
+- **Protect the game HUD.** Alt-drag around a visible minimap to learn its border. Under **Picture → Finishing**, enable subtitle protection for outlined white captions. Ctrl+Alt-drag sets their search area. F7 pauses or resumes both protections.
+- **Tune the picture per game.** Smart upscale strength adapts to soft edges. With **Picture → Scaling & HDR → Upscaling filter → Linear**, it also reconstructs diagonal edges when enlarging the image. Pick a warm or cool look, or load a 3D `.cube` LUT and adjust its strength. Save the combination to a profile.
+- **Grab a moment.** F5 saves a clean, capture-resolution screenshot. Enable **Playback → Clips → Instant replay** and press **F4** to save the last 8 seconds plus the next 2. Both times are adjustable. **F9** opens the last 5 or 10 seconds so you can drag the blue and pink trim handles, play the selection, and save it with game audio. Choose **360p15** or **720p30**, and **Clean capture** or **Enhanced**. For longer clips, choose **Playback → Clips → Instant replay → 1080p60 or 1080p90**. Choose **Enhanced** to record generated frames. Set up to 120 seconds of rewind, 120 seconds before F4, and 60 seconds after. NVENC stores independently trimmable H.264 frames and exports them directly to MP4. Clips go to **Videos → VIce Capture**.
 - **Slow a clip down.** In **F9**, trim the moment, choose **Export ½×** or **Export ¼×**, then **Save clip**. NvOFFRUC fills in the motion at the recording’s frame rate. A two-second selection becomes four or eight seconds, with the game audio slowed to match. For a normal-speed highlight, press **F4**.
 - **Record your mic separately.** In **F10 → Capture**, select the card for game audio and your PC microphone under **Mic input**. Clips store separate Game and Microphone AAC tracks. Adjust either recording level independently of your speaker volume. The mic starts off and is never played through your speakers.
-- **Play late.** **Display → Night audio** lifts quiet sounds and softens peaks while keeping the original audio in saved clips.
+- **Play late.** **Playback → Sound → Night audio** lifts quiet sounds and softens peaks while keeping the original audio in saved clips.
 
 **Sky and fog debanding** in **Picture** softens visible bands in smooth gradients. Drag the strength slider or enter 0–100. Zero turns it off. Choose **Enhanced** replay to include the effect in clips.
 
-**Picture → Upscaling filter** shows one sharpness slider for the selected FSR or NIS model and remembers each model’s value. **Advanced** reveals tuning controls on the current tab.
+**Picture → Scaling & HDR → Upscaling filter** shows one sharpness slider for the selected FSR or NIS model and remembers each model’s value. **More options** shows additional controls for the selected section.
 
 **Final sharpening** in **Picture** works alongside NIS, FSR and RTX. AMD CAS adjusts sharpening to local contrast. Luma unsharp lets you adjust strength, radius and the minimum brightness difference to sharpen.
 
@@ -35,9 +35,9 @@ Run **Set up NvOFFRUC.ps1** from the portable folder once to enable slow-motion 
 
 ## HDR on Windows
 
-Enable Windows HDR for the monitor showing VIce. Under **F10 → Picture → HDR preview**, choose **Native HDR** for a PS5 HDR signal, or **RTX Video HDR** to convert SDR on an NVIDIA GPU. The Picture status shows whether HDR output is active. Native HDR keeps captured frames in 10-bit and supports NVIDIA VFG, GPU optical flow and NvOFFRUC. Interpolated frames use an 8-bit PQ working surface. DLSS 5 picture enhancement, RTX Video Super Resolution and the experimental game-engine frame generators use SDR. Replay files and screenshots use SDR.
+Enable Windows HDR for the monitor showing VIce. Under **F10 → Picture → Scaling & HDR → HDR preview**, choose **Native HDR** for a PS5 HDR signal, or **RTX Video HDR** to convert SDR on an NVIDIA GPU. The Picture status shows whether HDR output is active. Native HDR keeps captured frames in 10-bit and supports NVIDIA VFG, GPU optical flow and NvOFFRUC. Interpolated frames use an 8-bit PQ working surface. DLSS 5 picture enhancement, RTX Video Super Resolution and the experimental game-engine frame generators use SDR. Replay files and screenshots use SDR.
 
-On the HD60 X, choose **1080p60 P010** for native HDR. On a 2560×1440 monitor, press **F11** for 1440p output and select **Picture → Upscaling filter → AMD FSR 1** for adjustable sharpening. Picture shows the active input and output sizes. Native HDR also supports Nearest, Linear and Sharp. Selecting NIS or FSR 3.1.6 uses FSR 1 during native HDR. The card’s 1440p60 and 1440p30 USB formats are SDR. VIce reads the HD60 X’s HDMI HDR signal and temporarily turns off the card’s SDR tone mapping during native HDR capture. It restores the previous setting when capture closes. For other cards that omit color metadata, choose Native HDR only when the console is sending HDR. [Elgato’s capture modes](https://help.elgato.com/hc/en-us/articles/5293283235469-Elgato-Game-Capture-HD60-X-Supported-Resolutions) · [Elgato’s HDR interface](https://github.com/elgatosf/capture-device-support)
+On the HD60 X, choose **1080p60 P010** for native HDR. On a 2560×1440 monitor, press **F11** for 1440p output and select **Picture → Scaling & HDR → AMD FSR 1** for adjustable sharpening. Picture shows the active input and output sizes. Native HDR also supports Nearest, Linear and Sharp. Selecting NIS or FSR 3.1.6 uses FSR 1 during native HDR. The card’s 1440p60 and 1440p30 USB formats are SDR. VIce reads the HD60 X’s HDMI HDR signal and temporarily turns off the card’s SDR tone mapping during native HDR capture. It restores the previous setting when capture closes. For other cards that omit color metadata, choose Native HDR only when the console is sending HDR. [Elgato’s capture modes](https://help.elgato.com/hc/en-us/articles/5293283235469-Elgato-Game-Capture-HD60-X-Supported-Resolutions) · [Elgato’s HDR interface](https://github.com/elgatosf/capture-device-support)
 
 ## Read the FPS overlay
 

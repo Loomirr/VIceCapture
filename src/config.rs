@@ -310,6 +310,7 @@ pub struct Settings {
     pub vsync: bool,
     pub scale: Scale,
     pub fsr_sharpness: u32,
+    pub sharp_strength: u32,
     pub nis_sharpness: u32,
     pub fsr31_sharpness: u32,
     pub framegen: bool,
@@ -434,6 +435,7 @@ impl Default for Settings {
             vsync: true,
             scale: Scale::Linear,
             fsr_sharpness: default_fsr_sharpness(),
+            sharp_strength: 42,
             nis_sharpness: default_nis_sharpness(),
             fsr31_sharpness: default_fsr_sharpness(),
             framegen: false,
@@ -684,6 +686,11 @@ impl Args {
             None => default_config_path(&std::env::current_exe()?)?,
         };
         let mut settings = read(&path)?;
+        if let Some(slot) = settings.preferred_profile
+            && !crate::profiles::recall(&mut settings, slot)
+        {
+            settings.preferred_profile = None;
+        }
         self.apply_options(&mut settings)?;
         Ok((path, settings))
     }
@@ -874,6 +881,7 @@ impl Args {
         ensure!(
             settings.smart_strength <= 100
                 && settings.deband_strength <= 100
+                && settings.sharp_strength <= 100
                 && settings.sharpen_strength <= 100
                 && (1..=4).contains(&settings.sharpen_radius)
                 && settings.sharpen_threshold <= 100
@@ -905,6 +913,16 @@ fn read(path: &std::path::Path) -> Result<Settings> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
         Err(error) => Err(error).with_context(|| format!("Reading {}", path.display())),
     }
+}
+
+/// Number-key recalls carry only the saved profile into the next launch.
+pub fn save_profile_choice(path: &std::path::Path, slot: usize) -> Result<()> {
+    let mut saved = read(path)?;
+    ensure!(
+        crate::profiles::recall(&mut saved, slot),
+        "This profile is no longer saved"
+    );
+    save(path, &saved)
 }
 
 pub fn save_runtime_scan(
@@ -961,6 +979,38 @@ pub fn save(path: &std::path::Path, settings: &Settings) -> Result<()> {
 #[cfg(test)]
 mod placement_tests {
     use super::*;
+
+    #[test]
+    fn launches_last_selected_profile_then_applies_explicit_cli_options() -> Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("vice-profile-launch-{}.json", std::process::id()));
+        let mut s = Settings {
+            rtx: true,
+            neural: true,
+            ..Settings::default()
+        };
+        s.profiles
+            .push(crate::profiles::Profile::capture("Console".into(), &s));
+        let choice = s.profiles.len() - 1;
+        s.rtx = false;
+        s.neural = false;
+        save(&path, &s)?;
+        save_profile_choice(&path, choice)?;
+        let mut stale = read(&path)?;
+        stale.rtx = false;
+        save(&path, &stale)?;
+        let args =
+            Args::try_parse_from(["vice", "--config", path.to_str().unwrap(), "--volume", "9"])?;
+        let (_, loaded) = args.settings()?;
+        assert!(loaded.rtx && loaded.neural);
+        assert_eq!((loaded.preferred_profile, loaded.volume), (Some(choice), 9));
+        let mut deleted = loaded;
+        crate::profiles::remove_profile(&mut deleted, choice);
+        save(&path, &deleted)?;
+        assert_eq!(args.settings()?.1.preferred_profile, None);
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
 
     #[test]
     fn moving_and_centering_preserve_an_existing_config() -> Result<()> {

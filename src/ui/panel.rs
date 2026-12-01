@@ -10,7 +10,7 @@ use crate::chrome;
 use std::sync::Arc;
 use windows::Win32::UI::{
     Controls::{
-        DRAWITEMSTRUCT, EM_SETLIMITTEXT, ICC_BAR_CLASSES, INITCOMMONCONTROLSEX,
+        DRAWITEMSTRUCT, EM_SETLIMITTEXT, EM_SETSEL, ICC_BAR_CLASSES, INITCOMMONCONTROLSEX,
         InitCommonControlsEx, ODS_FOCUS, ODS_SELECTED, SetScrollInfo, SetWindowTheme, TBM_SETPOS,
         TBM_SETRANGE, TBS_NOTICKS, TRACKBAR_CLASSW,
     },
@@ -27,6 +27,7 @@ const ADVANCED: u16 = 112;
 const WORDMARK: u16 = 113;
 const CENTER: u16 = 114;
 const DETAILS: u16 = 115;
+const SECTION: u16 = 120;
 const TITLE_HEIGHT: i32 = 64;
 const ROW: i32 = 51;
 const FIELD: u16 = 1000;
@@ -40,6 +41,7 @@ pub enum Event {
     Edited,
     Selection(u16, isize),
     Focus(u16),
+    Strength(u16),
     Scroll(i32),
     ScrollTo(i32),
 }
@@ -185,6 +187,9 @@ pub struct Panel {
     heading: HWND,
     subtitle: HWND,
     tabs: Vec<HWND>,
+    sections: Vec<HWND>,
+    section: usize,
+    quick: Option<Quick>,
     close: HWND,
     center: HWND,
     apply: HWND,
@@ -263,6 +268,9 @@ impl Panel {
                 for (i, title) in TABS.iter().enumerate() {
                     tabs.push(button(hwnd, title, TAB + i as u16)?);
                 }
+                let sections = (0..4)
+                    .map(|i| button(hwnd, "", SECTION + i))
+                    .collect::<Result<Vec<_>>>()?;
                 let body = surface(BODY_CLASS, hwnd, WS_VISIBLE | WS_VSCROLL)?;
                 let _ = SetWindowTheme(body, w!("DarkMode_Explorer"), PCWSTR::null());
                 let note = label(hwnd, "", true)?;
@@ -285,6 +293,9 @@ impl Panel {
                     heading,
                     subtitle,
                     tabs,
+                    sections,
+                    section: 0,
+                    quick: None,
                     close,
                     center,
                     apply,
@@ -296,7 +307,10 @@ impl Panel {
                     rows: vec![],
                     profile_names: s.profiles.iter().map(|p| p.name.clone()).collect(),
                     saved_names: s.profiles.iter().map(|p| p.name.clone()).collect(),
-                    selected_profile: crate::profiles::active(s).unwrap_or(0),
+                    selected_profile: s
+                        .preferred_profile
+                        .or_else(|| crate::profiles::active(s))
+                        .unwrap_or(0),
                     next_profile: None,
                     confirm_delete: false,
                     page: 0,
@@ -339,7 +353,40 @@ impl Panel {
             }
         }
     }
+    pub fn ideal_size(&self) -> (i32, i32) {
+        if self.quick.is_some() {
+            let rows = self.rows.iter().filter(|r| r.visible).count() as i32;
+            (590, TITLE_HEIGHT + rows * ROW + FOOT + 12)
+        } else {
+            (720, 630)
+        }
+    }
+    pub fn select_quick(&mut self, kind: Quick) -> Result<()> {
+        self.capture();
+        self.quick = Some(kind);
+        self.page = match kind {
+            Quick::Volume => 2,
+            Quick::FrameGen => 0,
+            _ => RTX,
+        };
+        self.scroll = 0;
+        self.build_page()?;
+        if let Some(control) = self
+            .rows
+            .iter()
+            .zip(PAGES[self.page])
+            .find(|(row, field)| row.visible && matches!(field.input, Input::Slider(_, _)))
+            .and_then(|(row, _)| row.controls.first())
+        {
+            unsafe {
+                let _ = SetFocus(Some(*control));
+            }
+        }
+        Ok(())
+    }
     pub fn select_profiles(&mut self) -> Result<()> {
+        self.quick = None;
+        self.section = 0;
         self.capture();
         self.page = PROFILES;
         self.confirm_delete = false;
@@ -522,17 +569,27 @@ impl Panel {
         profile: &str,
         adapter: &str,
     ) {
-        let message = match self.page {
-            0 => fg,
-            1 => rtx,
-            2 => audio,
-            3 => "Fullscreen toolbar",
-            CAPTURE => capture,
-            PROFILES => profile,
-            super::fields::COMPARE => {
-                "Hold C during playback to compare the original capture with your effects."
+        let message = match self.quick {
+            Some(Quick::Rtx | Quick::Neural)
+                if self.applied.hdr != crate::config::Hdr::Off
+                    && rtx.starts_with("Native HDR10") =>
+            {
+                "Saved for SDR playback. Native HDR is active."
             }
-            _ => adapter,
+            Some(Quick::FrameGen) => fg,
+            Some(_) => "Adjust the controls, then save your changes.",
+            None => match self.page {
+                0 => fg,
+                1 => rtx,
+                2 => audio,
+                3 => "Choose when the toolbar and shortcuts appear.",
+                CAPTURE => capture,
+                PROFILES => profile,
+                super::fields::COMPARE => {
+                    "Hold C during playback to compare the original capture with your effects."
+                }
+                _ => adapter,
+            },
         };
         if caption(self.subtitle) != message {
             set_text(self.subtitle, message)
@@ -632,7 +689,7 @@ impl Panel {
                     }
                     Input::ProfileActions => {
                         let len = self.profile_names.len();
-                        for (j, name) in ["Use", "Update", "Earlier", "Later", "Delete"]
+                        for (j, name) in ["Load", "Save here", "Move up", "Move down", "Delete"]
                             .iter()
                             .enumerate()
                         {
@@ -721,8 +778,65 @@ impl Panel {
                 let _ = (field.write)(&mut draft, &self.values[self.page][i]);
             }
         }
+        let groups = super::fields::sections(self.page);
+        let show = |h: HWND, v: bool| unsafe {
+            let _ = ShowWindow(h, if v { SW_SHOWNA } else { SW_HIDE });
+        };
+        for &tab in &self.tabs {
+            show(tab, self.quick.is_none());
+        }
+        for (i, &b) in self.sections.iter().enumerate() {
+            if let Some(name) = groups.get(i) {
+                set_text(b, name);
+                style(b, isize::from(i == self.section));
+            }
+            show(b, self.quick.is_none() && i < groups.len());
+        }
+        let title = match self.quick {
+            Some(Quick::Rtx) => "RTX strength",
+            Some(Quick::Neural) => "DLSS 5 blend",
+            Some(Quick::Filter) => "Sharpening",
+            Some(Quick::Volume) => "Sound",
+            Some(Quick::FrameGen) => "Frame generation",
+            None => "Settings",
+        };
+        set_text(self.heading, title);
+        let profile = draft.preferred_profile.and_then(|i| draft.profiles.get(i));
+        set_text(
+            self.apply,
+            if profile.is_some() {
+                "Save to profile"
+            } else {
+                "Save settings"
+            },
+        );
+        show(self.apply, self.page != PROFILES || self.show_details);
+        set_text(
+            self.details,
+            if self.quick.is_some() {
+                "All settings"
+            } else if self.show_details {
+                "Fewer options"
+            } else if self.page == PROFILES {
+                "Manage"
+            } else {
+                "More options"
+            },
+        );
         for (row, field) in self.rows.iter_mut().zip(fields) {
-            let visible = (self.show_details || !field.detail) && (field.applies)(&draft);
+            let included = if let Some(q) = self.quick {
+                field.quick == Some(q)
+            } else {
+                (self.show_details || !field.detail) && field.in_section(self.page, self.section)
+            };
+            let visible = included
+                && ((field.applies)(&draft)
+                    || matches!(self.quick, Some(Quick::Rtx | Quick::Neural)));
+            if matches!(field.input, Input::ProfileActions) {
+                for (i, &h) in row.controls.iter().enumerate() {
+                    show(h, visible && (self.show_details || !matches!(i, 2 | 3)));
+                }
+            }
             if row.visible != visible {
                 row.visible = visible;
                 for h in [row.name, row.hint]
@@ -738,7 +852,7 @@ impl Panel {
         unsafe {
             let _ = ShowWindow(
                 self.advanced,
-                if self.show_details {
+                if self.show_details && self.quick.is_none() {
                     SW_SHOWNA
                 } else {
                     SW_HIDE
@@ -794,7 +908,7 @@ impl Panel {
         font(self.heading, self.fonts.heading);
         font(self.subtitle, self.fonts.small);
         font(self.note, self.fonts.small);
-        for &h in self.tabs.iter().chain([
+        for &h in self.tabs.iter().chain(&self.sections).chain([
             &self.center,
             &self.close,
             &self.details,
@@ -880,9 +994,25 @@ impl Panel {
         for (i, &t) in self.tabs.iter().enumerate() {
             self.place(t, 20 + i as i32 * tab_w, 67, tab_w - 3, 32);
         }
-        self.body_height = (h - HEAD - FOOT).max(1);
-        self.place(self.body, 1, HEAD, w - 2, self.body_height);
-        let detail_left = if self.show_details { w - 333 } else { w - 232 };
+        let groups = super::fields::sections(self.page);
+        let head = if self.quick.is_some() {
+            TITLE_HEIGHT
+        } else if groups.is_empty() {
+            HEAD
+        } else {
+            let each = (w - 40) / groups.len() as i32;
+            for (i, &b) in self.sections.iter().take(groups.len()).enumerate() {
+                self.place(b, 20 + i as i32 * each, HEAD, each - 4, 27);
+            }
+            HEAD + 36
+        };
+        self.body_height = (h - head - FOOT).max(1);
+        self.place(self.body, 1, head, w - 2, self.body_height);
+        let detail_left = if self.show_details && self.quick.is_none() {
+            w - 333
+        } else {
+            w - 232
+        };
         self.place(self.note, 20, h - 36, detail_left - 30, 24);
         self.place(self.details, detail_left, h - 43, 92, 31);
         self.place(self.advanced, w - 232, h - 43, 92, 31);
@@ -922,10 +1052,24 @@ impl Panel {
             let top = 5 + position as i32 * ROW - self.scroll;
             self.place(row.name, 20, top + 3, split - 30, 19);
             self.place(row.hint, 20, top + 23, split - 25, 18);
-            let n = row.controls.len() as i32;
             let field = &PAGES[self.page][i].input;
+            let compact_actions = matches!(field, Input::ProfileActions) && !self.show_details;
+            let n = if compact_actions {
+                3
+            } else {
+                row.controls.len() as i32
+            };
             let right = bw - 19;
             for (j, &item) in row.controls.iter().enumerate() {
+                let j = if compact_actions {
+                    match j {
+                        2 | 3 => continue,
+                        4 => 2,
+                        _ => j,
+                    }
+                } else {
+                    j
+                };
                 let start = if matches!(field, Input::Number) {
                     right - 108
                 } else {
@@ -1120,8 +1264,14 @@ impl Panel {
                     crate::profiles::recall(next, slot);
                 }
                 1 => {
+                    // Keep the scope of an existing profile unless the user explicitly changes it.
+                    let saved_scope = next.profile_scope;
+                    if self.values[PROFILES].last() == self.baseline[PROFILES].last() {
+                        next.profile_scope = next.profiles[slot].scope();
+                    }
                     next.profiles[slot] =
                         crate::profiles::Profile::capture(next.profiles[slot].name.clone(), next);
+                    next.profile_scope = saved_scope;
                     next.preferred_profile = Some(slot);
                 }
                 2 if slot > 0 => {
@@ -1178,6 +1328,43 @@ impl Panel {
             Event::ScrollTo(y) => self.scroll_to(y),
             Event::Focus(id) if id >= FIELD => self.reveal_row(((id - FIELD) / STRIDE) as usize),
             Event::Focus(_) => {}
+            Event::Strength(id) => {
+                if let Some(field) = id
+                    .checked_sub(FIELD)
+                    .and_then(|id| PAGES[self.page].get((id / STRIDE) as usize))
+                {
+                    let target = match field.label {
+                        "Color look" => "Color look strength",
+                        "Final sharpening" => "Sharpening strength",
+                        "Upscaling filter" => "Filter sharpness",
+                        "Record game audio" => "Game recording level",
+                        "Mic input" => "Mic recording level",
+                        "RTX Video Super Resolution" => "RTX strength",
+                        "DLSS 5 neural rendering" => "DLSS 5 blend",
+                        _ => return Ok(None),
+                    };
+                    if let Some(index) = self
+                        .rows
+                        .iter()
+                        .zip(PAGES[self.page])
+                        .position(|(r, f)| r.visible && f.label == target)
+                    {
+                        self.reveal_row(index);
+                        unsafe {
+                            let edit = self.rows[index].controls[1];
+                            let _ = SetFocus(Some(edit));
+                            SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+                        }
+                    } else if matches!(
+                        field.quick,
+                        Some(Quick::Rtx | Quick::Neural | Quick::Filter)
+                    ) {
+                        self.select_quick(field.quick.unwrap())?;
+                    } else {
+                        self.note("Enable this effect or input to adjust its level.");
+                    }
+                }
+            }
             Event::Edited => {
                 if self.capture() {
                     self.sync_mode_selection();
@@ -1232,8 +1419,27 @@ impl Panel {
                 self.refresh_visibility();
                 self.dirty();
             }
+            Event::Click(id) if (SECTION..SECTION + 4).contains(&id) => {
+                let index = (id - SECTION) as usize;
+                if index < super::fields::sections(self.page).len() {
+                    self.capture();
+                    self.section = index;
+                    self.scroll = 0;
+                    self.refresh_visibility();
+                }
+            }
             Event::Click(DETAILS) => {
-                self.show_details = !self.show_details;
+                self.capture();
+                if let Some(q) = self.quick.take() {
+                    self.section = match q {
+                        Quick::Rtx | Quick::Volume => 1,
+                        Quick::Neural => 2,
+                        _ => 0,
+                    };
+                } else {
+                    self.show_details = !self.show_details;
+                }
+                self.scroll = 0;
                 self.refresh_visibility();
             }
             Event::Click(CLOSE) => shared.commands.borrow_mut().push(Command::Settings),
@@ -1264,6 +1470,10 @@ impl Panel {
                             if !(f.applies)(&next) {
                                 continue;
                             }
+                            self.quick = None;
+                            self.section = (0..super::fields::sections(p).len())
+                                .find(|&i| f.in_section(p, i))
+                                .unwrap_or(0);
                             self.show_details |= f.detail;
                             if self.page != p {
                                 self.page = p;
@@ -1293,10 +1503,10 @@ impl Panel {
                     || s.auto_capture_mode != next.auto_capture_mode)
                     && let Some(reason) = catalog.unsupported(&next)
                 {
-                    if self.page != CAPTURE {
-                        self.page = CAPTURE;
-                        self.build_page()?;
-                    }
+                    self.quick = None;
+                    self.section = 0;
+                    self.page = CAPTURE;
+                    self.build_page()?;
                     self.reveal_row(CAP_MODE);
                     self.note(&reason);
                     return Ok(None);
@@ -1317,12 +1527,17 @@ impl Panel {
                     self.note("Choose at least one second before or after F4");
                     return Ok(None);
                 }
+                if id == APPLY {
+                    crate::profiles::update_loaded(&mut next);
+                }
                 self.next_profile = Some(select);
                 return Ok(Some(next));
             }
             Event::Click(id) if (TAB..TAB + TABS.len() as u16).contains(&id) => {
                 self.capture();
                 self.page = (id - TAB) as usize;
+                self.quick = None;
+                self.section = 0;
                 self.confirm_delete = false;
                 if self.page == CAPTURE {
                     match Devices::scan() {
@@ -1609,6 +1824,13 @@ unsafe extern "system" fn proc<const IS_PANEL: bool>(
                 }
                 return LRESULT(0);
             }
+            WM_CONTEXTMENU if !IS_PANEL && wp.0 != 0 => {
+                let id = GetDlgCtrlID(HWND(wp.0 as *mut _));
+                if id >= i32::from(FIELD) {
+                    queue(Event::Strength(id as u16));
+                    return LRESULT(0);
+                }
+            }
             WM_HSCROLL if lp.0 != 0 => {
                 let bar = HWND(lp.0 as *mut _);
                 if let Ok(edit) = GetDlgItem(Some(hwnd), GetDlgCtrlID(bar) + 1) {
@@ -1700,6 +1922,93 @@ unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
 mod tests {
     use super::*;
     #[test]
+    fn toolbar_adjustments_use_the_selected_filter_and_saved_profile() -> Result<()> {
+        let mut s = Settings {
+            rtx: true,
+            neural: true,
+            scale: Scale::Nis,
+            ..Settings::default()
+        };
+        s.profiles
+            .push(crate::profiles::Profile::capture("Console".into(), &s));
+        s.preferred_profile = Some(s.profiles.len() - 1);
+        let mut ui = Ui::create(&s, None)?;
+        for bar in [ui.dock, ui.toolbar] {
+            unsafe {
+                SetWindowPos(
+                    bar,
+                    None,
+                    0,
+                    0,
+                    BAR_WIDTH,
+                    58,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )?;
+            }
+            for (x, kind) in [
+                (170, Quick::Volume),
+                (331, Quick::Rtx),
+                (404, Quick::Neural),
+                (474, Quick::FrameGen),
+                (548, Quick::Filter),
+            ] {
+                unsafe {
+                    SendMessageW(bar, WM_RBUTTONUP, None, Some(LPARAM(x + (29 << 16))));
+                }
+                assert!(
+                    ui.commands()
+                        .iter()
+                        .any(|c| matches!(c,Command::Adjust(q) if *q==kind))
+                );
+            }
+            unsafe {
+                SendMessageW(bar, WM_LBUTTONUP, None, Some(LPARAM(404 + (29 << 16))));
+            }
+            assert!(ui.commands().iter().any(|c| matches!(c, Command::Neural)));
+        }
+        ui.adjust(Quick::Filter, &s)?;
+        let panel = ui.panel.as_mut().unwrap();
+        let index = panel
+            .rows
+            .iter()
+            .zip(PAGES[RTX])
+            .position(|(r, f)| r.visible && f.label == "Filter sharpness")
+            .unwrap();
+        assert_eq!(caption(panel.heading), "Sharpening");
+        set_text(panel.rows[index].controls[1], "73");
+        let mut saved = panel.event(Event::Click(APPLY), &s, &ui.shared)?.unwrap();
+        assert_eq!(
+            (saved.nis_sharpness, saved.fsr_sharpness),
+            (73, s.fsr_sharpness)
+        );
+        saved.nis_sharpness = 11;
+        let slot = saved.preferred_profile.unwrap();
+        crate::profiles::recall(&mut saved, slot);
+        assert_eq!(saved.nis_sharpness, 73);
+        for (page, sections) in [(RTX, 4), (2, 3), (CAPTURE, 2)] {
+            panel.event(Event::Click(TAB + page as u16), &saved, &ui.shared)?;
+            for i in 0..sections {
+                panel.event(Event::Click(SECTION + i as u16), &saved, &ui.shared)?;
+                assert!(
+                    panel
+                        .rows
+                        .iter()
+                        .zip(PAGES[page])
+                        .any(|(r, f)| r.visible && f.in_section(page, i))
+                );
+                assert!(
+                    panel
+                        .rows
+                        .iter()
+                        .zip(PAGES[page])
+                        .all(|(r, f)| !r.visible || f.in_section(page, i))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn filter_choices_keep_each_draft_and_only_show_relevant_controls() -> Result<()> {
         let mut s = Settings {
             scale: crate::config::Scale::Fsr1,
@@ -1765,6 +2074,7 @@ mod tests {
                 .zip(PAGES[RTX])
                 .any(|(r, f)| r.visible && f.detail)
         };
+        panel.event(Event::Click(SECTION + 1), &s, shared)?;
         assert!(!advanced(&panel));
         panel.event(Event::Click(DETAILS), &s, shared)?;
         assert!(advanced(&panel));
@@ -1998,6 +2308,12 @@ mod tests {
                     (720, 620, RTX),
                 ] {
                     panel.event(Event::Click(TAB + page as u16), &settings, &shared)?;
+                    if page == RTX {
+                        panel.event(Event::Click(SECTION + 1), &settings, &shared)?;
+                        if !panel.show_details {
+                            panel.event(Event::Click(DETAILS), &settings, &shared)?;
+                        }
+                    }
                     panel.position(
                         RECT {
                             left: 0,
@@ -2027,7 +2343,7 @@ mod tests {
                     let body = bounds(panel.body);
                     let last = bounds(panel.rows[last_visible].controls[0]);
                     assert!(last.bottom <= body.bottom && last.top >= body.top);
-                    if page != RTX {
+                    if page != RTX || scroll == 0 {
                         continue;
                     }
                     let visible: Vec<_> = panel

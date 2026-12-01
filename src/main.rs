@@ -388,6 +388,41 @@ impl Playback {
         }
     }
 
+    fn toolbar_effects(&self, view: &mut ui::View, settings: &Settings) {
+        let state = |selected: bool, running: bool, loading: bool, bypassed: bool, zero: bool| {
+            if !selected {
+                ui::EffectState::Off
+            } else if self.native_hdr(settings) {
+                ui::EffectState::Selected("SDR only")
+            } else if self.mode.is_none() {
+                ui::EffectState::Selected("Waiting")
+            } else if bypassed {
+                ui::EffectState::Selected("Paused")
+            } else if zero {
+                ui::EffectState::Selected("0%")
+            } else if loading {
+                ui::EffectState::Selected("Loading")
+            } else if running {
+                ui::EffectState::On
+            } else {
+                ui::EffectState::Selected("Unavailable")
+            }
+        };
+        view.rtx = state(
+            settings.rtx,
+            self.rtx.is_some(),
+            self.rtx_loading.is_some(),
+            self.trial.bypass() || self.compare && !settings.compare_rtx,
+            settings.rtx_strength == 0,
+        );
+        view.neural = state(
+            settings.neural,
+            self.neural.is_some(),
+            false,
+            self.compare && !settings.compare_neural,
+            settings.neural_strength == 0,
+        );
+    }
     fn generation_status(&self, settings: &Settings) -> String {
         if self.compare && !settings.compare_fg {
             return "Frame generation off in split view".into();
@@ -945,6 +980,7 @@ impl Playback {
             picture,
             self.preview_filter(settings),
             match settings.scale {
+                Scale::Sharp => settings.sharp_strength,
                 Scale::Nis => settings.nis_sharpness,
                 Scale::Fsr31 => settings.fsr31_sharpness,
                 _ => settings.fsr_sharpness,
@@ -1365,8 +1401,13 @@ fn update_panel_status(
         };
         panel.show_trial(&playback.trial);
         panel.show_runtimes(settings, playback.video.vendor == 0x10de);
-        let current = crate::profiles::active(settings)
-            .map_or("Custom", |i| settings.profiles[i].name.as_str());
+        let current = settings
+            .preferred_profile
+            .and_then(|i| settings.profiles.get(i))
+            .map_or_else(
+                || "Custom settings".to_string(),
+                |p| format!("Opens with {}", p.name),
+            );
         let capture = fault.map(str::to_owned).unwrap_or_else(|| {
             playback.native_mode.map_or_else(
                 || "Opening capture…".into(),
@@ -1388,7 +1429,7 @@ fn update_panel_status(
             },
             playback.video.temporal_error().unwrap_or(&display),
             &capture,
-            &format!("Active · {current}     |     1–9 to recall during playback"),
+            &current,
             &playback.video.adapter,
         );
     }
@@ -1433,6 +1474,12 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
     } else {
         Ui::new(&settings, !args.test_pattern || args.seconds.is_none())?
     };
+    if let Some(profile) = settings
+        .preferred_profile
+        .and_then(|i| settings.profiles.get(i))
+    {
+        eprintln!("Startup profile · {}", profile.name);
+    }
     let mut playback = Playback::new(Video::new(
         ui.video_window,
         settings.render_adapter.as_deref(),
@@ -1468,7 +1515,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
     let mut want_shot = false;
     let mut monitor = open_audio(&args, &settings, false, &replay.sound)?;
     let mut first_open = true;
-    let mut match_input = true;
+    let mut match_input = settings.preferred_profile.is_none();
     let mut opened_or_failed = None;
     let mut next_device_check = Instant::now();
     let timer = Timer::new()?;
@@ -1557,7 +1604,11 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
             let mut apply_settings = None;
             if matches!(
                 command,
-                Command::FrameGen | Command::Rtx | Command::Fullscreen | Command::Scale
+                Command::FrameGen
+                    | Command::Rtx
+                    | Command::Neural
+                    | Command::Fullscreen
+                    | Command::Scale
             ) || matches!(command, Command::UseProfile(i) if ui.panel.is_none() && i < settings.profiles.len())
             {
                 playback.cancel_trial(&settings, "Test canceled · playback settings changed");
@@ -1591,6 +1642,12 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 Command::UseProfile(index) => {
                     let mut next = settings.clone();
                     if ui.panel.is_none() && profiles::recall(&mut next, index) {
+                        if !args.background_test
+                            && let Err(err) = config::save_profile_choice(config_path, index)
+                        {
+                            ui.notice(&format!("Profile loaded for this session · {err}"));
+                        }
+                        match_input = false;
                         apply_settings = Some(next);
                         ui.reveal();
                     }
@@ -1685,6 +1742,18 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 Command::FrameGen => {
                     settings.framegen = !settings.framegen;
                     playback.configure_generation(&settings);
+                    ui.reveal();
+                }
+                Command::Adjust(kind) => {
+                    if playback.compare {
+                        playback.set_compare(false, &settings)?;
+                    }
+                    ui.adjust(kind, &settings)?;
+                }
+                Command::Neural => {
+                    settings.neural = !settings.neural;
+                    playback.configure_neural(&settings);
+                    redraw = true;
                     ui.reveal();
                 }
                 Command::Rtx => {
@@ -1958,11 +2027,10 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 view.volume = settings.volume;
                 view.muted = muted;
                 view.compact_hud = settings.hud_compact;
-                view.profile = crate::profiles::active(&settings);
+                view.set_profile(&settings);
                 view.comparing = playback.compare;
                 view.compare_side = settings.compare_side;
-                view.rtx = playback.rtx_visible(&settings);
-                view.rtx_loading = settings.rtx && playback.rtx_loading.is_some();
+                playback.toolbar_effects(view, &settings);
                 view.target = settings.target_fps;
                 view.fg_multiplier = if settings.engine.experimental() {
                     2
@@ -2047,13 +2115,12 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                         view.scale = playback
                             .video
                             .output_filter(playback.preview_filter(&settings));
-                        view.profile = profiles::active(&settings);
+                        view.set_profile(&settings);
                         view.signal = signal.clone();
                         view.warning = false;
                         view.framegen = playback.interpolating(&settings);
                         view.xess_presentation = playback.owns_presentation();
-                        view.rtx = playback.rtx_visible(&settings);
-                        view.rtx_loading = settings.rtx && playback.rtx_loading.is_some();
+                        playback.toolbar_effects(view, &settings);
                     });
                 }
                 Update::Fault(error) => {
@@ -2070,8 +2137,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
         if playback.finish_rtx_load() {
             redraw = true;
             ui.view(|view| {
-                view.rtx = playback.rtx_visible(&settings);
-                view.rtx_loading = settings.rtx && playback.rtx_loading.is_some();
+                playback.toolbar_effects(view, &settings);
             });
         }
         if timed.is_some()
@@ -2173,6 +2239,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                             settings.subtitle_region = rect;
                             settings.protect_subtitles = true;
                             playback.effects_changed(&before, &settings);
+                            profiles::update_loaded(&mut settings);
                             if let Err(e) = config::save(config_path, &settings) {
                                 ui.notice(&e.to_string());
                             } else {
@@ -2188,6 +2255,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                                 settings.map_sample = Some(sample);
                                 settings.protect_map = true;
                                 playback.effects_changed(&before, &settings);
+                                profiles::update_loaded(&mut settings);
                                 if let Err(e) = config::save(config_path, &settings) {
                                     ui.notice(&format!("Map selected · save failed · {e}"));
                                 } else {
@@ -2280,8 +2348,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     playback.configure_rtx(&settings);
                 }
                 ui.view(|v| {
-                    v.rtx = playback.rtx_visible(&settings);
-                    v.rtx_loading = false;
+                    playback.toolbar_effects(v, &settings);
                 });
                 redraw = true;
             }
@@ -2299,6 +2366,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 );
             }
             ui.view(|v| {
+                playback.toolbar_effects(v, &settings);
                 v.framegen = playback.interpolating(&settings);
                 v.xess_presentation = playback.owns_presentation();
                 v.scale = if playback.video.temporal_error().is_some() {

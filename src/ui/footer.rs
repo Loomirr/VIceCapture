@@ -38,7 +38,7 @@ impl Layout {
     pub fn new(width_px: i32, dpi: i32, settings: &Settings, docked: bool, peek: bool) -> Self {
         let width = width_px * 96 / dpi;
         let inner = (width - 36).max(1);
-        let wing = (inner - 730) / 2 - 14;
+        let wing = (inner - super::BAR_WIDTH) / 2 - 14;
         let stacked = wing < 320 && (settings.show_keybinds || docked);
         let side = if stacked && settings.show_keybinds && docked {
             (inner - 14) / 2
@@ -262,7 +262,10 @@ mod tests {
                 let (left, right) = (18 + layout.keys_width, width - 18 - layout.stats_width);
                 assert!(left < right);
                 if width >= 1750 {
-                    assert!(left < (width - 730) / 2 && right > (width + 730) / 2);
+                    assert!(
+                        left < (width - super::BAR_WIDTH) / 2
+                            && right > (width + super::BAR_WIDTH) / 2
+                    );
                     assert!(layout.control_y + 58 <= layout.height);
                 } else {
                     assert!(layout.content_y >= layout.control_y + 58);

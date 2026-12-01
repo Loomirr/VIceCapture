@@ -21,9 +21,9 @@ pub const COMPARE: usize = 7;
 pub const TABS: [&str; 8] = [
     "Frame gen",
     "Picture",
-    "Display",
+    "Playback",
     "Controls",
-    "HUD",
+    "Stats",
     "Capture",
     "Profiles",
     "Compare",
@@ -50,11 +50,35 @@ pub struct Field {
     pub hint: &'static str,
     pub applies: fn(&Settings) -> bool,
     pub detail: bool,
+    section: &'static str,
+    pub quick: Option<super::Quick>,
     pub input: Input,
     pub read: fn(&Settings) -> String,
     pub write: fn(&mut Settings, &str) -> Result<()>,
 }
+pub fn sections(page: usize) -> &'static [&'static str] {
+    match page {
+        RTX => &["Scaling & HDR", "RTX", "DLSS 5", "Finishing"],
+        2 => &["Window", "Sound", "Clips"],
+        CAPTURE => &["Video", "Audio"],
+        _ => &[],
+    }
+}
 impl Field {
+    pub fn in_section(&self, page: usize, section: usize) -> bool {
+        let names = sections(page);
+        names.is_empty()
+            || names.get(section) == Some(&self.section)
+            || (section == 0 && self.section.is_empty())
+    }
+    const fn section(mut self, name: &'static str) -> Self {
+        self.section = name;
+        self
+    }
+    const fn quick(mut self, kind: super::Quick) -> Self {
+        self.quick = Some(kind);
+        self
+    }
     const fn when(mut self, condition: fn(&Settings) -> bool) -> Self {
         self.applies = condition;
         self
@@ -69,7 +93,7 @@ macro_rules! choices {
         Field {
             label: $name,
             applies: |_| true,
-            detail: false,
+            detail: false, section: "", quick: None,
             hint: $hint,
             input: Input::Choices(&[$($label),+]),
             read: |settings| {
@@ -101,6 +125,8 @@ macro_rules! number {
             label: $name,
             applies: |_| true,
             detail: false,
+            section: "",
+            quick: None,
             hint: $hint,
             input: Input::Number,
             read: |s| s.$field.to_string(),
@@ -165,6 +191,8 @@ const fn action(label: &'static str, hint: &'static str, input: Input) -> Field 
         label,
         applies: |_| true,
         detail: false,
+        section: "",
+        quick: None,
         hint,
         input,
         read: |_| String::new(),
@@ -177,6 +205,8 @@ macro_rules! slider {
             label: $name,
             applies: |_| true,
             detail: false,
+            section: "",
+            quick: None,
             hint: $hint,
             input: Input::Slider($min, $max),
             read: |s| s.$field.to_string(),
@@ -205,27 +235,27 @@ pub const PAGES: [&[Field]; 8] = [
     &[
         toggle!(
             "Frame generation",
-            "Interpolate between captured frames.",
+            "Add in-between frames for smoother motion.",
             framegen
-        ),
+        ).quick(super::Quick::FrameGen),
         dropdown(choices!(
             "Frame generation model", "NvOFFRUC, DLSS, FSR and XeSS generate up to 2×.", engine,
             ["Auto" => Engine::Auto, "NVIDIA VFG" => Engine::Nvidia, "GPU optical flow" => Engine::OpticalFlow, "NVIDIA NvOFFRUC (2×)" => Engine::Nvoffruc,
              "NVIDIA DLSS FG (experimental)" => Engine::Dlss, "AMD FSR 3.1 FG (experimental)" => Engine::Fsr31,
              "Intel XeSS-FG (experimental)" => Engine::Xess]
-        )).when(|s| s.framegen),
+        )).when(|s| s.framegen).quick(super::Quick::FrameGen),
         choices!(
-            "Output mode", "Target FPS follows distinct incoming frames.", target_fps,
+            "Output mode", "Pick an output FPS or multiply the game’s frame rate.", target_fps,
             ["Fixed" => FrameTarget::Fixed, "60 FPS" => FrameTarget::Fps60, "90 FPS" => FrameTarget::Fps90, "120 FPS" => FrameTarget::Fps120]
-        ).when(|s| s.framegen && !s.engine.experimental()),
+        ).when(|s| s.framegen && !s.engine.experimental()).quick(super::Quick::FrameGen),
         choices!(
-            "Frames per game frame", "Frames per source image in Fixed mode.", fg_multiplier,
+            "Frames per game frame", "3× turns 30 game FPS into about 90 output FPS.", fg_multiplier,
             ["2×" => 2, "3×" => 3, "4×" => 4, "5×" => 5, "6×" => 6, "7×" => 7, "8×" => 8]
-        ).when(|s| s.framegen && s.target_fps == FrameTarget::Fixed && !s.engine.experimental()),
+        ).when(|s| s.framegen && s.target_fps == FrameTarget::Fixed && !s.engine.experimental()).quick(super::Quick::FrameGen),
         choices!(
             "Generation quality", "Higher settings use more GPU time.", quality,
             ["Low" => Quality::Low, "Medium" => Quality::Medium, "High" => Quality::High]
-        ).when(|s| s.framegen && s.engine != Engine::Nvoffruc),
+        ).when(|s| s.framegen && s.engine != Engine::Nvoffruc).quick(super::Quick::FrameGen),
         choices!(
             "Source cadence", "Detect repeats for 30 FPS games on a 60 Hz feed.", cadence,
             ["Native" => Cadence::Native, "Detect repeats" => Cadence::Deduplicate]
@@ -239,7 +269,7 @@ pub const PAGES: [&[Field]; 8] = [
         ).when(|s| s.framegen && (s.target_fps != FrameTarget::Fixed || s.cadence == Cadence::Deduplicate)).advanced(),
         slider!(
             "Inference budget",
-            "Percent of each generated frame slot.",
+            "GPU time allowed for each in-between frame.",
             fg_budget_percent,
             25,
             100
@@ -252,45 +282,45 @@ pub const PAGES: [&[Field]; 8] = [
         choices!(
             "Prioritize", "Frame rate lets VIce lower quality to keep up.", vfg_rate_priority,
             ["Frame rate" => true, "Keep quality" => false]
-        ).when(|s| s.framegen && matches!(s.engine, Engine::Auto | Engine::Nvidia)),
+        ).when(|s| s.framegen && matches!(s.engine, Engine::Auto | Engine::Nvidia)).advanced(),
     ],
     &[
-        choices!("HDR preview","Native uses console HDR. RTX turns SDR into HDR.",hdr,["Off"=>crate::config::Hdr::Off,"Native HDR"=>crate::config::Hdr::Native,"RTX Video HDR"=>crate::config::Hdr::Rtx]),
+        choices!("HDR preview","Native keeps the console’s HDR. RTX converts SDR.",hdr,["Off"=>crate::config::Hdr::Off,"Native HDR"=>crate::config::Hdr::Native,"RTX Video HDR"=>crate::config::Hdr::Rtx]),
         dropdown(choices!(
             "Upscaling filter", "F11 scales the input to your monitor’s resolution.", scale,
             ["Nearest" => Scale::Nearest, "Linear" => Scale::Linear, "Sharp" => Scale::Sharp, "AMD FSR 1" => Scale::Fsr1, "NVIDIA Image Scaling (NIS)" => Scale::Nis, "AMD FSR 3.1.6 (experimental)" => Scale::Fsr31]
-        )),
+        )).quick(super::Quick::Filter),
         slider!(
             "Filter sharpness",
             "Sharpen the upscaled image · 0 turns sharpening off.",
             fsr_sharpness,
             0,
             100
-        ).when(|s| s.scale == Scale::Fsr1),
+        ).when(|s| s.scale == Scale::Fsr1).quick(super::Quick::Filter),
         slider!(
             "Filter sharpness",
             "Edge sharpening for NVIDIA Image Scaling.",
             nis_sharpness,
             0,
             100
-        ).when(|s| s.scale == Scale::Nis),
+        ).when(|s| s.scale == Scale::Nis).quick(super::Quick::Filter),
         slider!(
             "Filter sharpness",
             "Sharpen the temporal output · 0 turns sharpening off.",
             fsr31_sharpness,
             0,
             100
-        ).when(|s| s.scale == Scale::Fsr31),
+        ).when(|s| s.scale == Scale::Fsr31).quick(super::Quick::Filter),
         toggle!(
             "RTX Video Super Resolution",
             "Enhance video with the selected RTX model.",
             rtx
-        ),
+        ).section("RTX").quick(super::Quick::Rtx),
         Field {
             label: "RTX model",
             applies: |_| true,
-            detail: false,
-            hint: "Game uses the high-bitrate model.",
+            detail: false, section: "", quick: None,
+            hint: "Choose the kind of footage to enhance.",
             input: Input::Choices(&["Upscale", "Game", "Stream", "Denoise", "Deblur"]),
             read: |s| model_indices(s.rtx_mode).0.to_string(),
             write: |s, v| {
@@ -299,11 +329,11 @@ pub const PAGES: [&[Field]; 8] = [
                 s.rtx_mode = model(family, available_tier(family, tier))?;
                 Ok(())
             },
-        }.when(|s| s.rtx),
+        }.when(|s| s.rtx).section("RTX"),
         Field {
             label: "RTX quality",
             applies: |_| true,
-            detail: false,
+            detail: false, section: "", quick: None,
             hint: "Available levels depend on the family.",
             input: Input::Choices(&["Low", "Medium", "High", "Ultra"]),
             read: |s| model_indices(s.rtx_mode).1.to_string(),
@@ -311,95 +341,95 @@ pub const PAGES: [&[Field]; 8] = [
                 s.rtx_mode = model(model_indices(s.rtx_mode).0, v.parse()?)?;
                 Ok(())
             },
-        }.when(|s| s.rtx),
+        }.when(|s| s.rtx).advanced().section("RTX"),
         slider!(
             "RTX strength",
-            "Effect intensity · 0–100%",
+            "How much RTX enhancement to apply.",
             rtx_strength,
             0,
             100
-        ).when(|s| s.rtx),
+        ).when(|s| s.rtx).section("RTX").quick(super::Quick::Rtx),
         number!(
             "Output height",
             "0 follows the monitor. Denoise and Deblur use capture size.",
             rtx_height,
             |v: u32| v == 0 || (360..=4320).contains(&v) && v.is_multiple_of(2),
             "Enter 0 or an even height from 360 to 4320"
-        ).when(|s| s.rtx && model_indices(s.rtx_mode).0 < 3).advanced(),
+        ).when(|s| s.rtx && model_indices(s.rtx_mode).0 < 3).advanced().section("RTX"),
         action(
             "RTX latency test",
             "Uses applied settings · 5 seconds per pass",
             Input::Benchmark,
-        ).advanced(),
-        action("RTX off", "Capture to presentation · 95th percentile", Input::Reading(1)).advanced(),
-        action("RTX on", "Capture to presentation · 95th percentile", Input::Reading(2)).advanced(),
+        ).advanced().section("RTX"),
+        action("RTX off", "Capture to presentation · 95th percentile", Input::Reading(1)).advanced().section("RTX"),
+        action("RTX on", "Capture to presentation · 95th percentile", Input::Reading(2)).advanced().section("RTX"),
         toggle!(
             "DLSS 5 neural rendering",
             "Experimental SDR effect before frame gen.",
             neural
-        ),
+        ).section("DLSS 5").quick(super::Quick::Neural),
         choices!("DLSS 5 working size", "Higher resolutions use more GPU time.", neural_height,
-            ["Up to 720p" => 720, "Up to 1080p" => 1080]).when(|s| s.neural),
+            ["Up to 720p" => 720, "Up to 1080p" => 1080]).when(|s| s.neural).advanced().section("DLSS 5"),
         slider!(
             "DLSS 5 blend",
             "Amount of the enhanced picture · 0–100%",
             neural_strength,
             0,
             100
-        ).when(|s| s.neural),
+        ).when(|s| s.neural).section("DLSS 5").quick(super::Quick::Neural),
         action(
             "NVIDIA runtimes",
             "Look for installed NVIDIA effects.",
             Input::ScanNvidia,
-        ).advanced(),
+        ).advanced().section("DLSS 5"),
         action(
             "DLSS 5 setup",
             "NVIDIA RTX Remix download · 531 MiB",
             Input::SetupNeural,
-        ),
+        ).section("DLSS 5"),
         slider!(
             "Smart upscale strength",
             "Adapts to soft edges. Zero disables it.",
             smart_strength,
             0,
             100
-        ),
+        ).section("Finishing"),
         slider!(
             "Sky and fog debanding",
             "Smooth shallow color steps. Zero disables the effect.",
             deband_strength,
             0,
             100
-        ),
-        choices!("Final sharpening","After preview scaling, before protected HUD regions.",sharpen,["Off"=>Sharpen::Off,"AMD CAS"=>Sharpen::Cas,"Luma unsharp"=>Sharpen::Luma]),
+        ).section("Finishing"),
+        choices!("Final sharpening","After preview scaling, before protected HUD regions.",sharpen,["Off"=>Sharpen::Off,"AMD CAS"=>Sharpen::Cas,"Luma unsharp"=>Sharpen::Luma]).section("Finishing").quick(super::Quick::Filter),
         slider!(
             "Sharpening strength",
             "Blend with the original picture.",
             sharpen_strength,
             0,
             100
-        ).when(|s| s.sharpen != Sharpen::Off),
+        ).when(|s| s.sharpen != Sharpen::Off).section("Finishing").quick(super::Quick::Filter),
         slider!(
             "Luma radius",
             "Unsharp sampling radius in output pixels.",
             sharpen_radius,
             1,
             4
-        ).when(|s| s.sharpen == Sharpen::Luma).advanced(),
+        ).when(|s| s.sharpen == Sharpen::Luma).advanced().section("Finishing"),
         slider!(
             "Luma threshold",
             "Ignore small luma differences. Higher preserves more grain.",
             sharpen_threshold,
             0,
             100
-        ).when(|s| s.sharpen == Sharpen::Luma).advanced(),
+        ).when(|s| s.sharpen == Sharpen::Luma).advanced().section("Finishing"),
         dropdown(
             choices!("Color look", "SDR color grade saved with the game profile.", color_look, ["Original" => Look::Original, "Warm film" => Look::Warm, "Cool night" => Look::Cool, "Custom .cube" => Look::Cube]),
-        ),
+        ).section("Finishing"),
         Field {
             label: "Custom LUT file",
             applies: |_| true,
-            detail: false,
+            detail: false, section: "", quick: None,
             hint: "Paste the full path to a 3D .cube file.",
             input: Input::Text,
             read: |s| s.cube_path.clone(),
@@ -411,39 +441,40 @@ pub const PAGES: [&[Field]; 8] = [
                 s.cube_path = path.to_owned();
                 Ok(())
             },
-        }.when(|s| s.color_look == Look::Cube),
+        }.when(|s| s.color_look == Look::Cube).section("Finishing"),
         slider!(
             "Color look strength",
             "Blend original and graded color.",
             color_strength,
             0,
             100
-        ).when(|s| s.color_look != Look::Original),
+        ).when(|s| s.color_look != Look::Original).section("Finishing"),
         toggle!(
             "Subtitle protection",
             "Ctrl + Alt + drag to set the text area. F7 pauses protection.",
             protect_subtitles
-        ),
+        ).section("Finishing"),
         toggle!(
             "Minimap protection",
             "Alt + drag a tight box around the visible map to teach its border.",
             protect_map
-        ),
+        ).section("Finishing"),
+        slider!("Filter sharpness", "Sharpen soft edges in the Sharp filter.", sharp_strength, 0, 100).when(|s| s.scale == Scale::Sharp).quick(super::Quick::Filter),
     ],
     &[
         toggle!(
             "Vertical sync",
-            "Sync presentation to the display refresh.",
+            "Match the monitor’s refresh to reduce tearing.",
             vsync
         ),
-        slider!("HDMI volume", "Playback volume · 0–100%", volume, 0, 100),
+        slider!("HDMI volume", "Playback volume · 0–100%", volume, 0, 100).section("Sound").quick(super::Quick::Volume),
         number!(
             "Audio delay",
             "Delay playback · 0–500 ms",
             audio_delay_ms,
             |v| v <= 500,
             "Enter a delay from 0 to 500 ms"
-        ),
+        ).advanced().section("Sound"),
         toggle!(
             "Launch in fullscreen",
             "Used the next time the viewer starts.",
@@ -476,12 +507,12 @@ pub const PAGES: [&[Field]; 8] = [
             night_strength,
             0,
             100
-        ),
+        ).section("Sound").quick(super::Quick::Volume),
         Field {
             label: "Instant replay",
             hint: "F4 saves a clip. F9 opens the rewind editor.",
             applies: |_| true,
-            detail: false,
+            detail: false, section: "", quick: None,
             input: Input::Selector(&["Off", "360p · 15 FPS", "720p · 30 FPS", "1080p · 60 FPS (NVENC)", "1080p · 90 FPS (NVENC)"]),
             read: |s| (if s.replay_seconds == 0 { 0 } else if s.replay_nvenc {
                 if s.nvenc_fps == 90 { 4 } else { 3 }
@@ -497,56 +528,56 @@ pub const PAGES: [&[Field]; 8] = [
                 }
                 Ok(())
             },
-        },
+        }.section("Clips"),
         Field {
             label: "Rewind history",
             hint: "How far back you can go with F9.",
             applies: |s| s.replay_seconds > 0 && !s.replay_nvenc,
-            detail: false,
+            detail: false, section: "", quick: None,
             input: Input::Choices(&["5 seconds", "10 seconds"]),
             read: |s| usize::from(s.replay_seconds == 10).to_string(),
             write: |s,v| { if s.replay_seconds == 0 || s.replay_nvenc { return Ok(()); } s.replay_seconds = match v { "0" => 5, "1" => 10, _ => anyhow::bail!("Choose a rewind duration") }; Ok(()) },
-        },
+        }.section("Clips"),
         number!(
             "Rewind history",
             "Seconds available in F9 (5–120).",
             nvenc_history,
             |v| (5..=120).contains(&v),
             "Enter 5 to 120 seconds"
-        ).when(|s| s.replay_seconds > 0 && s.replay_nvenc),
+        ).when(|s| s.replay_seconds > 0 && s.replay_nvenc).section("Clips"),
         number!(
             "Before F4",
             "Seconds before the highlight (0–120).",
             nvenc_before,
             |v| v <= 120,
             "Enter 0 to 120 seconds"
-        ).when(|s| s.replay_seconds > 0 && s.replay_nvenc),
+        ).when(|s| s.replay_seconds > 0 && s.replay_nvenc).section("Clips"),
         number!(
             "After F4",
             "Seconds after the highlight (0–60).",
             nvenc_after,
             |v| v <= 60,
             "Enter 0 to 60 seconds"
-        ).when(|s| s.replay_seconds > 0 && s.replay_nvenc),
-        choices!("Clip picture","Enhanced samples the processed picture, including frame gen.",replay_effects,["Clean capture"=>false,"Enhanced"=>true]).when(|s| s.replay_seconds > 0),
+        ).when(|s| s.replay_seconds > 0 && s.replay_nvenc).section("Clips"),
+        choices!("Clip picture","Enhanced samples the processed picture, including frame gen.",replay_effects,["Clean capture"=>false,"Enhanced"=>true]).when(|s| s.replay_seconds > 0).section("Clips"),
         number!(
             "Before F4",
             "Seconds before the clip key · 0–15.",
             clip_before,
             |v| v <= 15,
             "Enter 0 to 15 seconds"
-        ).when(|s| s.replay_seconds > 0 && !s.replay_nvenc),
+        ).when(|s| s.replay_seconds > 0 && !s.replay_nvenc).section("Clips"),
         number!(
             "After F4",
             "Seconds to keep playing after the clip key · 0–10.",
             clip_after,
             |v| v <= 10,
             "Enter 0 to 10 seconds"
-        ).when(|s| s.replay_seconds > 0 && !s.replay_nvenc),
+        ).when(|s| s.replay_seconds > 0 && !s.replay_nvenc).section("Clips"),
         Field {
             label: "Save folder",
             applies: |_| true,
-            detail: false,
+            detail: false, section: "", quick: None,
             hint: "Screenshots and clips. Leave blank for Videos / VIce Capture.",
             input: Input::Text,
             read: |s| s.media_folder.clone(),
@@ -559,7 +590,7 @@ pub const PAGES: [&[Field]; 8] = [
                 s.media_folder = folder.to_owned();
                 Ok(())
             },
-        }.advanced(),
+        }.advanced().section("Clips"),
     ],
     &[
         choices!(
@@ -572,11 +603,11 @@ pub const PAGES: [&[Field]; 8] = [
         ).when(|s| s.overlay != Overlay::Hidden),
         number!(
             "Hide delay",
-            "Time after the pointer leaves · milliseconds",
+            "How long controls stay visible, in milliseconds.",
             overlay_timeout_ms,
             |v| (250..=10000).contains(&v),
             "Enter a delay from 250 to 10000 ms"
-        ).when(|s| s.overlay == Overlay::Auto),
+        ).when(|s| s.overlay == Overlay::Auto).advanced(),
         toggle!(
             "Keyboard shortcuts",
             "Show shortcuts beside the windowed controls.",
@@ -588,12 +619,12 @@ pub const PAGES: [&[Field]; 8] = [
             volume_step,
             1,
             25
-        ),
+        ).advanced(),
     ],
     &[
         toggle!(
             "Performance overlay",
-            "Press O during playback to toggle the HUD.",
+            "Press O to show or hide performance stats.",
             stats
         ),
         dropdown(choices!(
@@ -627,9 +658,9 @@ pub const PAGES: [&[Field]; 8] = [
             ["Floating HUD" => false, "Right dock" => true]).when(|s| s.stats),
         toggle!(
             "Frame pacing graph",
-            "App present intervals and skipped FG slots.",
+            "Show uneven frame times and skipped frames.",
             hud_pacing
-        ).when(|s| s.stats),
+        ).when(|s| s.stats).advanced(),
         toggle!(
             "Compact HUD",
             "Output FPS and latency. Hold F6 for full details.",
@@ -640,7 +671,7 @@ pub const PAGES: [&[Field]; 8] = [
         Field {
             label: "Video input",
             applies: |_| true,
-            detail: false,
+            detail: false, section: "", quick: None,
             hint: "Choose your capture card.",
             input: Input::Device(super::devices::Kind::Video),
             read: |s| s.device.clone(),
@@ -651,25 +682,25 @@ pub const PAGES: [&[Field]; 8] = [
         },
         action(
             "USB capture mode",
-            "Resolution, rate and format from the card.",
+            "Choose a size and frame rate offered by your card.",
             Input::NativeMode,
         ),
         Field {
             label: "Audio input",
             applies: |_| true,
-            detail: false,
-            hint: "Choose the card’s audio endpoint or turn it off.",
+            detail: false, section: "", quick: None,
+            hint: "Choose where the game sound comes from.",
             input: Input::Device(super::devices::Kind::Input),
             read: |s| s.audio_input.clone(),
             write: |s, v| {
                 s.audio_input = v.to_owned();
                 Ok(())
             },
-        },
+        }.section("Audio"),
         Field {
             label: "Playback device",
             applies: |_| true,
-            detail: false,
+            detail: false, section: "", quick: None,
             hint: "Where HDMI audio should play.",
             input: Input::Device(super::devices::Kind::Output),
             read: |s| s.audio_output.clone().unwrap_or_default(),
@@ -677,12 +708,12 @@ pub const PAGES: [&[Field]; 8] = [
                 s.audio_output = (!v.is_empty()).then(|| v.to_owned());
                 Ok(())
             },
-        },
+        }.section("Audio"),
         toggle!(
             "Allow nearest mode",
             "Use the closest advertised size and rate.",
             auto_capture_mode
-        ),
+        ).advanced(),
         number!(
             "Capture width",
             "Even pixels · 16–8192",
@@ -707,7 +738,7 @@ pub const PAGES: [&[Field]; 8] = [
         Field {
             label: "Pixel format",
             applies: |_| true,
-            detail: false,
+            detail: false, section: "", quick: None,
             hint: "Auto picks a supported input format.",
             input: Input::Choices(&["Auto", "NV12", "YUY2", "UYVY", "RGB32", "MJPG", "P010"]),
             read: |s| {
@@ -734,18 +765,18 @@ pub const PAGES: [&[Field]; 8] = [
             "Record game audio",
             "Include the game mix in clips independently of speaker volume.",
             record_game_audio
-        ),
+        ).section("Audio"),
         slider!(
             "Game recording level",
             "Level of the saved game track.",
             game_record_level,
             0,
             100
-        ).when(|s| s.record_game_audio && s.audio_input != "off"),
+        ).when(|s| s.record_game_audio && s.audio_input != "off").section("Audio"),
         Field {
             label: "Mic input",
             applies: |_| true,
-            detail: false,
+            detail: false, section: "", quick: None,
             hint: "Optional PC input recorded as its own AAC track. Mic monitoring is off.",
             input: Input::Device(super::devices::Kind::Input),
             read: |s| s.mic_input.clone(),
@@ -753,45 +784,45 @@ pub const PAGES: [&[Field]; 8] = [
                 s.mic_input = v.to_owned();
                 Ok(())
             },
-        },
+        }.section("Audio"),
         slider!(
             "Mic recording level",
             "Applies to the mic track only.",
             mic_volume,
             0,
             100
-        ).when(|s| s.mic_input != "off"),
+        ).when(|s| s.mic_input != "off").section("Audio"),
     ],
     &[
         action(
             "Saved profiles",
-            "Keys 1–9 recall the first nine profiles.",
+            "Choose a profile, then click Load. Keys 1–9 load directly.",
             Input::ProfileList,
         ),
         action(
             "Profile name",
-            "Rename the selection with Apply & save.",
+            "Edit the name, then click Save.",
             Input::ProfileName,
-        ),
+        ).advanced(),
         action(
-            "Selected profile",
-            "Update replaces the selected profile using the scope below.",
+            "Profile actions",
+            "Load to play. Save here replaces this profile.",
             Input::ProfileActions,
         ),
         action(
             "New profile",
-            "Name a copy of your current settings.",
+            "Give your current setup a name, then click Create.",
             Input::NewProfile,
         ),
-        choices!("Save profile with", "Match input recalls effects and audio when this mode opens.", profile_scope,
-            ["Effects" => crate::profiles::Scope::Effects, "Capture + audio" => crate::profiles::Scope::Full, "Match input" => crate::profiles::Scope::Auto]),
+        choices!("Save profile with", "Choose what a new profile remembers.", profile_scope,
+            ["Picture only" => crate::profiles::Scope::Effects, "Include devices" => crate::profiles::Scope::Full, "Auto by input" => crate::profiles::Scope::Auto]).advanced(),
     ],
     &[
-        choices!("Original side", "The other side shows the enabled effects below.", compare_side,
+        choices!("Original side", "Hold C to show the original on this side.", compare_side,
           ["Left" => OriginalSide::Left, "Right" => OriginalSide::Right, "Top" => OriginalSide::Top, "Bottom" => OriginalSide::Bottom]),
         slider!(
             "Divider position",
-            "Percent from the left or top · 5–95%",
+            "Move the split between original and enhanced video.",
             compare_divider,
             5,
             95
@@ -800,22 +831,22 @@ pub const PAGES: [&[Field]; 8] = [
             "Frame generation",
             "Show interpolated motion when frame gen is active.",
             compare_fg
-        ),
+        ).advanced(),
         toggle!(
             "DLSS 5",
             "Include the active neural rendering blend.",
             compare_neural
-        ),
+        ).advanced(),
         toggle!(
             "RTX Video Super Resolution",
             "Include the active RTX video enhancement.",
             compare_rtx
-        ),
+        ).advanced(),
         toggle!(
             "Upscaling filter",
             "Include your selected filter and its sharpening.",
             compare_filter
-        ),
+        ).advanced(),
     ],
 ];
 #[cfg(test)]
