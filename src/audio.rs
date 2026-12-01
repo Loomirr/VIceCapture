@@ -302,8 +302,14 @@ fn run(settings: &Settings, controls: &Controls) -> Result<()> {
                     let mut data = ptr::null_mut();
                     let mut count = 0;
                     let mut flags = 0;
-                    let mut qpc = 0u64;
-                    source.GetBuffer(&mut data, &mut count, &mut flags, None, Some(&mut qpc))?;
+                    let (mut qpc, mut position) = (0u64, 0u64);
+                    source.GetBuffer(
+                        &mut data,
+                        &mut count,
+                        &mut flags,
+                        Some(&mut position),
+                        Some(&mut qpc),
+                    )?;
                     let bytes = count as usize * frame_bytes;
                     if settings.record_game_audio
                         && controls.sound.enabled()
@@ -318,6 +324,7 @@ fn run(settings: &Settings, controls: &Controls) -> Result<()> {
                             count,
                             flags,
                             qpc,
+                            position,
                             samples_per_second,
                             settings.game_record_level,
                         );
@@ -407,6 +414,7 @@ unsafe fn record_packet(
     count: u32,
     flags: u32,
     qpc: u64,
+    position: u64,
     samples_per_second: u32,
     gain: u32,
 ) {
@@ -445,7 +453,14 @@ unsafe fn record_packet(
                 *v = (i32::from(*v) * gain as i32 / 100) as i16;
             }
         }
-        sound.add_track(track, now - age, samples_per_second, samples);
+        sound.add_packet(
+            track,
+            now - age,
+            samples_per_second,
+            samples,
+            (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0).then_some(position),
+            flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0,
+        );
     }
 }
 
@@ -477,7 +492,14 @@ fn microphone(settings: &Settings, controls: &Controls) -> Result<()> {
             }
             while source.GetNextPacketSize()? > 0 {
                 let (mut data, mut count, mut flags, mut qpc) = (ptr::null_mut(), 0, 0, 0);
-                source.GetBuffer(&mut data, &mut count, &mut flags, None, Some(&mut qpc))?;
+                let mut position = 0;
+                source.GetBuffer(
+                    &mut data,
+                    &mut count,
+                    &mut flags,
+                    Some(&mut position),
+                    Some(&mut qpc),
+                )?;
                 if controls.sound.enabled() {
                     record_packet(
                         &controls.sound,
@@ -488,6 +510,7 @@ fn microphone(settings: &Settings, controls: &Controls) -> Result<()> {
                         count,
                         flags,
                         qpc,
+                        position,
                         rate,
                         settings.mic_volume,
                     );

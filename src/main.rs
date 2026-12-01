@@ -264,6 +264,7 @@ struct Scheduled {
 #[derive(Clone, PartialEq, Eq)]
 struct RtxConfig {
     path: PathBuf,
+    hdr: bool,
     mode: config::RtxMode,
     strength: u32,
     input: (u32, u32),
@@ -392,8 +393,6 @@ impl Playback {
         let state = |selected: bool, running: bool, loading: bool, bypassed: bool, zero: bool| {
             if !selected {
                 ui::EffectState::Off
-            } else if self.native_hdr(settings) {
-                ui::EffectState::Selected("SDR only")
             } else if self.mode.is_none() {
                 ui::EffectState::Selected("Waiting")
             } else if bypassed {
@@ -403,7 +402,11 @@ impl Playback {
             } else if loading {
                 ui::EffectState::Selected("Loading")
             } else if running {
-                ui::EffectState::On
+                if self.native_hdr(settings) {
+                    ui::EffectState::Selected("HDR")
+                } else {
+                    ui::EffectState::On
+                }
             } else {
                 ui::EffectState::Selected("Unavailable")
             }
@@ -492,7 +495,14 @@ impl Playback {
         self.previous = None;
         self.scheduled = None;
         self.reset_pacing();
-        if !settings.neural || self.native_hdr(settings) {
+        if let Err(e) = self
+            .video
+            .configure_hdr_neural(settings.neural && settings.neural_strength > 0)
+        {
+            self.neural_status = format!("DLSS 5 unavailable · {e:#}");
+            return;
+        }
+        if !settings.neural {
             return;
         }
         if settings.neural_strength == 0 {
@@ -721,8 +731,17 @@ impl Playback {
         self.rtx_request = None;
         self.last_enhanced = false;
         self.rtx_status = "RTX off".into();
-        if !settings.rtx || self.native_hdr(settings) {
+        if self.native_hdr(settings) {
             self.video.clear_enhancement();
+            self.previous = None;
+            self.scheduled = None;
+            self.reset_pacing();
+        }
+        if !settings.rtx || settings.rtx_strength == 0 {
+            self.video.clear_enhancement();
+            if settings.rtx {
+                self.rtx_status = "RTX bypassed · 0% strength".into();
+            }
             return;
         }
         let Some(mode) = self.mode else { return };
@@ -746,6 +765,7 @@ impl Playback {
             )?;
             Ok(RtxConfig {
                 path,
+                hdr: self.native_hdr(settings),
                 mode: settings.rtx_mode,
                 strength: settings.rtx_strength,
                 input: if height < mode.height {
@@ -798,6 +818,7 @@ impl Playback {
                     job.strength,
                     job.input,
                     job.output,
+                    job.hdr,
                     luid,
                 );
                 let _ = sender.send(outcome);
@@ -837,6 +858,9 @@ impl Playback {
             Ok(rtx) => {
                 self.rtx_status = format!("RTX {}p · {}", config.output.1, config.mode.label());
                 self.rtx = Some(rtx);
+                if config.hdr {
+                    self.signature = None;
+                }
             }
             Err(error) => {
                 self.video.clear_enhancement();
@@ -904,6 +928,15 @@ impl Playback {
                 self.neural_status = format!("DLSS 5 interrupted · {error:#}");
             }
         }
+        if self.native_hdr(settings)
+            && let Some(anchor) = self.previous
+        {
+            self.video.reset_hdr_rtx(anchor.index);
+            if self.rtx_visible(settings) && !self.trial.bypass() {
+                self.prepared_rtx = self.run_rtx(Image::Anchor(anchor.index), Some(anchor));
+            }
+            self.video.sync_hdr_engine(anchor.index);
+        }
         if !held {
             self.video.end_comparison();
         }
@@ -911,6 +944,7 @@ impl Playback {
     }
 
     fn run_rtx(&mut self, image: Image, capture: Option<Anchor>) -> Option<Duration> {
+        let hdr = self.rtx_request.as_ref().is_some_and(|r| r.hdr);
         let effect = self.rtx.as_mut()?;
         let started = Instant::now();
         match self
@@ -918,12 +952,16 @@ impl Playback {
             .stage_rtx(image, self.generation.working_frames())
             .and_then(|()| {
                 let anchor = match (&mut self.generation, capture) {
-                    (Generation::Nvidia(vfg), Some(a)) => {
+                    (Generation::Nvidia(vfg), Some(a)) if !hdr => {
                         Some((vfg.as_mut(), a.index, a.input.sequence))
                     }
                     _ => None,
                 };
-                effect.process(anchor)
+                effect.process(anchor)?;
+                if hdr && let Image::Anchor(i) = image {
+                    self.video.store_hdr_rtx(i)?;
+                }
+                Ok(())
             }) {
             Ok(()) => Some(started.elapsed()),
             Err(error) => {
@@ -957,6 +995,9 @@ impl Playback {
                 if !interpolated_rtx && input.is_some() {
                     rtx_time = Some(duration);
                 }
+            } else if self.native_hdr(settings) {
+                // Native HDR is enhanced once per distinct capture, before interpolation.
+                enhanced = false;
             } else if input.is_none() && self.last_enhanced && self.last_image == Some(image) {
                 enhanced = true;
             } else {
@@ -1015,7 +1056,7 @@ impl Playback {
             let budget = pair.step * settings.fg_budget_percent / 100;
             let start = Instant::now();
             let mut cutoff = pair.when + budget;
-            if pair.index == 1 && multiplier > 2 && self.prepared_rtx.is_some() {
+            if pair.index == 1 && multiplier > 2 && !pair.capture_work.is_zero() {
                 // The first slot also pays for capture-side effects. Use part of the next
                 // interval when necessary, while keeping later slots and the original on schedule.
                 cutoff = cutoff.max((cutoff + pair.step / 2).min(start + budget));
@@ -1229,6 +1270,7 @@ impl Playback {
         };
         let processing_start = Instant::now();
         self.video.upload(frame, anchor.index)?;
+        let finish_hdr_anchor = self.video.hdr_effect_surfaces();
         if let Some(picture) = &mut self.neural {
             let result = sampled
                 .map_or_else(|| Video::signature(frame), Ok)
@@ -1256,9 +1298,12 @@ impl Playback {
         let was_prepared = self.prepared_rtx.take().is_some();
         if self.rtx_visible(settings)
             && !self.trial.bypass()
-            && self.generation.working_frames().is_some()
+            && (self.native_hdr(settings) || self.generation.working_frames().is_some())
         {
             self.prepared_rtx = self.run_rtx(Image::Anchor(anchor.index), Some(anchor));
+        }
+        if finish_hdr_anchor {
+            self.video.sync_hdr_engine(anchor.index);
         }
         if was_prepared != self.prepared_rtx.is_some() {
             // Only interpolate matching treatments, including at a trial or compare transition.
@@ -1329,11 +1374,15 @@ impl Playback {
                 );
             }
             if available && !cut {
+                let processed_at_capture = self.prepared_rtx.is_some()
+                    || (self.native_hdr(settings)
+                        && self.neural.is_some()
+                        && (!self.compare || settings.compare_neural));
                 return self.emit(
                     Scheduled {
                         anchor,
                         previous,
-                        when: if self.prepared_rtx.is_some() {
+                        when: if processed_at_capture {
                             // Allow capture-side processing to use half a slot without adding a full frame of latency.
                             Instant::now().clamp(frame.received, frame.received + step / 2)
                         } else {
@@ -1345,7 +1394,7 @@ impl Playback {
                         missed: false,
                         flow_ready: false,
                         peak_cost: Duration::ZERO,
-                        capture_work: if self.prepared_rtx.is_some() {
+                        capture_work: if processed_at_capture {
                             processing_start.elapsed()
                         } else {
                             Duration::ZERO
@@ -1418,7 +1467,17 @@ fn update_panel_status(
             fault
                 .or(playback.fg_error.as_deref())
                 .unwrap_or(&playback.generation_status(settings)),
-            &if let Some(hdr) = playback.video.hdr_status() {
+            &if settings.rtx
+                && (playback.rtx_status.starts_with("RTX unavailable")
+                    || playback.rtx_status.starts_with("RTX interrupted"))
+            {
+                playback.rtx_status.clone()
+            } else if settings.neural
+                && (playback.neural_status.starts_with("DLSS 5 unavailable")
+                    || playback.neural_status.starts_with("DLSS 5 interrupted"))
+            {
+                playback.neural_status.clone()
+            } else if let Some(hdr) = playback.video.hdr_status() {
                 hdr.to_owned()
             } else if let Some(e) = &playback.picture_error {
                 e.clone()
@@ -2151,10 +2210,15 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
             if let Some(error) = &reported_fault {
                 bail!("{error}");
             }
-            if settings.rtx && playback.rtx_status.starts_with("RTX unavailable") {
+            if settings.rtx
+                && (playback.rtx_status.starts_with("RTX unavailable")
+                    || playback.rtx_status.starts_with("RTX interrupted"))
+            {
                 bail!("{}", playback.rtx_status);
             }
-            if playback.previous.is_some() && (!settings.rtx || playback.rtx.is_some()) {
+            if playback.previous.is_some()
+                && (!settings.rtx || settings.rtx_strength == 0 || playback.rtx.is_some())
+            {
                 metrics = timing::Stats::new(args.timing_csv.is_some());
                 metrics.reset_rates(inbox.counts());
                 end = Some(Instant::now() + duration);

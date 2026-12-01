@@ -23,10 +23,17 @@ Vertex fullscreenVertex(uint id : SV_VertexID) {
 }
 
 // ST 2084 EOTF, BT.2020 to BT.709, and a luminance-preserving SDR shoulder.
-float3 hdrToSdr(float3 pq) {
+float3 pqToNits(float3 pq) {
     float3 p = pow(pq, 32.0 / 2523.0);
     float3 pqPower = max(p - 3424.0 / 4096.0, 0) / (2413.0 / 128.0 - 2392.0 / 128.0 * p);
-    float3 nits = 10000.0 * pow(pqPower, 16384.0 / 2610.0);
+    return 10000.0 * pow(pqPower, 16384.0 / 2610.0);
+}
+float3 nitsToPq(float3 nits) {
+    float3 p = pow(saturate(nits / 10000.0), 2610.0 / 16384.0);
+    return pow((3424.0 / 4096.0 + (2413.0 / 128.0) * p) / (1 + (2392.0 / 128.0) * p), 2523.0 / 32.0);
+}
+float3 hdrToSdr(float3 pq) {
+    float3 nits = pqToNits(pq);
     float3 rgb = mul(float3x3(
          1.66049, -0.58764, -0.07285,
         -0.12455,  1.13290, -0.00835,
@@ -101,6 +108,32 @@ float4 neuralBlend(Vertex vertex) : SV_Target {
     float3 input = image1.SampleLevel(smoothSampler, vertex.uv, 0).rgb;
     float3 enhanced = motionField.SampleLevel(smoothSampler, vertex.uv, 0).rgb;
     return float4(saturate(original + (enhanced - input) * (options / 100.0)), 1);
+}
+
+// CUDA's D3D interop accepts RGBA8 carriers. Preserve the packed RGB10A2 bits exactly.
+float4 packHdrVsr(Vertex v) : SV_Target {
+    uint3 rgb = uint3(round(saturate(image0.SampleLevel(smoothSampler, v.uv, 0).rgb) * 1023));
+    uint bits = rgb.r | (rgb.g << 10) | (rgb.b << 20) | (3u << 30);
+    return float4(uint4(bits, bits >> 8, bits >> 16, bits >> 24) & 255) / 255.0;
+}
+float4 unpackHdrVsr(Vertex v) : SV_Target {
+    uint4 bytes = uint4(round(image0.Load(int3(v.position.xy, 0)) * 255));
+    uint bits = bytes.r | (bytes.g << 8) | (bytes.b << 16) | (bytes.a << 24);
+    return float4(float3(uint3(bits, bits >> 10, bits >> 20) & 1023) / 1023.0, 1);
+}
+
+// Transfer the SDR model's luminance detail onto the original BT.2020 light.
+float4 neuralBlendHdr(Vertex vertex) : SV_Target {
+    float3 pq = image0.SampleLevel(pointSampler, vertex.uv, 0).rgb;
+    float3 luma = float3(0.2126, 0.7152, 0.0722);
+    float before = dot(image1.SampleLevel(smoothSampler, vertex.uv, 0).rgb, luma);
+    float after = dot(motionField.SampleLevel(smoothSampler, vertex.uv, 0).rgb, luma);
+    float3 nits = pqToNits(pq);
+    float peak = max(nits.r, max(nits.g, nits.b));
+    float weight = smoothstep(0, 2, peak) * (1 - smoothstep(400, 1000, peak));
+    float stops = clamp(2.2 * log2((0.025 + after) / (0.025 + before)), -0.75, 0.75) * weight * (options * 0.01);
+    if (abs(stops) < 0.0001) return float4(pq, 1);
+    return float4(nitsToPq(nits * exp2(stops)), 1);
 }
 
 // Both sides use the same full-picture UV. Keep the divider inside the raw side.

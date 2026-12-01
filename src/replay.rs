@@ -200,10 +200,31 @@ pub enum Track {
     Mic,
 }
 struct Packet {
+    position: Option<u64>,
+    discontinuity: bool,
     track: Track,
     start: Instant,
     rate: u32,
     samples: Vec<i16>,
+}
+impl Packet {
+    fn frames(&self) -> usize {
+        self.samples.len() / 2
+    }
+    fn follows(&self, prev: &Self) -> bool {
+        if self.discontinuity || self.rate != prev.rate {
+            return false;
+        }
+        if let (Some(at), Some(last)) = (self.position, prev.position) {
+            return last.checked_add(prev.frames() as u64) == Some(at);
+        }
+        let expected =
+            prev.start + Duration::from_secs_f64(prev.frames() as f64 / f64::from(prev.rate));
+        self.start
+            .max(expected)
+            .duration_since(self.start.min(expected))
+            <= Duration::from_millis(2)
+    }
 }
 struct Audition {
     start: Instant,
@@ -264,8 +285,19 @@ impl Sound {
         self.add_track(Track::Game, start, rate, samples);
     }
     pub fn add_track(&self, track: Track, start: Instant, rate: u32, samples: Vec<i16>) {
+        self.add_packet(track, start, rate, samples, None, false);
+    }
+    pub fn add_packet(
+        &self,
+        track: Track,
+        start: Instant,
+        rate: u32,
+        samples: Vec<i16>,
+        position: Option<u64>,
+        discontinuity: bool,
+    ) {
         let seconds = self.seconds.load(Ordering::Relaxed);
-        if seconds == 0 || rate == 0 {
+        if seconds == 0 || rate == 0 || samples.len() < 2 {
             return;
         }
         let mut q = self.packets.lock().unwrap();
@@ -276,6 +308,8 @@ impl Sound {
             q.pop_front();
         }
         q.push_back(Arc::new(Packet {
+            position,
+            discontinuity,
             track,
             start,
             rate,
@@ -464,8 +498,10 @@ impl Replay {
                 .unwrap()
                 .iter()
                 .filter(|p| {
-                    p.start < end
+                    // Include neighboring packets so timestamp jitter cannot clip a trim boundary.
+                    p.start < end + Duration::from_millis(20)
                         && p.start
+                            + Duration::from_millis(20)
                             + Duration::from_secs_f64((p.samples.len() / 2) as f64 / p.rate as f64)
                             > start
                 })
@@ -572,23 +608,63 @@ impl Snapshot {
         )
     }
     fn audio(&self, track: Track, start: Instant, count: usize) -> Option<Vec<i16>> {
-        let end = start + Duration::from_secs_f64(count as f64 / 48000.);
+        let packets: Vec<_> = self.audio.iter().filter(|p| p.track == track).collect();
+        let mut rest = packets.as_slice();
         let mut out = None;
-        for p in self.audio.iter().filter(|p| p.track == track) {
-            let duration = Duration::from_secs_f64((p.samples.len() / 2) as f64 / p.rate as f64);
-            if p.start >= end || p.start + duration <= start {
+        while !rest.is_empty() {
+            let len = rest
+                .windows(2)
+                .position(|p| !p[1].follows(p[0]))
+                .map_or(rest.len(), |i| i + 1);
+            let (run, remaining) = rest.split_at(len);
+            rest = remaining;
+            let first = run[0];
+            let last = run[len - 1];
+            let frames: usize = run.iter().map(|p| p.frames()).sum();
+            let nominal = f64::from(first.rate);
+            // Match the device clock over a long continuous take. Packet delivery jitter
+            // must never insert silence or overwrite samples between neighboring packets.
+            let elapsed = last
+                .start
+                .saturating_duration_since(first.start)
+                .as_secs_f64();
+            let measured = (frames - last.frames()) as f64 / elapsed;
+            let rate = if elapsed >= 2. && (measured / nominal - 1.).abs() < 0.002 {
+                measured
+            } else {
+                nominal
+            };
+            let origin = if first.start >= start {
+                first.start.duration_since(start).as_secs_f64()
+            } else {
+                -start.duration_since(first.start).as_secs_f64()
+            };
+            let offset = (origin * 48000.).round() as i64;
+            let begin = offset.max(0) as usize;
+            let end = (offset + (frames as f64 * 48000. / rate).round() as i64).max(0) as usize;
+            if begin >= end.min(count) {
                 continue;
             }
-            let dst = p.start.saturating_duration_since(start).as_secs_f64() * 48000.;
-            let skip = start.saturating_duration_since(p.start).as_secs_f64() * p.rate as f64;
             let samples = out.get_or_insert_with(|| vec![0i16; count * 2]);
-            let dest = dst.round() as usize;
-            for i in dest..count {
-                let j = ((i - dest) as f64 * p.rate as f64 / 48000. + skip).floor() as usize;
-                if j >= p.samples.len() / 2 {
-                    break;
+            let mut packet = 0;
+            let mut base = 0;
+            for i in begin..end.min(count) {
+                let at = (i as i64 - offset) as f64 * rate / 48000.;
+                let j = (at as usize).min(frames - 1);
+                while j >= base + run[packet].frames() {
+                    base += run[packet].frames();
+                    packet += 1;
                 }
-                samples[i * 2..i * 2 + 2].copy_from_slice(&p.samples[j * 2..j * 2 + 2]);
+                let src = &run[packet].samples;
+                let k = 2 * (j - base);
+                let next = src
+                    .get(k + 2..k + 4)
+                    .or_else(|| run.get(packet + 1).map(|p| &p.samples[..2]))
+                    .unwrap_or(&src[k..k + 2]);
+                for c in 0..2 {
+                    let a = f64::from(src[k + c]);
+                    samples[2 * i + c] = (a + (f64::from(next[c]) - a) * at.fract()).round() as i16;
+                }
             }
         }
         out
@@ -823,6 +899,35 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn clip_audio_preserves_real_device_gaps_and_resamples_across_packets() {
+        let start = Instant::now();
+        let mut ring = Replay::default();
+        ring.reset(5);
+        for (time, pos, amp) in [(0, 0, 1000), (10, 441, 2000), (30, 1323, 3000)] {
+            ring.sound.add_packet(
+                Track::Game,
+                start + Duration::from_millis(time),
+                44100,
+                vec![amp; 882],
+                Some(pos),
+                false,
+            );
+        }
+        let snap = Snapshot {
+            frames: vec![],
+            audio: ring.sound.packets.lock().unwrap().iter().cloned().collect(),
+            fps: 30,
+            start,
+            end: start + Duration::from_millis(40),
+        };
+        let out = snap.audio(Track::Game, start, 1920).unwrap();
+        assert!((1000..2000).contains(&out[479 * 2]));
+        assert_eq!(out[480 * 2], 2000);
+        assert!(out[960 * 2..1440 * 2].iter().all(|s| *s == 0));
+        assert_eq!(out[1440 * 2], 3000);
+    }
+
     #[test]
     fn scrub_and_export_keep_clean_pixels_and_synchronized_audio() -> Result<()> {
         let d = std::env::temp_dir().join(format!("vice-rewind-test-{}", std::process::id()));

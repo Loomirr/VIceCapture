@@ -68,13 +68,30 @@ fn game_and_mic_are_separate_synchronized_aac_tracks_at_90() -> Result<()> {
         });
     }
     for (track, hz) in [(Track::Game, 440.), (Track::Mic, 880.)] {
-        let tone = (0..96000)
+        let tone: Vec<i16> = (0..96000)
             .flat_map(|i| {
                 let a = ((i as f64 * std::f64::consts::TAU * hz / 48000.).sin() * 15000.) as i16;
                 [a, a]
             })
             .collect();
-        ring.sound.add_track(track, start, 48000, tone);
+        for (i, chunk) in tone.chunks_exact(960).enumerate() {
+            // Model USB/QPC jitter independently of the monotonically advancing device clock.
+            let jitter = [0, 800, 150, 1200][i % 4];
+            ring.sound.add_packet(
+                track,
+                start + Duration::from_micros(i as u64 * 10_000 + jitter),
+                48000,
+                chunk.to_vec(),
+                Some(i as u64 * 480),
+                false,
+            );
+        }
+        let pcm = ring.snapshot()?.audio(track, start, 96000).unwrap();
+        assert_eq!(
+            pcm.iter().zip(&tone).filter(|(a, b)| a != b).count(),
+            0,
+            "Packet jitter changed the continuous tone before AAC encoding"
+        );
     }
     let dir = std::env::temp_dir().join(format!("vice-tracks-{}", std::process::id()));
     let path = ring.snapshot()?.trim(9, 98)?.export(&dir, 0, true)?;
@@ -95,6 +112,12 @@ fn game_and_mic_are_separate_synchronized_aac_tracks_at_90() -> Result<()> {
         let freq = mid.windows(2).filter(|a| a[0] <= 0 && a[1] > 0).count() as f64 * 48000.
             / mid.len() as f64;
         eprintln!("Track {index}: {freq:.1} Hz, duration {end:.3} s");
+        // A gap or abrupt edit in this sine wave creates a much larger second difference.
+        let impulses = mid
+            .windows(3)
+            .filter(|w| (i32::from(w[0]) - 2 * i32::from(w[1]) + i32::from(w[2])).abs() > 1500)
+            .count();
+        assert_eq!(impulses, 0, "Clicks in the decoded track");
         frequencies.push(freq);
     }
     frequencies.sort_by(f64::total_cmp);

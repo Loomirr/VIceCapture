@@ -46,10 +46,47 @@ impl Processor {
         Ok(())
     }
 }
+pub(super) struct HdrVsr {
+    pub anchors: [Texture; 2],
+    pub input: (u32, u32),
+    pub output: (u32, u32),
+    pub pack: ID3D11PixelShader,
+    pub unpack: ID3D11PixelShader,
+}
 pub(super) struct NativeFrames {
     // Preserve original PQ values independently of the 8-bit RGB interface to VFG.
     pub originals: [Texture; 2],
     pub engine: Option<[Texture; 3]>,
+    pub neural: Option<[Texture; 2]>,
+    pub upscaled: Option<HdrVsr>,
+    pub(super) neural_valid: [std::cell::Cell<bool>; 2],
+    rtx_valid: [std::cell::Cell<bool>; 2],
+}
+
+impl NativeFrames {
+    pub fn before_rtx(&self, index: usize) -> &Texture {
+        if self.neural_valid[index].get()
+            && let Some(pair) = &self.neural
+        {
+            &pair[index]
+        } else {
+            &self.originals[index]
+        }
+    }
+    pub fn picture(&self, index: usize, mut mode: Mode) -> (&Texture, Mode) {
+        if self.rtx_valid[index].get()
+            && let Some(vsr) = &self.upscaled
+        {
+            (mode.width, mode.height) = vsr.output;
+            (&vsr.anchors[index], mode)
+        } else {
+            (self.before_rtx(index), mode)
+        }
+    }
+    pub fn reset(&self, index: usize) {
+        self.neural_valid[index].set(false);
+        self.rtx_valid[index].set(false);
+    }
 }
 
 pub(super) struct Output {
@@ -96,6 +133,10 @@ impl Video {
             Some(NativeFrames {
                 originals: [tex()?, tex()?],
                 engine: None,
+                neural: None,
+                upscaled: None,
+                neural_valid: Default::default(),
+                rtx_valid: Default::default(),
             })
         } else {
             None
@@ -104,6 +145,70 @@ impl Video {
         self.hdr.checked = None;
         self.hdr.display = None;
         self.hdr.last_scale = None;
+        Ok(())
+    }
+
+    pub fn configure_hdr_neural(&mut self, enabled: bool) -> Result<()> {
+        if let Some(f) = &mut self.frames
+            && let Some(n) = &mut f.native
+        {
+            n.neural_valid = Default::default();
+            if enabled && n.neural.is_none() {
+                let make = || unsafe {
+                    Texture::create(
+                        &self.device,
+                        f.mode.width,
+                        f.mode.height,
+                        DXGI_FORMAT_R10G10B10A2_UNORM,
+                        true,
+                    )
+                };
+                n.neural = Some([make()?, make()?]);
+            } else if !enabled {
+                n.neural = None;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn hdr_effect_surfaces(&self) -> bool {
+        self.frames
+            .as_ref()
+            .and_then(|f| f.native.as_ref())
+            .is_some_and(|n| n.neural.is_some() || n.upscaled.is_some())
+    }
+    pub fn reset_hdr_rtx(&self, index: usize) {
+        if let Some(n) = self.frames.as_ref().and_then(|f| f.native.as_ref()) {
+            n.rtx_valid[index].set(false);
+        }
+    }
+    pub fn sync_hdr_engine(&self, index: usize) {
+        if let Some(f) = &self.frames
+            && let Some(n) = &f.native
+            && let Some(engine) = &n.engine
+        {
+            let (src, mode) = n.picture(index, f.mode);
+            self.scale_texture(src, mode, &engine[index], (f.mode.width, f.mode.height));
+        }
+    }
+
+    pub fn store_hdr_rtx(&self, index: usize) -> Result<()> {
+        let n = self
+            .frames
+            .as_ref()
+            .and_then(|f| f.native.as_ref())
+            .context("Missing HDR input")?;
+        let vsr = n.upscaled.as_ref().context("Missing HDR RTX history")?;
+        let (out, _) = self.enhanced.as_ref().context("Missing RTX output")?;
+        unsafe {
+            self.draw(
+                &vsr.unpack,
+                &vsr.anchors[index].target,
+                std::slice::from_ref(&out.view),
+                full_view(vsr.output.0, vsr.output.1),
+            );
+        }
+        n.rtx_valid[index].set(true);
         Ok(())
     }
 

@@ -48,6 +48,9 @@ impl Video {
 
     pub fn restore_capture(&self) {
         if let (Some(frames), Some((index, format, options))) = (&self.frames, self.last_upload) {
+            if let Some(n) = &frames.native {
+                n.reset(index);
+            }
             if let Some(t) = &self.treatment {
                 t.capture(self, frames, index);
             } else {
@@ -773,6 +776,114 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the local NVIDIA VSR and neural runtimes"]
+    fn hdr_effects_process_native_anchors() -> Result<()> {
+        use crate::capture::{Pattern, pq_pattern_background, pq_pattern_motion};
+        hidden_video(|video| {
+            let mut s = Settings {
+                width: 1280,
+                height: 720,
+                fps: 60.,
+                hdr: crate::config::Hdr::Native,
+                rtx_height: 720,
+                rtx_strength: 100,
+                neural_strength: 100,
+                framegen: false,
+                ..Default::default()
+            };
+            let mode = Pattern::Hdr(2).mode(&s);
+            let mut p = Playback::new(video);
+            p.set_mode(mode, &s)?;
+            let mut pixels = pq_pattern_background(1280, 720);
+            pq_pattern_motion(&mut pixels, 1280, 720, 3);
+            let f = Frame::from_pattern(mode, pixels, 3);
+            for (neural, rtx) in [(true, false), (false, true), (true, true)] {
+                s.neural = neural;
+                s.rtx = rtx;
+                p.configure_neural(&s);
+                p.configure_rtx(&s);
+                let deadline = Instant::now() + Duration::from_secs(25);
+                while p.rtx_loading.is_some() && Instant::now() < deadline {
+                    p.finish_rtx_load();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(p.neural.is_some(), neural, "{}", p.neural_status);
+                assert_eq!(p.rtx.is_some(), rtx, "{}", p.rtx_status);
+                p.accept(&f, &s, &mut Stats::new(false))?;
+                assert_eq!(p.prepared_rtx.is_some(), rtx, "{}", p.rtx_status);
+                let n = p.video.frames.as_ref().unwrap().native.as_ref().unwrap();
+                let original = readback(&p.video, &n.originals[0].raw)?;
+                let processed = readback(&p.video, &n.picture(0, mode).0.raw)?;
+                let code = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap()) & 0x3fff_ffff;
+                let mut changed = 0;
+                let mut bright = 0;
+                let mut light_preserved = 0;
+                let mut error = [0u64; 3];
+                for (a, b) in original.chunks_exact(4).zip(processed.chunks_exact(4)) {
+                    let (a, b) = (code(a), code(b));
+                    changed += usize::from(a != b);
+                    for (c, sum) in error.iter_mut().enumerate() {
+                        *sum +=
+                            u64::from(((a >> (10 * c)) & 1023).abs_diff((b >> (10 * c)) & 1023));
+                    }
+                    if (a & 1023) >= 775 {
+                        bright += 1;
+                        light_preserved += usize::from((b & 1023) > 715);
+                        if !rtx {
+                            assert_eq!(a, b, "Neural changed a protected HDR highlight");
+                        }
+                    }
+                }
+                assert!(
+                    changed > 100,
+                    "HDR effect made no meaningful change ({changed} pixels)"
+                );
+                assert!(
+                    bright > 0 && light_preserved * 100 > 85 * bright,
+                    "Lost HDR highlights: {light_preserved}/{bright}"
+                );
+                assert!(
+                    error.iter().all(|e| *e < 35 * 1280 * 720),
+                    "Unexpected HDR channel shift: {error:?}"
+                );
+                if rtx && !neural {
+                    // Bypass inference to verify the D3D byte carrier is lossless for every channel.
+                    p.video.stage_rtx(Image::Anchor(0), None)?;
+                    unsafe {
+                        p.video.context.CopyResource(
+                            &p.video.enhanced.as_ref().unwrap().0.raw,
+                            &p.video.enhancement_input.as_ref().unwrap().raw,
+                        );
+                    }
+                    p.video.store_hdr_rtx(0)?;
+                    assert!(
+                        original == readback(&p.video, &n.picture(0, mode).0.raw)?,
+                        "HDR transfer altered 10-bit pixels"
+                    );
+                    let mut moved = pq_pattern_background(1280, 720);
+                    pq_pattern_motion(&mut moved, 1280, 720, 30);
+                    p.video.upload(&Frame::from_pattern(mode, moved, 4), 1)?;
+                    p.run_rtx(Image::Anchor(1), None)
+                        .context("RTX missed second HDR frame")?;
+                    let n = p.video.frames.as_ref().unwrap().native.as_ref().unwrap();
+                    let second = readback(&p.video, &n.picture(1, mode).0.raw)?;
+                    let red = |x| {
+                        let i = (1280 * 255 + x) * 4;
+                        code(&second[i..i + 4]) & 1023
+                    };
+                    assert!(
+                        red(770usize) > 650 && red(270usize) < 350,
+                        "RTX returned the previous capture: {}, {}",
+                        red(770usize),
+                        red(270usize)
+                    );
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     #[ignore = "requires NVIDIA VFG and an HDR-enabled display"]
     fn native_hdr_generates_two_distinct_pq_frames_and_upscales_to_1440p() -> Result<()> {
         use crate::capture::{Pattern, pq_pattern_background, pq_pattern_motion};
@@ -809,8 +920,8 @@ mod tests {
             };
             let mut view = crate::ui::View::new(&selected);
             p.toolbar_effects(&mut view, &selected);
-            assert!(view.rtx == crate::ui::EffectState::Selected("SDR only"));
-            assert!(view.neural == crate::ui::EffectState::Selected("SDR only"));
+            assert!(view.rtx == crate::ui::EffectState::Selected("Unavailable"));
+            assert!(view.neural == crate::ui::EffectState::Selected("Unavailable"));
             let before = s.clone();
             s.framegen = true;
             p.effects_changed(&before, &s);

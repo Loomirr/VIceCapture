@@ -47,7 +47,14 @@ impl NeuralPicture {
                 history: temporal::MotionHistory::new(video, mode)?,
                 response: texture(width, height, COLOR)?,
                 composite: texture(source_mode.width, source_mode.height, COLOR)?,
-                blend: pixel(&video.device, s!("neuralBlend"))?,
+                blend: pixel(
+                    &video.device,
+                    if video.frames.as_ref().is_some_and(|f| f.native.is_some()) {
+                        s!("neuralBlendHdr")
+                    } else {
+                        s!("neuralBlend")
+                    },
+                )?,
                 last: None,
             })
         }
@@ -78,7 +85,12 @@ impl NeuralPicture {
         let repeat = !reset && self.last.is_some_and(|(prev, _)| sig.repeats(prev, 0.));
         unsafe {
             if !repeat {
-                self.history.advance(video, anchor, frames.mode, reset);
+                // Upload already produced the tone-mapped capture. Reuse it for inference.
+                let input = match (&frames.native, &video.treatment) {
+                    (Some(_), Some(t)) => &t.raw[index],
+                    _ => anchor,
+                };
+                self.history.advance(video, input, frames.mode, reset);
                 self.runtime.process(
                     &self.history.current().raw,
                     self.history.motion(),
@@ -92,18 +104,28 @@ impl NeuralPicture {
                 )?;
                 self.last = Some((sig, now));
             }
+            let native = frames.native.as_ref();
+            let output = if let Some(n) = native {
+                &n.neural.as_ref().context("Missing HDR neural surface")?[index]
+            } else {
+                &self.composite
+            };
             video.set_constants(frames.mode, 0, strength);
             video.draw(
                 &self.blend,
-                &self.composite.target,
+                &output.target,
                 &[
-                    anchor.view.clone(),
+                    native.map_or(anchor, |n| &n.originals[index]).view.clone(),
                     self.history.current().view.clone(),
                     self.response.view.clone(),
                 ],
                 full_view(frames.mode.width, frames.mode.height),
             );
-            video.context.CopyResource(&anchor.raw, &self.composite.raw);
+            if let Some(n) = native {
+                n.neural_valid[index].set(true);
+            } else {
+                video.context.CopyResource(&anchor.raw, &self.composite.raw);
+            }
         }
         Ok(())
     }

@@ -570,12 +570,13 @@ impl Panel {
         adapter: &str,
     ) {
         let message = match self.quick {
-            Some(Quick::Rtx | Quick::Neural)
-                if self.applied.hdr != crate::config::Hdr::Off
-                    && rtx.starts_with("Native HDR10") =>
-            {
-                "Saved for SDR playback. Native HDR is active."
+            Some(Quick::Neural) if rtx.starts_with("Native HDR10") => {
+                "Blend detail into HDR while protecting bright highlights."
             }
+            Some(Quick::Rtx) if rtx.starts_with("Native HDR10") => {
+                "Adjust 10-bit super resolution before frame generation."
+            }
+            Some(Quick::Rtx | Quick::Neural) => rtx,
             Some(Quick::FrameGen) => fg,
             Some(_) => "Adjust the controls, then save your changes.",
             None => match self.page {

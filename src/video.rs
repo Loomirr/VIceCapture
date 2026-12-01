@@ -588,13 +588,9 @@ impl Video {
             self.draw_capture(frames, raw, format, options);
             if let Some(native) = &frames.native {
                 self.draw_capture(frames, &native.originals[index], 6, options);
-                if let Some(engine) = &native.engine {
-                    self.scale_texture(
-                        &native.originals[index],
-                        frames.mode,
-                        &engine[index],
-                        (frames.mode.width, frames.mode.height),
-                    );
+                native.reset(index);
+                if native.neural.is_none() && native.upscaled.is_none() {
+                    self.sync_hdr_engine(index);
                 }
             }
             if let Some(split) = &self.comparison {
@@ -824,24 +820,37 @@ impl Video {
             .as_ref()
             .context("Preparing RTX input texture")?
             .mode;
+        self.clear_enhancement();
+        if let Some(native) = self.frames.as_mut().and_then(|f| f.native.as_mut()) {
+            let make = || unsafe {
+                Texture::create(
+                    &self.device,
+                    output.0,
+                    output.1,
+                    DXGI_FORMAT_R10G10B10A2_UNORM,
+                    true,
+                )
+            };
+            native.upscaled = Some(hdr::HdrVsr {
+                anchors: [make()?, make()?],
+                input,
+                output,
+                pack: unsafe { pixel(&self.device, s!("packHdrVsr"))? },
+                unpack: unsafe { pixel(&self.device, s!("unpackHdrVsr"))? },
+            });
+        }
         self.enhancement_input = Some(unsafe {
             Texture::create(
                 &self.device,
                 input.0,
                 input.1,
                 COLOR,
-                input != (mode.width, mode.height),
+                mode.hdr10 || input != (mode.width, mode.height),
             )?
         });
         let (width, height) = output;
-        if self
-            .enhanced
-            .as_ref()
-            .is_none_or(|(_, size)| *size != (width, height))
-        {
-            let texture = unsafe { Texture::create(&self.device, width, height, COLOR, false)? };
-            self.enhanced = Some((texture, (width, height)));
-        }
+        let texture = unsafe { Texture::create(&self.device, width, height, COLOR, false)? };
+        self.enhanced = Some((texture, output));
         Ok(())
     }
 
@@ -862,6 +871,9 @@ impl Video {
             .as_ref()
             .context("RTX input texture is unavailable")?;
         let (source, mode) = match (image, working) {
+            (Image::Anchor(index), _) if let Some(n) = &frames.native => {
+                (n.before_rtx(index), frames.mode)
+            }
             (Image::Anchor(index), _) => (&frames.anchors[index], frames.mode),
             (Image::Generated, Some(w)) => (&w.surfaces[2], w.mode),
             (Image::Generated, None) => (&frames.generated, frames.mode),
@@ -869,7 +881,14 @@ impl Video {
         // CUDA registers each D3D texture once. Give RTX its own video input GPU resource
         // so NVIDIA frame generation can keep both anchors and its output registered.
         unsafe {
-            if input.target.is_some() {
+            if let Some(vsr) = frames.native.as_ref().and_then(|n| n.upscaled.as_ref()) {
+                self.draw(
+                    &vsr.pack,
+                    &input.target,
+                    std::slice::from_ref(&source.view),
+                    full_view(vsr.input.0, vsr.input.1),
+                );
+            } else if input.target.is_some() {
                 // A requested output below native is downsampled first. VSR then enhances at 1:1.
                 let (_, (width, height)) = self.enhanced.as_ref().context("Missing RTX output")?;
                 if (mode.width, mode.height) != (*width, *height) {
@@ -885,6 +904,9 @@ impl Video {
     }
 
     pub fn clear_enhancement(&mut self) {
+        if let Some(native) = self.frames.as_mut().and_then(|f| f.native.as_mut()) {
+            native.upscaled = None;
+        }
         self.enhanced = None;
         self.enhancement_input = None;
     }
@@ -970,12 +992,22 @@ impl Video {
             if let (Some(image), Some(frames)) = (image, &self.frames) {
                 let mut texture_size = frames.mode;
                 let texture = match (picture, image) {
-                    (_, Image::Anchor(i)) if native => {
-                        &frames
-                            .native
-                            .as_ref()
-                            .context("Missing HDR originals")?
-                            .originals[i]
+                    (_, Image::Anchor(i)) if let Some(n) = &frames.native => {
+                        let (source, mode) = n.picture(i, frames.mode);
+                        if native {
+                            texture_size = mode;
+                            source
+                        } else if !self.hdr_effect_surfaces() {
+                            &frames.anchors[i]
+                        } else {
+                            self.pq_to_sdr(
+                                &source.view,
+                                &frames.anchors[i].target,
+                                mode,
+                                (frames.mode.width, frames.mode.height),
+                            );
+                            &frames.anchors[i]
+                        }
                     }
                     (_, Image::Generated) if native => frames.fg_output(),
                     (_, Image::Generated) if frames.native.is_some() => {

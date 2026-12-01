@@ -59,6 +59,8 @@ struct NvImage {
 
 const _: () = assert!(size_of::<NvImage>() == 64);
 const RGBA: u32 = 6;
+const RGB10A2: u32 = 13;
+const P32: u32 = 11;
 const U8: u32 = 1;
 const INTERLEAVED: u32 = 0;
 const CUDA_MEMORY: u32 = 1;
@@ -280,7 +282,22 @@ impl Api {
         stream: Handle,
         output: bool,
     ) -> Result<()> {
-        let sdk = ptr::from_mut(sdk);
+        // The mapped RGBA8 array carries the four bytes of each RGB10A2 word.
+        // Give Transfer a matching byte view so it copies the word without color conversion.
+        let mut bytes;
+        let sdk = if sdk.format == RGB10A2 {
+            bytes = NvImage {
+                format: RGBA,
+                component_type: U8,
+                components: 4,
+                component_bytes: 1,
+                pixel_bytes: 4,
+                ..*sdk
+            };
+            ptr::from_mut(&mut bytes)
+        } else {
+            ptr::from_mut(sdk)
+        };
         let texture = ptr::from_mut(texture);
         let (source, destination) = if output {
             (sdk, texture)
@@ -524,6 +541,7 @@ pub struct Vsr {
     mapped: [NvImage; 2],
     buffers: [NvImage; 2],
     _textures: Option<[ID3D11Texture2D; 2]>,
+    hdr: bool,
 }
 
 // The loader transfers ownership of the unopened D3D bindings to the render thread.
@@ -537,6 +555,7 @@ impl Vsr {
         strength: u32,
         input: (u32, u32),
         output: (u32, u32),
+        hdr: bool,
         luid: [u8; 8],
     ) -> Result<Box<Self>> {
         let cuda = Cuda::new(luid)?;
@@ -549,6 +568,7 @@ impl Vsr {
             mapped: Default::default(),
             buffers: Default::default(),
             _textures: None,
+            hdr,
         });
         let _current = vsr.cuda.enter()?;
         let api = &vsr.api;
@@ -563,14 +583,23 @@ impl Vsr {
                 (api.create)(c"VideoSuperRes".as_ptr(), &mut vsr.effect),
                 "Creating RTX Video Super Resolution",
             )?;
+            let (format, component) = if hdr {
+                check(
+                    (api.set_u32)(vsr.effect, c"ImageEncodingMode".as_ptr(), 1),
+                    "Selecting 10-bit RTX encoding",
+                )?;
+                (RGB10A2, P32)
+            } else {
+                (RGBA, U8)
+            };
             for (buffer, (width, height)) in vsr.buffers.iter_mut().zip([input, output]) {
                 check(
                     (api.allocate)(
                         buffer,
                         width,
                         height,
-                        RGBA,
-                        U8,
+                        format,
+                        component,
                         INTERLEAVED,
                         CUDA_MEMORY,
                         32,
@@ -615,8 +644,17 @@ impl Vsr {
         Ok(())
     }
 
-    pub fn process(&mut self, mut anchor: Option<(&mut Vfg, usize, u64)>) -> Result<()> {
+    pub fn process(&mut self, anchor: Option<(&mut Vfg, usize, u64)>) -> Result<()> {
         let _context = self.cuda.enter()?;
+        if self.hdr {
+            // The packed VSR runtime returns the preceding submission. Prime with this
+            // capture so the normal output below is aligned with its timestamp.
+            self.dispatch(None)?;
+        }
+        self.dispatch(anchor)
+    }
+
+    fn dispatch(&mut self, mut anchor: Option<(&mut Vfg, usize, u64)>) -> Result<()> {
         self.api.copy_texture(
             &mut self.buffers[0],
             &mut self.mapped[0],

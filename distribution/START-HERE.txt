@@ -14,7 +14,7 @@ First launch
 
 Picture and motion
   Click RTX or DLSS 5 to toggle the effect. Right-click to adjust strength.
-  Pink means selected. SDR only means native HDR has paused the effect.
+  Pink means selected. HDR means the effect is running on an HDR capture.
   Press P to create or load a profile. Your last saved or loaded profile opens
   next time. Manage lets you rename and reorder profiles.
   Picture > Scaling & HDR > Upscaling filter offers FSR 1, NVIDIA Image Scaling and experimental
