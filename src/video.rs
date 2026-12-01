@@ -595,7 +595,7 @@ impl Video {
                         (frames.mode.width, frames.mode.height),
                     );
                     c.processor
-                        .render()
+                        .render(self)
                         .context("Converting SDR capture with NVIDIA RTX Video HDR")?;
                     self.context
                         .CopyResource(&native.originals[index].raw, &c.output.raw);

@@ -32,6 +32,7 @@ MAXINE_DIGEST = "5aaf6a42bc6b6dbbf52fcb714194c994a6893cbbf7ada38bc2165a1f83e4a6f
 MAXINE_LIBS = (
     "cudart64_12.dll", "NVCVImage.dll", "nvngxruntime.dll", "NVVideoEffects.dll",
     "nvVFXVideoFrameGeneration.dll", "nvVFXVideoSuperRes.dll", "nvngx_vsr.dll",
+    "nvVFXTrueHDR.dll", "nvngx_truehdr.dll",
 )
 MAXINE_NOTICES = (
     "NVIDIA-Open-Model-License-Agreements-24-10-2025.pdf",

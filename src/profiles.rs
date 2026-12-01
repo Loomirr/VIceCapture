@@ -22,6 +22,8 @@ pub struct Effects {
     #[serde(default)]
     hdr: crate::config::Hdr,
     #[serde(default)]
+    hdr_controls: crate::config::HdrControls,
+    #[serde(default)]
     sharpen: crate::config::Sharpen,
     #[serde(default = "default_sharpen_strength")]
     sharpen_strength: u32,
@@ -104,6 +106,7 @@ impl Effects {
             smart_strength: settings.smart_strength,
             deband_strength: settings.deband_strength,
             hdr: settings.hdr,
+            hdr_controls: settings.hdr_controls,
             sharpen: settings.sharpen,
             sharpen_strength: settings.sharpen_strength,
             sharpen_radius: settings.sharpen_radius,
@@ -147,6 +150,7 @@ impl Effects {
         settings.smart_strength = self.smart_strength;
         settings.deband_strength = self.deband_strength;
         settings.hdr = self.hdr;
+        settings.hdr_controls = self.hdr_controls;
         settings.sharpen = self.sharpen;
         settings.sharpen_strength = self.sharpen_strength;
         settings.sharpen_radius = self.sharpen_radius;
@@ -186,6 +190,7 @@ impl Effects {
     }
     fn valid(&self) -> bool {
         self.smart_strength <= 100
+            && self.hdr_controls.valid()
             && self.deband_strength <= 100
             && self.sharpen_strength <= 100
             && (1..=4).contains(&self.sharpen_radius)
@@ -326,6 +331,7 @@ pub fn defaults() -> Vec<Profile> {
         smart_strength: 0,
         deband_strength: 0,
         hdr: Default::default(),
+        hdr_controls: Default::default(),
         sharpen: crate::config::Sharpen::Off,
         sharpen_strength: 50,
         sharpen_radius: 1,

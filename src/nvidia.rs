@@ -22,7 +22,7 @@ use windows::{
 
 use crate::{
     capture::Mode,
-    config::{Quality, RtxMode},
+    config::{HdrControls, Quality, RtxMode},
     video::{VfgWork, Video},
 };
 
@@ -533,7 +533,16 @@ impl Drop for Vfg {
     }
 }
 
-pub struct Vsr {
+enum VideoFilter {
+    SuperResolution {
+        mode: RtxMode,
+        strength: u32,
+        hdr: bool,
+    },
+    TrueHdr(HdrControls),
+}
+
+pub struct VideoEffect {
     api: Api,
     cuda: Cuda,
     effect: Handle,
@@ -545,10 +554,10 @@ pub struct Vsr {
 
 // The loader transfers ownership of the unopened D3D bindings to the render thread.
 // Every CUDA operation selects the retained context on its calling thread.
-unsafe impl Send for Vsr {}
+unsafe impl Send for VideoEffect {}
 
-impl Vsr {
-    pub fn new(
+impl VideoEffect {
+    pub fn super_resolution(
         dir: &Path,
         mode: RtxMode,
         strength: u32,
@@ -557,9 +566,44 @@ impl Vsr {
         hdr: bool,
         luid: [u8; 8],
     ) -> Result<Box<Self>> {
+        Self::open(
+            dir,
+            VideoFilter::SuperResolution {
+                mode,
+                strength,
+                hdr,
+            },
+            input,
+            output,
+            luid,
+        )
+    }
+
+    pub fn true_hdr(
+        dir: &Path,
+        controls: HdrControls,
+        size: (u32, u32),
+        luid: [u8; 8],
+    ) -> Result<Box<Self>> {
+        Self::open(dir, VideoFilter::TrueHdr(controls), size, size, luid)
+    }
+
+    fn open(
+        dir: &Path,
+        filter: VideoFilter,
+        input: (u32, u32),
+        output: (u32, u32),
+        luid: [u8; 8],
+    ) -> Result<Box<Self>> {
         let cuda = Cuda::new(luid)?;
-        let api = Api::load(dir, "nvVFXVideoSuperRes.dll", Some("nvngx_vsr.dll"))?;
-        let mut vsr = Box::new(Self {
+        let (dll, model, selector) = match filter {
+            VideoFilter::SuperResolution { .. } => {
+                ("nvVFXVideoSuperRes.dll", "nvngx_vsr.dll", c"VideoSuperRes")
+            }
+            VideoFilter::TrueHdr(_) => ("nvVFXTrueHDR.dll", "nvngx_truehdr.dll", c"TrueHDR"),
+        };
+        let api = Api::load(dir, dll, Some(model))?;
+        let mut instance = Box::new(Self {
             api,
             cuda,
             effect: ptr::null_mut(),
@@ -568,29 +612,34 @@ impl Vsr {
             buffers: Default::default(),
             _textures: None,
         });
-        let _current = vsr.cuda.enter()?;
-        let api = &vsr.api;
+        let _current = instance.cuda.enter()?;
+        let api = &instance.api;
         unsafe {
             let mut version = 0;
             check((api.version)(&mut version), "Reading NVIDIA SDK version")?;
             check(
-                (vsr.cuda.create_stream)(&mut vsr.stream, 1),
+                (instance.cuda.create_stream)(&mut instance.stream, 1),
                 "Creating RTX CUDA stream",
             )?;
             check(
-                (api.create)(c"VideoSuperRes".as_ptr(), &mut vsr.effect),
-                "Creating RTX Video Super Resolution",
+                (api.create)(selector.as_ptr(), &mut instance.effect),
+                "Creating NVIDIA video effect",
             )?;
-            let (format, component) = if hdr {
+            let hdr_input = matches!(filter, VideoFilter::SuperResolution { hdr: true, .. });
+            if hdr_input {
                 check(
-                    (api.set_u32)(vsr.effect, c"ImageEncodingMode".as_ptr(), 1),
+                    (api.set_u32)(instance.effect, c"ImageEncodingMode".as_ptr(), 1),
                     "Selecting 10-bit RTX encoding",
                 )?;
-                (RGB10A2, P32)
-            } else {
-                (RGBA, U8)
-            };
-            for (buffer, (width, height)) in vsr.buffers.iter_mut().zip([input, output]) {
+            }
+            let hdr_output = hdr_input || matches!(filter, VideoFilter::TrueHdr(_));
+            for ((buffer, (width, height)), packed) in instance
+                .buffers
+                .iter_mut()
+                .zip([input, output])
+                .zip([hdr_input, hdr_output])
+            {
+                let (format, component) = if packed { (RGB10A2, P32) } else { (RGBA, U8) };
                 check(
                     (api.allocate)(
                         buffer,
@@ -606,28 +655,55 @@ impl Vsr {
                 )?;
             }
             check(
-                (api.set_image)(vsr.effect, c"SrcImage0".as_ptr(), &vsr.buffers[0]),
+                (api.set_image)(instance.effect, c"SrcImage0".as_ptr(), &instance.buffers[0]),
                 "Binding RTX input",
             )?;
             check(
-                (api.set_image)(vsr.effect, c"DstImage0".as_ptr(), &vsr.buffers[1]),
+                (api.set_image)(instance.effect, c"DstImage0".as_ptr(), &instance.buffers[1]),
                 "Binding RTX output",
             )?;
             check(
-                (api.set_stream)(vsr.effect, c"CudaStream".as_ptr(), vsr.stream),
+                (api.set_stream)(instance.effect, c"CudaStream".as_ptr(), instance.stream),
                 "Setting RTX CUDA stream",
             )?;
-            check(
-                (api.set_u32)(vsr.effect, c"QualityLevel".as_ptr(), mode.sdk_value()),
-                "Setting RTX quality",
-            )?;
-            check(
-                (api.set_f32)(vsr.effect, c"Strength".as_ptr(), strength as f32 / 100.0),
-                "Setting RTX strength",
-            )?;
-            check((api.load)(vsr.effect), "Loading RTX Video Super Resolution")?;
+            match filter {
+                VideoFilter::SuperResolution { mode, strength, .. } => {
+                    check(
+                        (api.set_u32)(instance.effect, c"QualityLevel".as_ptr(), mode.sdk_value()),
+                        "Setting RTX quality",
+                    )?;
+                    check(
+                        (api.set_f32)(
+                            instance.effect,
+                            c"Strength".as_ptr(),
+                            strength as f32 / 100.0,
+                        ),
+                        "Setting RTX strength",
+                    )?;
+                }
+                VideoFilter::TrueHdr(controls) => instance.set_hdr_controls(controls)?,
+            }
+            check((api.load)(instance.effect), "Loading NVIDIA video effect")?;
         }
-        Ok(vsr)
+        Ok(instance)
+    }
+
+    pub fn set_hdr_controls(&self, controls: HdrControls) -> Result<()> {
+        ensure!(controls.valid(), "RTX HDR controls are out of range");
+        let _context = self.cuda.enter()?;
+        for (selector, value) in [
+            (c"Luminance", controls.peak_nits),
+            (c"MiddleGray", controls.middle_gray),
+            (c"Contrast", controls.contrast),
+            (c"Saturation", controls.saturation),
+        ] {
+            check(
+                unsafe { (self.api.set_u32)(self.effect, selector.as_ptr(), value) },
+                "Setting NVIDIA TrueHDR parameter",
+            )
+            .with_context(|| selector.to_string_lossy().into_owned())?;
+        }
+        Ok(())
     }
 
     pub fn bind(&mut self, textures: [&ID3D11Texture2D; 2]) -> Result<()> {
@@ -649,8 +725,8 @@ impl Vsr {
     ) -> Result<()> {
         let _context = self.cuda.enter()?;
         if current_capture {
-            // VSR on the HDR capture path returns the preceding submission. Prime with this
-            // capture so the normal output below is aligned with its timestamp.
+            // TrueHDR and HDR-path VSR can return the preceding Direct3D submission.
+            // Complete one interop transfer first so this output matches its source frame.
             self.dispatch(None)?;
         }
         self.dispatch(anchor)
@@ -666,7 +742,7 @@ impl Vsr {
         unsafe {
             check(
                 (self.api.run)(self.effect, 0),
-                "Running RTX Video Super Resolution",
+                "Running NVIDIA video effect",
             )?;
             if let Some((vfg, index, _)) = anchor.as_mut() {
                 // Both effects retain the same primary CUDA context. Feed VFG directly before
@@ -698,7 +774,7 @@ impl Vsr {
     }
 }
 
-impl Drop for Vsr {
+impl Drop for VideoEffect {
     fn drop(&mut self) {
         self.api.release(
             &self.cuda,

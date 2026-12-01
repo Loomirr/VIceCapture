@@ -200,7 +200,7 @@ const fn action(label: &'static str, hint: &'static str, input: Input) -> Field 
     }
 }
 macro_rules! slider {
-    ($name:literal, $hint:literal, $field:ident, $min:literal, $max:literal) => {
+    ($name:literal, $hint:literal, $($field:ident).+, $min:literal, $max:literal) => {
         Field {
             label: $name,
             applies: |_| true,
@@ -209,19 +209,18 @@ macro_rules! slider {
             quick: None,
             hint: $hint,
             input: Input::Slider($min, $max),
-            read: |s| s.$field.to_string(),
+            read: |s| s.$($field).+.to_string(),
             write: |s, text| {
                 let range = $min..=$max;
                 let message = concat!(
                     "Enter a value from ",
                     stringify!($min),
                     " to ",
-                    stringify!($max),
-                    "%"
+                    stringify!($max)
                 );
                 let value: u32 = text.trim().parse().context(message)?;
                 ensure!(range.contains(&value), message);
-                s.$field = value;
+                s.$($field).+ = value;
                 Ok(())
             },
         }
@@ -465,6 +464,10 @@ pub const PAGES: [&[Field]; 8] = [
             "Alt + drag a tight box around the visible map to teach its border.",
             protect_map
         ).section("Finishing"),
+        slider!("Peak brightness (nits)", "Set the brightest HDR highlights to suit your display.", hdr_controls.peak_nits, 400, 2000).when(|s| s.hdr == crate::config::Hdr::Rtx),
+        slider!("Midtone brightness", "Adjust everyday brightness, including faces and scenery.", hdr_controls.middle_gray, 10, 100).when(|s| s.hdr == crate::config::Hdr::Rtx),
+        slider!("HDR contrast", "Adjust the difference between light and dark. Default 100.", hdr_controls.contrast, 0, 200).when(|s| s.hdr == crate::config::Hdr::Rtx),
+        slider!("HDR saturation", "Adjust color intensity. Default 100.", hdr_controls.saturation, 0, 200).when(|s| s.hdr == crate::config::Hdr::Rtx),
         slider!("Filter sharpness", "Sharpen soft edges in the Sharp filter.", sharp_strength, 0, 100).when(|s| s.scale == Scale::Sharp).quick(super::Quick::Filter),
     ],
     &[
@@ -921,6 +924,45 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn truehdr_slider_values_follow_the_saved_profile() -> Result<()> {
+        use crate::config::{Hdr, HdrControls};
+        let mut settings = Settings {
+            hdr: Hdr::Rtx,
+            ..Settings::default()
+        };
+        for (label, value, min, max) in [
+            ("Peak brightness (nits)", 1050, 400, 2000),
+            ("Midtone brightness", 64, 10, 100),
+            ("HDR contrast", 117, 0, 200),
+            ("HDR saturation", 82, 0, 200),
+        ] {
+            let field = PAGES[RTX].iter().find(|f| f.label == label).unwrap();
+            assert!(field.in_section(RTX, 0) && (field.applies)(&settings));
+            assert!(matches!(field.input, Input::Slider(a, b) if a == min && b == max));
+            assert!((field.write)(&mut settings, &(max + 1).to_string()).is_err());
+            (field.write)(&mut settings, &value.to_string())?;
+            assert_eq!((field.read)(&settings), value.to_string());
+            assert!(!(field.applies)(&Settings {
+                hdr: Hdr::Native,
+                ..Default::default()
+            }));
+        }
+        let tuned = settings.hdr_controls;
+        settings.profiles[0].effects = crate::profiles::Effects::capture(&settings);
+        let mut json = serde_json::to_value(&settings)?;
+        json["profiles"][1]["effects"]
+            .as_object_mut()
+            .unwrap()
+            .remove("hdr_controls");
+        let mut restored: Settings = serde_json::from_value(json)?;
+        assert!(crate::profiles::recall(&mut restored, 1));
+        assert_eq!(restored.hdr_controls, HdrControls::default());
+        assert!(crate::profiles::recall(&mut restored, 0));
+        assert_eq!(restored.hdr_controls, tuned);
+        Ok(())
+    }
+
     #[test]
     fn ninety_fps_survives_settings_and_profile_recall() -> Result<()> {
         let field = &PAGES[0][FG_OUTPUT];

@@ -281,7 +281,7 @@ impl RtxConfig {
 
 struct RtxLoad {
     config: RtxConfig,
-    result: mpsc::Receiver<Result<Box<nvidia::Vsr>>>,
+    result: mpsc::Receiver<Result<Box<nvidia::VideoEffect>>>,
 }
 
 fn rtx_output_size(mode: Mode, settings: &Settings, display_height: u32) -> (u32, u32) {
@@ -301,7 +301,7 @@ fn rtx_output_size(mode: Mode, settings: &Settings, display_height: u32) -> (u32
     (width, height)
 }
 
-// An HDR picture effect needs the driver's converted capture before inference.
+// An HDR picture effect needs the converted capture before inference.
 fn convert_before_effects(s: &Settings) -> bool {
     s.hdr == config::Hdr::Rtx
         && ((s.rtx && s.rtx_strength > 0 && s.rtx_color == config::EffectColor::MatchInput)
@@ -343,7 +343,7 @@ struct Playback {
     last_signal: Instant,
     refresh: u32,
     display_height: u32,
-    rtx: Option<Box<nvidia::Vsr>>,
+    rtx: Option<Box<nvidia::VideoEffect>>,
     rtx_status: String,
     neural: Option<video::neural::NeuralPicture>,
     neural_status: String,
@@ -485,7 +485,7 @@ impl Playback {
         self.last_image = None;
         self.video.set_mode(mode)?;
         self.video
-            .configure_hdr(settings.hdr, convert_before_effects(settings))?;
+            .configure_hdr(settings, convert_before_effects(settings))?;
         self.configure_picture(settings);
         if self.compare {
             self.video.begin_comparison()?;
@@ -559,6 +559,20 @@ impl Playback {
             && convert_before_effects(before) != convert_before_effects(next)
         {
             return self.set_mode(mode, next);
+        }
+        if let Some(mode) = self.mode
+            && !mode.hdr10
+            && next.hdr == config::Hdr::Rtx
+            && before.hdr_controls != next.hdr_controls
+        {
+            if convert_before_effects(next) && !self.video.converted_anchors() {
+                return self.set_mode(mode, next);
+            }
+            if let Err(err) = self.video.update_hdr_controls(next.hdr_controls) {
+                // Re-enter normal capability negotiation and keep the preview available.
+                eprintln!("Reopening RTX HDR after parameter change: {err:#}");
+                return self.set_mode(mode, next);
+            }
         }
         if (
             before.sharpen,
@@ -855,7 +869,7 @@ impl Playback {
         match std::thread::Builder::new()
             .name("rtx-model-load".into())
             .spawn(move || {
-                let outcome = nvidia::Vsr::new(
+                let outcome = nvidia::VideoEffect::super_resolution(
                     &job.path,
                     job.mode,
                     job.strength,

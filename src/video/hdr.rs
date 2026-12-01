@@ -1,6 +1,11 @@
 use super::*;
-use crate::config::Hdr;
+use crate::config::{Hdr, HdrControls, Settings};
+use crate::nvidia::{self, VideoEffect};
 use std::time::{Duration, Instant};
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+};
 use windows::core::HRESULT;
 unsafe extern "C" {
     fn vice_hdr_open(
@@ -14,13 +19,13 @@ unsafe extern "C" {
     fn vice_hdr_render(handle: *mut c_void) -> HRESULT;
     fn vice_hdr_close(handle: *mut c_void);
 }
-pub(super) struct Processor(*mut c_void);
-impl Drop for Processor {
+pub(super) struct DriverProcessor(*mut c_void);
+impl Drop for DriverProcessor {
     fn drop(&mut self) {
         unsafe { vice_hdr_close(self.0) }
     }
 }
-impl Processor {
+impl DriverProcessor {
     pub(super) fn open(
         video: &Video,
         source: &Texture,
@@ -46,6 +51,95 @@ impl Processor {
         Ok(())
     }
 }
+// Both capture-side conversion and final display conversion use this instance-local effect.
+pub(super) enum Processor {
+    Sdk {
+        effect: RefCell<Box<VideoEffect>>,
+        packed: Texture,
+        unpack: ID3D11PixelShader,
+        target: Option<ID3D11RenderTargetView>,
+        size: (u32, u32),
+    },
+    Driver(DriverProcessor),
+}
+
+impl Processor {
+    pub(super) fn open(
+        video: &Video,
+        source: &Texture,
+        target: &ID3D11Texture2D,
+        size: (u32, u32),
+        sdk_dir: Option<&Path>,
+        controls: HdrControls,
+    ) -> Result<Self> {
+        let create = || -> Result<Self> {
+            let dir = sdk_dir.context("Missing NVIDIA VFX runtime directory")?;
+            let mut effect = VideoEffect::true_hdr(dir, controls, size, video.luid)?;
+            let packed = unsafe { Texture::create(&video.device, size.0, size.1, COLOR, false)? };
+            effect.bind([&source.raw, &packed.raw])?;
+            let mut view = None;
+            unsafe {
+                video
+                    .device
+                    .CreateRenderTargetView(target, None, Some(&mut view))?
+            };
+            let unpack = unsafe { pixel(&video.device, s!("unpackHdrVsr"))? };
+            Ok(Self::Sdk {
+                effect: RefCell::new(effect),
+                packed,
+                unpack,
+                target: view,
+                size,
+            })
+        };
+        match create() {
+            Ok(processor) => Ok(processor),
+            Err(e) if controls == HdrControls::default() => {
+                eprintln!("NVIDIA TrueHDR SDK unavailable ({e:#}) · using the driver defaults");
+                DriverProcessor::open(video, source, target, true).map(Self::Driver)
+            }
+            Err(e) => Err(e.context("Custom RTX HDR needs the bundled NVIDIA TrueHDR runtime")),
+        }
+    }
+
+    fn tune(&self, controls: HdrControls) -> Result<()> {
+        match self {
+            Self::Sdk { effect, .. } => effect.borrow().set_hdr_controls(controls),
+            Self::Driver(_) => {
+                anyhow::ensure!(
+                    controls == HdrControls::default(),
+                    "Custom RTX HDR needs the bundled NVIDIA TrueHDR runtime"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn render(&self, video: &Video) -> Result<()> {
+        match self {
+            Self::Sdk {
+                effect,
+                packed,
+                unpack,
+                target,
+                size,
+            } => {
+                effect.borrow_mut().process(None, true)?;
+                unsafe {
+                    video.draw(
+                        unpack,
+                        target,
+                        std::slice::from_ref(&packed.view),
+                        full_view(size.0, size.1),
+                    );
+                }
+                Ok(())
+            }
+            Self::Driver(driver) => driver.render(),
+        }
+    }
+}
+
 pub(super) struct CaptureConverter {
     pub input: Texture,
     pub output: Texture,
@@ -123,6 +217,8 @@ pub(super) struct Output {
     pub read_view: Option<ID3D11ShaderResourceView>,
     pub last_scale: Option<((u32, u32), Scale)>,
     pub request: Hdr,
+    pub controls: HdrControls,
+    sdk_dir: Option<PathBuf>,
     pub active: Hdr,
     pub stage: Option<Texture>,
     pub target: Option<ID3D11RenderTargetView>,
@@ -137,6 +233,8 @@ impl Default for Output {
             read_view: None,
             last_scale: None,
             request: Hdr::Off,
+            controls: Default::default(),
+            sdk_dir: None,
             active: Hdr::Off,
             stage: None,
             target: None,
@@ -148,7 +246,47 @@ impl Default for Output {
     }
 }
 impl Video {
-    pub fn configure_hdr(&mut self, request: Hdr, before_effects: bool) -> Result<()> {
+    pub fn update_hdr_controls(&mut self, controls: HdrControls) -> Result<()> {
+        self.hdr.controls = controls;
+        if let Some(c) = self
+            .frames
+            .as_ref()
+            .and_then(|f| f.native.as_ref())
+            .and_then(|n| n.converter.as_ref())
+        {
+            c.processor.tune(controls)?;
+        }
+        if let Some(p) = &self.hdr.processor {
+            p.tune(controls)?;
+        } else if self.hdr.active == Hdr::Off {
+            self.hdr.checked = None;
+            self.hdr.display = None;
+        }
+        Ok(())
+    }
+
+    pub fn configure_hdr(&mut self, settings: &Settings, before_effects: bool) -> Result<()> {
+        let request = settings.hdr;
+        self.hdr.controls = settings.hdr_controls;
+        self.hdr.sdk_dir = if request == Hdr::Rtx {
+            let configured = settings
+                .rtx_sdk_dir
+                .as_deref()
+                .or(settings.sdk_dir.as_deref());
+            let discovered = settings
+                .nvidia_runtimes
+                .as_ref()
+                .and_then(|r| r.vsr.as_deref());
+            nvidia::find_sdk(configured, discovered)
+                .ok()
+                .filter(|dir| {
+                    dir.join("nvVFXTrueHDR.dll").is_file()
+                        || dir.join("bin/nvVFXTrueHDR.dll").is_file()
+                })
+                .or_else(|| nvidia::find_sdk(None, None).ok())
+        } else {
+            None
+        };
         let mode = self.frames.as_ref().context("Missing capture mode")?.mode;
         let converter = if before_effects && !mode.hdr10 && self.vendor == 0x10de {
             let make = || -> Result<CaptureConverter> {
@@ -170,7 +308,14 @@ impl Video {
                         true,
                     )?
                 };
-                let processor = Processor::open(self, &input, &output.raw, true)?;
+                let processor = Processor::open(
+                    self,
+                    &input,
+                    &output.raw,
+                    (mode.width, mode.height),
+                    self.hdr.sdk_dir.as_deref(),
+                    self.hdr.controls,
+                )?;
                 Ok(CaptureConverter {
                     input,
                     output,
@@ -530,8 +675,15 @@ impl Video {
         };
         if self.hdr.active == Hdr::Rtx {
             self.hdr.processor = Some(
-                Processor::open(self, &stage, &unsafe { chain.GetBuffer(0)? }, true)
-                    .context("NVIDIA TrueHDR driver or output format unsupported")?,
+                Processor::open(
+                    self,
+                    &stage,
+                    &unsafe { chain.GetBuffer(0)? },
+                    size,
+                    self.hdr.sdk_dir.as_deref(),
+                    self.hdr.controls,
+                )
+                .context("Starting NVIDIA TrueHDR display conversion")?,
             );
         }
         if self.hdr.active == Hdr::Native {
@@ -548,7 +700,7 @@ impl Video {
     }
     pub(super) fn finish_rtx_hdr(&mut self) -> Result<()> {
         if let Some(processor) = &self.hdr.processor
-            && let Err(err) = processor.render()
+            && let Err(err) = processor.render(self)
         {
             let size = self.size;
             self.hdr.active = Hdr::Off;

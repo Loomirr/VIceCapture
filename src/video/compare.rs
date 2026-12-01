@@ -1251,7 +1251,7 @@ mod tests {
             v.context
                 .UpdateSubresource(&src.raw, 0, None, pixels.as_ptr().cast(), w * 4, 0);
             let read = |enabled| -> Result<Vec<u8>> {
-                let proc = super::super::hdr::Processor::open(&v, &src, &out.raw, enabled)?;
+                let proc = super::super::hdr::DriverProcessor::open(&v, &src, &out.raw, enabled)?;
                 for _ in 0..3 {
                     proc.render()?;
                 }
@@ -1270,6 +1270,224 @@ mod tests {
                 "Driver accepted TrueHDR but produced the same pixels"
             );
             Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA TrueHDR on the selected hardware adapter"]
+    fn truehdr_profile_controls_change_hdr10_pixels() -> Result<()> {
+        use crate::config::{Hdr, HdrControls};
+        hidden_video(|mut v| {
+            let (w, h) = (1280, 720);
+            let s = Settings {
+                width: w,
+                height: h,
+                hdr: Hdr::Rtx,
+                ..Default::default()
+            };
+            let mode = Mode::pattern(&s);
+            let mut data = Vec::with_capacity((w * h * 4) as usize);
+            for _ in 0..h {
+                for x in 0..w {
+                    let gray = (x * 255 / (w - 1)) as u8;
+                    let bgra = if x > w * 7 / 8 {
+                        [255, 255, 255, 255]
+                    } else if (w * 5 / 8..w * 6 / 8).contains(&x) {
+                        [52, 95, 200, 255]
+                    } else {
+                        [gray, gray, gray, 255]
+                    };
+                    data.extend_from_slice(&bgra);
+                }
+            }
+            let frame = Frame::from_pattern(mode, data, 0);
+            v.set_mode(mode)?;
+            v.configure_hdr(&s, true)?;
+            let capture = |v: &mut Video, controls| -> Result<Vec<u8>> {
+                v.update_hdr_controls(controls)?;
+                for _ in 0..3 {
+                    v.upload(&frame, 0)?;
+                }
+                let native = v
+                    .frames
+                    .as_ref()
+                    .unwrap()
+                    .native
+                    .as_ref()
+                    .context("No converted HDR anchor")?;
+                readback(v, &native.originals[0].raw)
+            };
+            let default = HdrControls::default();
+            v.upload(&frame, 0)?;
+            let original = |v: &Video| {
+                readback(
+                    v,
+                    &v.frames
+                        .as_ref()
+                        .unwrap()
+                        .native
+                        .as_ref()
+                        .unwrap()
+                        .originals[0]
+                        .raw,
+                )
+            };
+            let first = original(&v)?;
+            let baseline = capture(&mut v, default)?;
+            assert!(
+                first == baseline,
+                "First captured HDR frame must show the current image"
+            );
+            let black = Frame::from_pattern(mode, [0u8, 0, 0, 255].repeat((w * h) as usize), 1);
+            v.upload(&black, 0)?;
+            let black_first = original(&v)?;
+            v.upload(&black, 0)?;
+            let black_second = original(&v)?;
+            assert!(
+                black_first != baseline && black_first == black_second,
+                "Scene cut showed the preceding HDR frame"
+            );
+            for (name, low, high) in [
+                (
+                    "peak brightness",
+                    HdrControls {
+                        peak_nits: 400,
+                        ..default
+                    },
+                    HdrControls {
+                        peak_nits: 1600,
+                        ..default
+                    },
+                ),
+                (
+                    "midtone brightness",
+                    HdrControls {
+                        middle_gray: 10,
+                        ..default
+                    },
+                    HdrControls {
+                        middle_gray: 100,
+                        ..default
+                    },
+                ),
+                (
+                    "contrast",
+                    HdrControls {
+                        contrast: 0,
+                        ..default
+                    },
+                    HdrControls {
+                        contrast: 200,
+                        ..default
+                    },
+                ),
+                (
+                    "saturation",
+                    HdrControls {
+                        saturation: 0,
+                        ..default
+                    },
+                    HdrControls {
+                        saturation: 200,
+                        ..default
+                    },
+                ),
+            ] {
+                let a = capture(&mut v, low)?;
+                let b = capture(&mut v, high)?;
+                let sample = |pixels: &[u8], x: u32| {
+                    let i = ((h / 2 * w + x) * 4) as usize;
+                    let word = u32::from_le_bytes(pixels[i..i + 4].try_into().unwrap());
+                    [word & 1023, (word >> 10) & 1023, (word >> 20) & 1023]
+                };
+                let changed = a
+                    .chunks_exact(4)
+                    .zip(b.chunks_exact(4))
+                    .filter(|(a, b)| a != b)
+                    .count();
+                eprintln!(
+                    "{name}: {changed}/{} changed; dark/mid/white/color PQ {:?} -> {:?}",
+                    w * h,
+                    [w / 8, w / 2, w - 8, 11 * w / 16].map(|x| sample(&a, x)),
+                    [w / 8, w / 2, w - 8, 11 * w / 16].map(|x| sample(&b, x))
+                );
+                let delta = match name {
+                    "peak brightness" => sample(&b, w - 8)[1] as i32 - sample(&a, w - 8)[1] as i32,
+                    "midtone brightness" => {
+                        sample(&b, w / 2)[1] as i32 - sample(&a, w / 2)[1] as i32
+                    }
+                    "contrast" => sample(&a, w / 8)[1] as i32 - sample(&b, w / 8)[1] as i32,
+                    "saturation" => {
+                        let chroma = |p: [u32; 3]| p[0] as i32 - p[2] as i32;
+                        chroma(sample(&b, 11 * w / 16)) - chroma(sample(&a, 11 * w / 16))
+                    }
+                    _ => unreachable!(),
+                };
+                assert!(
+                    delta > 10,
+                    "{name}: expected patch response, got {delta} PQ codes"
+                );
+                assert!(
+                    changed > (w * h / 20) as usize,
+                    "{name} did not change the HDR picture"
+                );
+            }
+            assert!(
+                capture(&mut v, default)? == baseline,
+                "Restoring the controls must restore the original HDR output"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA TrueHDR and an HDR-enabled monitor"]
+    fn truehdr_display_controls_are_local_to_each_viewer() -> Result<()> {
+        use crate::config::{Hdr, HdrControls};
+        hidden_video(|mut a| {
+            hidden_video(|mut b| {
+                let settings = Settings {
+                    width: 640,
+                    height: 360,
+                    hdr: Hdr::Rtx,
+                    ..Default::default()
+                };
+                let mode = Mode::pattern(&settings);
+                let frame = pattern(mode, 185);
+                for v in [&mut a, &mut b] {
+                    v.set_mode(mode)?;
+                    v.configure_hdr(&settings, false)?;
+                    v.upload(&frame, 0)?;
+                }
+                let read = |v: &mut Video| -> Result<Vec<u8>> {
+                    for _ in 0..3 {
+                        v.render(
+                            Some(Image::Anchor(0)),
+                            Picture::Capture,
+                            Scale::Linear,
+                            0,
+                            None,
+                        )?;
+                    }
+                    assert_eq!(v.hdr.active, Hdr::Rtx, "{:?}", v.hdr_status());
+                    readback(v, &unsafe { v.swap_chain.GetBuffer(0)? })
+                };
+                let first = read(&mut a)?;
+                let second = read(&mut b)?;
+                a.update_hdr_controls(HdrControls {
+                    middle_gray: 100,
+                    ..Default::default()
+                })?;
+                assert!(
+                    read(&mut a)? != first,
+                    "Display conversion ignored the new controls"
+                );
+                assert!(
+                    read(&mut b)? == second,
+                    "Tuning one viewer changed the other viewer"
+                );
+                Ok(())
+            })
         })
     }
 

@@ -240,6 +240,36 @@ pub enum Hdr {
     Native,
     Rtx,
 }
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct HdrControls {
+    pub peak_nits: u32,
+    pub middle_gray: u32,
+    pub contrast: u32,
+    pub saturation: u32,
+}
+
+impl Default for HdrControls {
+    fn default() -> Self {
+        Self {
+            peak_nits: 650,
+            middle_gray: 50,
+            contrast: 100,
+            saturation: 100,
+        }
+    }
+}
+
+impl HdrControls {
+    pub fn valid(self) -> bool {
+        (400..=2000).contains(&self.peak_nits)
+            && (10..=100).contains(&self.middle_gray)
+            && self.contrast <= 200
+            && self.saturation <= 200
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum EffectColor {
@@ -264,6 +294,7 @@ pub struct Settings {
     pub smart_strength: u32,
     pub deband_strength: u32,
     pub hdr: Hdr,
+    pub hdr_controls: HdrControls,
     pub sharpen: Sharpen,
     pub sharpen_strength: u32,
     pub sharpen_radius: u32,
@@ -393,6 +424,7 @@ impl Default for Settings {
             smart_strength: 0,
             deband_strength: 0,
             hdr: Hdr::Off,
+            hdr_controls: Default::default(),
             sharpen: Sharpen::Off,
             sharpen_strength: 50,
             sharpen_radius: 1,
@@ -860,6 +892,10 @@ impl Args {
         ensure!(
             settings.audio_delay_ms <= 500,
             "Audio delay must be between 0 and 500 ms"
+        );
+        ensure!(
+            settings.hdr_controls.valid(),
+            "RTX HDR tuning values are out of range"
         );
         ensure!(
             settings.rtx_strength <= 100,
