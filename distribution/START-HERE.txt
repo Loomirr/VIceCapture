@@ -14,7 +14,8 @@ First launch
 
 Picture and motion
   Click RTX or DLSS 5 to toggle the effect. Right-click to adjust strength.
-  Pink means selected. HDR means the effect is running on an HDR capture.
+  Pink means selected. On HDR input, each button shows its processing mode.
+  Right-click RTX or DLSS 5 to choose HDR if available or SDR for that effect.
   Press P to create or load a profile. Your last saved or loaded profile opens
   next time. Manage lets you rename and reorder profiles.
   Picture > Scaling & HDR > Upscaling filter offers FSR 1, NVIDIA Image Scaling and experimental
@@ -81,7 +82,8 @@ HDR preview
   capture 1080p60 P010. A 1440p monitor can display the upscaled result.
   VIce checks the HD60 X HDMI signal and temporarily disables the card's SDR
   tone mapping for native HDR. Closing the input restores its previous setting.
-  RTX Video HDR converts SDR using a supported NVIDIA driver. Screenshots
+  RTX Video HDR converts SDR using a supported NVIDIA driver. With RTX set to SDR
+  and DLSS 5 set to HDR if available, neural rendering uses the converted picture. Screenshots
   and clips are SDR. Check the Picture status to confirm the active path.
 
 Optional NVIDIA features

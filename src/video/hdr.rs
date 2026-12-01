@@ -46,24 +46,43 @@ impl Processor {
         Ok(())
     }
 }
+pub(super) struct CaptureConverter {
+    pub input: Texture,
+    pub output: Texture,
+    pub processor: Processor,
+}
+
 pub(super) struct HdrVsr {
     pub anchors: [Texture; 2],
     pub input: (u32, u32),
     pub output: (u32, u32),
-    pub pack: ID3D11PixelShader,
-    pub unpack: ID3D11PixelShader,
+    pub to_input: ID3D11PixelShader,
+    pub from_output: ID3D11PixelShader,
+    pub sdr: bool,
+    pub post_neural: Option<Texture>,
+    pub hdr_detail: Option<ID3D11PixelShader>,
 }
 pub(super) struct NativeFrames {
     // Preserve original PQ values independently of the 8-bit RGB interface to VFG.
     pub originals: [Texture; 2],
+    pub converter: Option<CaptureConverter>,
     pub engine: Option<[Texture; 3]>,
     pub neural: Option<[Texture; 2]>,
+    pub neural_sdr: bool,
     pub upscaled: Option<HdrVsr>,
     pub(super) neural_valid: [std::cell::Cell<bool>; 2],
     rtx_valid: [std::cell::Cell<bool>; 2],
 }
 
 impl NativeFrames {
+    pub fn keeps_converted_hdr(&self, vsr: &HdrVsr) -> bool {
+        vsr.hdr_detail.is_some() && (self.neural.is_none() || !self.neural_sdr)
+    }
+    pub fn post_rtx(&self, index: usize) -> Option<&HdrVsr> {
+        self.upscaled
+            .as_ref()
+            .filter(|v| self.rtx_valid[index].get() && self.keeps_converted_hdr(v))
+    }
     pub fn before_rtx(&self, index: usize) -> &Texture {
         if self.neural_valid[index].get()
             && let Some(pair) = &self.neural
@@ -72,6 +91,17 @@ impl NativeFrames {
         } else {
             &self.originals[index]
         }
+    }
+    pub fn sdr_before_rtx(&self, index: usize) -> bool {
+        self.neural_sdr && self.neural_valid[index].get()
+    }
+    pub fn sdr_picture(&self, index: usize) -> bool {
+        self.sdr_before_rtx(index)
+            || (self.rtx_valid[index].get()
+                && self
+                    .upscaled
+                    .as_ref()
+                    .is_some_and(|v| v.sdr && !self.keeps_converted_hdr(v)))
     }
     pub fn picture(&self, index: usize, mut mode: Mode) -> (&Texture, Mode) {
         if self.rtx_valid[index].get()
@@ -118,9 +148,54 @@ impl Default for Output {
     }
 }
 impl Video {
-    pub fn configure_hdr(&mut self, request: Hdr) -> Result<()> {
-        let frames = self.frames.as_mut().context("Missing capture mode")?;
-        frames.native = if request != Hdr::Off && frames.mode.hdr10 {
+    pub fn configure_hdr(&mut self, request: Hdr, before_effects: bool) -> Result<()> {
+        let mode = self.frames.as_ref().context("Missing capture mode")?.mode;
+        let converter = if before_effects && !mode.hdr10 && self.vendor == 0x10de {
+            let make = || -> Result<CaptureConverter> {
+                let input = unsafe {
+                    Texture::create(
+                        &self.device,
+                        mode.width,
+                        mode.height,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        true,
+                    )?
+                };
+                let output = unsafe {
+                    Texture::create(
+                        &self.device,
+                        mode.width,
+                        mode.height,
+                        DXGI_FORMAT_R10G10B10A2_UNORM,
+                        true,
+                    )?
+                };
+                let processor = Processor::open(self, &input, &output.raw, true)?;
+                Ok(CaptureConverter {
+                    input,
+                    output,
+                    processor,
+                })
+            };
+            match make() {
+                Ok(c) => {
+                    eprintln!(
+                        "NVIDIA RTX Video HDR · SDR capture converted before picture effects"
+                    );
+                    Some(c)
+                }
+                Err(e) => {
+                    eprintln!(
+                        "Capture-side RTX Video HDR unavailable · {e:#} · trying display conversion"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let frames = self.frames.as_mut().unwrap();
+        frames.native = if request != Hdr::Off && (frames.mode.hdr10 || converter.is_some()) {
             let tex = || unsafe {
                 Texture::create(
                     &self.device,
@@ -132,8 +207,10 @@ impl Video {
             };
             Some(NativeFrames {
                 originals: [tex()?, tex()?],
+                converter,
                 engine: None,
                 neural: None,
+                neural_sdr: false,
                 upscaled: None,
                 neural_valid: Default::default(),
                 rtx_valid: Default::default(),
@@ -148,11 +225,16 @@ impl Video {
         Ok(())
     }
 
-    pub fn configure_hdr_neural(&mut self, enabled: bool) -> Result<()> {
+    pub fn configure_hdr_neural(
+        &mut self,
+        enabled: bool,
+        color: crate::config::EffectColor,
+    ) -> Result<()> {
         if let Some(f) = &mut self.frames
             && let Some(n) = &mut f.native
         {
             n.neural_valid = Default::default();
+            n.neural_sdr = color == crate::config::EffectColor::Sdr;
             if enabled && n.neural.is_none() {
                 let make = || unsafe {
                     Texture::create(
@@ -171,16 +253,21 @@ impl Video {
         Ok(())
     }
 
+    pub fn hdr_anchors(&self) -> bool {
+        self.frames.as_ref().is_some_and(|f| f.native.is_some())
+    }
+
+    pub fn converted_anchors(&self) -> bool {
+        self.frames
+            .as_ref()
+            .and_then(|f| f.native.as_ref())
+            .is_some_and(|n| n.converter.is_some())
+    }
     pub fn hdr_effect_surfaces(&self) -> bool {
         self.frames
             .as_ref()
             .and_then(|f| f.native.as_ref())
             .is_some_and(|n| n.neural.is_some() || n.upscaled.is_some())
-    }
-    pub fn reset_hdr_rtx(&self, index: usize) {
-        if let Some(n) = self.frames.as_ref().and_then(|f| f.native.as_ref()) {
-            n.rtx_valid[index].set(false);
-        }
     }
     pub fn sync_hdr_engine(&self, index: usize) {
         if let Some(f) = &self.frames
@@ -201,12 +288,30 @@ impl Video {
         let vsr = n.upscaled.as_ref().context("Missing HDR RTX history")?;
         let (out, _) = self.enhanced.as_ref().context("Missing RTX output")?;
         unsafe {
-            self.draw(
-                &vsr.unpack,
-                &vsr.anchors[index].target,
-                std::slice::from_ref(&out.view),
-                full_view(vsr.output.0, vsr.output.1),
-            );
+            if n.keeps_converted_hdr(vsr) {
+                let input = self
+                    .enhancement_input
+                    .as_ref()
+                    .context("Missing SDR VSR input")?;
+                self.set_constants(self.frames.as_ref().unwrap().mode, 0, 100);
+                self.draw(
+                    vsr.hdr_detail.as_ref().unwrap(),
+                    &vsr.anchors[index].target,
+                    &[
+                        n.originals[index].view.clone(),
+                        input.view.clone(),
+                        out.view.clone(),
+                    ],
+                    full_view(vsr.output.0, vsr.output.1),
+                );
+            } else {
+                self.draw(
+                    &vsr.from_output,
+                    &vsr.anchors[index].target,
+                    std::slice::from_ref(&out.view),
+                    full_view(vsr.output.0, vsr.output.1),
+                );
+            }
         }
         n.rtx_valid[index].set(true);
         Ok(())
@@ -234,9 +339,10 @@ impl Video {
         target: &Option<ID3D11RenderTargetView>,
         mode: Mode,
         size: (u32, u32),
+        sdr_picture: bool,
     ) {
         unsafe {
-            self.set_constants(mode, 7, 0);
+            self.set_constants(mode, if sdr_picture { 8 } else { 7 }, 0);
             self.draw(
                 &self.convert,
                 target,
@@ -246,13 +352,14 @@ impl Video {
         }
     }
 
-    pub(super) fn stage_native_replay(&self) {
+    pub(super) fn stage_native_replay(&self, sdr_picture: bool) {
         if self.replay_options.gpu() && self.replay_options.effects {
             self.pq_to_sdr(
                 &self.hdr.read_view,
                 &self.back_buffer,
                 self.frames.as_ref().unwrap().mode,
                 self.size,
+                sdr_picture,
             );
         }
     }
@@ -273,8 +380,16 @@ impl Video {
             format!("{} ({} is SDR only)", active.label(), selected.label())
         };
         let status = format!(
-            "Native HDR10 · {}×{} → {}×{} · {filter}",
-            mode.width, mode.height, size.0, size.1
+            "{} · {}×{} → {}×{} · {filter}",
+            if self.converted_anchors() {
+                "RTX Video HDR"
+            } else {
+                "Native HDR10"
+            },
+            mode.width,
+            mode.height,
+            size.0,
+            size.1
         );
         eprintln!("{status}");
         self.hdr.status = Some(status);
@@ -330,7 +445,7 @@ impl Video {
             return Ok(());
         }
         self.hdr.display = display;
-        let native = self.frames.as_ref().is_some_and(|f| f.mode.hdr10);
+        let native = self.hdr_anchors();
         let want = match self.hdr.request {
             Hdr::Off => Hdr::Off,
             _ if !display.is_some_and(|(_, enabled)| enabled) => Hdr::Off,
@@ -353,6 +468,9 @@ impl Video {
             format!("HDR unavailable · {err:#} · SDR preview")
         } else {
             match want {
+                Hdr::Native if self.converted_anchors() => {
+                    "RTX Video HDR · before picture effects".into()
+                }
                 Hdr::Native => "Native HDR10".into(),
                 Hdr::Rtx => "RTX Video HDR · SDR clips".into(),
                 Hdr::Off if self.hdr.request == Hdr::Off => return Ok(()),

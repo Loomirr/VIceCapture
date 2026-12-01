@@ -240,6 +240,24 @@ pub enum Hdr {
     Native,
     Rtx,
 }
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum EffectColor {
+    #[default]
+    MatchInput,
+    Sdr,
+}
+
+impl EffectColor {
+    pub fn label(self, hdr_input: bool) -> &'static str {
+        if hdr_input && self == Self::MatchInput {
+            "HDR"
+        } else {
+            "SDR"
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -333,6 +351,8 @@ pub struct Settings {
     pub hud_gpu: bool,
     pub hud_scale_percent: u32,
     pub rtx: bool,
+    pub rtx_color: EffectColor,
+    pub neural_color: EffectColor,
     pub rtx_mode: RtxMode,
     pub rtx_strength: u32,
     pub rtx_height: u32,
@@ -458,6 +478,8 @@ impl Default for Settings {
             hud_gpu: true,
             hud_scale_percent: 100,
             rtx: false,
+            rtx_color: Default::default(),
+            neural_color: Default::default(),
             rtx_mode: RtxMode::StreamingMedium,
             rtx_strength: 100,
             rtx_height: 1440,

@@ -50,7 +50,11 @@ impl NeuralPicture {
                 blend: pixel(
                     &video.device,
                     if video.frames.as_ref().is_some_and(|f| f.native.is_some()) {
-                        s!("neuralBlendHdr")
+                        if settings.neural_color == crate::config::EffectColor::Sdr {
+                            s!("neuralBlendSdrInHdr")
+                        } else {
+                            s!("neuralBlendHdr")
+                        }
                     } else {
                         s!("neuralBlend")
                     },
@@ -84,11 +88,29 @@ impl NeuralPicture {
             || gap > Duration::from_millis(250);
         let repeat = !reset && self.last.is_some_and(|(prev, _)| sig.repeats(prev, 0.));
         unsafe {
+            let native = frames.native.as_ref();
+            let after_rtx = native.and_then(|n| n.post_rtx(index));
             if !repeat {
                 // Upload already produced the tone-mapped capture. Reuse it for inference.
                 let input = match (&frames.native, &video.treatment) {
                     (Some(_), Some(t)) => &t.raw[index],
                     _ => anchor,
+                };
+                let input = if let Some(n) = native
+                    && n.converter.is_some()
+                    && !n.neural_sdr
+                {
+                    let (pq, mode) = n.picture(index, frames.mode);
+                    video.pq_to_sdr(
+                        &pq.view,
+                        &self.composite.target,
+                        mode,
+                        (frames.mode.width, frames.mode.height),
+                        false,
+                    );
+                    &self.composite
+                } else {
+                    input
                 };
                 self.history.advance(video, input, frames.mode, reset);
                 self.runtime.process(
@@ -104,8 +126,11 @@ impl NeuralPicture {
                 )?;
                 self.last = Some((sig, now));
             }
-            let native = frames.native.as_ref();
-            let output = if let Some(n) = native {
+            let output = if let Some(vsr) = after_rtx {
+                vsr.post_neural
+                    .as_ref()
+                    .context("Missing HDR blend target")?
+            } else if let Some(n) = native {
                 &n.neural.as_ref().context("Missing HDR neural surface")?[index]
             } else {
                 &self.composite
@@ -115,13 +140,26 @@ impl NeuralPicture {
                 &self.blend,
                 &output.target,
                 &[
-                    native.map_or(anchor, |n| &n.originals[index]).view.clone(),
+                    match native {
+                        _ if let Some(vsr) = after_rtx => &vsr.anchors[index],
+                        Some(n) if !n.neural_sdr => &n.originals[index],
+                        Some(_) => video.treatment.as_ref().map_or(anchor, |t| &t.raw[index]),
+                        None => anchor,
+                    }
+                    .view
+                    .clone(),
                     self.history.current().view.clone(),
                     self.response.view.clone(),
                 ],
-                full_view(frames.mode.width, frames.mode.height),
+                after_rtx.map_or(full_view(frames.mode.width, frames.mode.height), |v| {
+                    full_view(v.output.0, v.output.1)
+                }),
             );
-            if let Some(n) = native {
+            if let Some(vsr) = after_rtx {
+                video
+                    .context
+                    .CopyResource(&vsr.anchors[index].raw, &output.raw);
+            } else if let Some(n) = native {
                 n.neural_valid[index].set(true);
             } else {
                 video.context.CopyResource(&anchor.raw, &self.composite.raw);

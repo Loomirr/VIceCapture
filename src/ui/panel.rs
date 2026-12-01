@@ -571,10 +571,10 @@ impl Panel {
     ) {
         let message = match self.quick {
             Some(Quick::Neural) if rtx.starts_with("Native HDR10") => {
-                "Blend detail into HDR while protecting bright highlights."
+                "HDR preserves bright highlights. SDR uses the tone-mapped picture."
             }
             Some(Quick::Rtx) if rtx.starts_with("Native HDR10") => {
-                "Adjust 10-bit super resolution before frame generation."
+                "Choose 10-bit HDR or tone-mapped SDR for super resolution."
             }
             Some(Quick::Rtx | Quick::Neural) => rtx,
             Some(Quick::FrameGen) => fg,
@@ -794,8 +794,8 @@ impl Panel {
             show(b, self.quick.is_none() && i < groups.len());
         }
         let title = match self.quick {
-            Some(Quick::Rtx) => "RTX strength",
-            Some(Quick::Neural) => "DLSS 5 blend",
+            Some(Quick::Rtx) => "RTX settings",
+            Some(Quick::Neural) => "DLSS 5 settings",
             Some(Quick::Filter) => "Sharpening",
             Some(Quick::Volume) => "Sound",
             Some(Quick::FrameGen) => "Frame generation",
@@ -1966,6 +1966,24 @@ mod tests {
                 SendMessageW(bar, WM_LBUTTONUP, None, Some(LPARAM(404 + (29 << 16))));
             }
             assert!(ui.commands().iter().any(|c| matches!(c, Command::Neural)));
+        }
+        for (quick, label) in [
+            (Quick::Rtx, "RTX color mode"),
+            (Quick::Neural, "DLSS 5 color mode"),
+        ] {
+            ui.adjust(quick, &s)?;
+            let panel = ui.panel.as_mut().unwrap();
+            let i = PAGES[RTX].iter().position(|f| f.label == label).unwrap();
+            assert!(panel.rows[i].visible);
+            panel.event(Event::Click(FIELD + i as u16 * STRIDE + 1), &s, &ui.shared)?;
+            s = panel.event(Event::Click(APPLY), &s, &ui.shared)?.unwrap();
+            let slot = s.preferred_profile.unwrap();
+            crate::profiles::recall(&mut s, slot);
+            assert_eq!(s.rtx_color, crate::config::EffectColor::Sdr);
+            assert_eq!(
+                s.neural_color == crate::config::EffectColor::Sdr,
+                quick == Quick::Neural
+            );
         }
         ui.adjust(Quick::Filter, &s)?;
         let panel = ui.panel.as_mut().unwrap();

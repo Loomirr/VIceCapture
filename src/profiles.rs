@@ -62,6 +62,10 @@ pub struct Effects {
     #[serde(default = "crate::config::default_neural_height")]
     neural_height: u32,
     rtx: bool,
+    #[serde(default)]
+    rtx_color: crate::config::EffectColor,
+    #[serde(default)]
+    neural_color: crate::config::EffectColor,
     rtx_mode: RtxMode,
     rtx_strength: u32,
     rtx_height: u32,
@@ -125,6 +129,8 @@ impl Effects {
             neural_strength: settings.neural_strength,
             neural_height: settings.neural_height,
             rtx: settings.rtx,
+            rtx_color: settings.rtx_color,
+            neural_color: settings.neural_color,
             rtx_mode: settings.rtx_mode,
             rtx_strength: settings.rtx_strength,
             rtx_height: settings.rtx_height,
@@ -166,6 +172,8 @@ impl Effects {
         settings.neural_strength = self.neural_strength;
         settings.neural_height = self.neural_height;
         settings.rtx = self.rtx;
+        settings.rtx_color = self.rtx_color;
+        settings.neural_color = self.neural_color;
         settings.rtx_mode = self.rtx_mode;
         settings.rtx_strength = self.rtx_strength;
         settings.rtx_height = self.rtx_height;
@@ -343,6 +351,8 @@ pub fn defaults() -> Vec<Profile> {
         neural_strength: crate::config::default_neural_strength(),
         neural_height: crate::config::default_neural_height(),
         rtx: false,
+        rtx_color: Default::default(),
+        neural_color: Default::default(),
         rtx_mode: RtxMode::StreamingMedium,
         rtx_strength: 100,
         rtx_height: 1440,

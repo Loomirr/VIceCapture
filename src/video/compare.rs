@@ -797,7 +797,19 @@ mod tests {
             let mut pixels = pq_pattern_background(1280, 720);
             pq_pattern_motion(&mut pixels, 1280, 720, 3);
             let f = Frame::from_pattern(mode, pixels, 3);
-            for (neural, rtx) in [(true, false), (false, true), (true, true)] {
+            use crate::config::EffectColor::{MatchInput, Sdr};
+            for (neural, rtx, n_color, r_color) in [
+                (true, false, MatchInput, MatchInput),
+                (false, true, MatchInput, MatchInput),
+                (true, true, MatchInput, MatchInput),
+                (true, false, Sdr, MatchInput),
+                (false, true, MatchInput, Sdr),
+                (true, true, Sdr, Sdr),
+                (true, true, MatchInput, Sdr),
+                (true, true, Sdr, MatchInput),
+            ] {
+                s.neural_color = n_color;
+                s.rtx_color = r_color;
                 s.neural = neural;
                 s.rtx = rtx;
                 p.configure_neural(&s);
@@ -815,6 +827,53 @@ mod tests {
                 let original = readback(&p.video, &n.originals[0].raw)?;
                 let processed = readback(&p.video, &n.picture(0, mode).0.raw)?;
                 let code = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap()) & 0x3fff_ffff;
+                let sdr = (neural && n_color == Sdr) || (rtx && r_color == Sdr);
+                assert_eq!(n.sdr_picture(0), sdr);
+                let mut toolbar = crate::ui::View::new(&s);
+                p.toolbar_effects(&mut toolbar, &s);
+                for (on, color, state) in [
+                    (rtx, r_color, toolbar.rtx),
+                    (neural, n_color, toolbar.neural),
+                ] {
+                    if on {
+                        assert!(
+                            state
+                                == crate::ui::EffectState::Selected(if color == Sdr {
+                                    "SDR"
+                                } else {
+                                    "HDR"
+                                })
+                        );
+                    }
+                }
+                if sdr {
+                    // At the moving bright patch, SDR stays within its 203-nit white
+                    // (PQ code 594) and the picture still belongs to the current capture.
+                    let red = |bytes: &[u8], x: usize| {
+                        let at = (1280 * 255 + x) * 4;
+                        code(&bytes[at..at + 4]) & 1023
+                    };
+                    assert!(
+                        (420..=620).contains(&red(&processed, 270)),
+                        "SDR bright patch missing ({neural}/{rtx} {n_color:?}/{r_color:?}): {}",
+                        red(&processed, 270)
+                    );
+                    assert!(red(&processed, 770) + 100 < red(&processed, 270));
+                    if rtx && r_color == Sdr {
+                        let mut moved = pq_pattern_background(1280, 720);
+                        pq_pattern_motion(&mut moved, 1280, 720, 30);
+                        let newer = Frame::from_pattern(mode, moved, 4);
+                        p.accept(&newer, &s, &mut Stats::new(false))?;
+                        let n = p.video.frames.as_ref().unwrap().native.as_ref().unwrap();
+                        let i = p.previous.unwrap().index;
+                        let second = readback(&p.video, &n.picture(i, mode).0.raw)?;
+                        assert!(
+                            red(&second, 270) + 100 < red(&second, 770),
+                            "SDR RTX returned a stale frame"
+                        );
+                    }
+                    continue;
+                }
                 let mut changed = 0;
                 let mut bright = 0;
                 let mut light_preserved = 0;
@@ -924,7 +983,7 @@ mod tests {
             assert!(view.neural == crate::ui::EffectState::Selected("Unavailable"));
             let before = s.clone();
             s.framegen = true;
-            p.effects_changed(&before, &s);
+            p.effects_changed(&before, &s)?;
             let base = pq_pattern_background(w as usize, h as usize);
             for i in 0..2 {
                 let mut bytes = base.clone();
@@ -985,8 +1044,81 @@ mod tests {
             let status = p.video.hdr_status().unwrap();
             assert!(status.contains("1920×1080 → 2560×1440") && status.contains("FSR 1"));
             eprintln!("{status}, moving edge centers {positions:.1?}");
-            p.effects_changed(&s, &before);
+            p.effects_changed(&s, &before)?;
             assert!(matches!(p.generation, crate::Generation::Off));
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires the NVIDIA TrueHDR driver, VSR and neural runtime"]
+    fn converted_sdr_capture_runs_sdr_vsr_then_hdr_neural() -> Result<()> {
+        hidden_video(|video| {
+            let mut s = Settings {
+                width: 1280,
+                height: 720,
+                hdr: crate::config::Hdr::Rtx,
+                framegen: false,
+                rtx: true,
+                rtx_color: crate::config::EffectColor::Sdr,
+                rtx_height: 1080,
+                neural: true,
+                neural_strength: 80,
+                ..Default::default()
+            };
+            let mode = Mode::pattern(&s);
+            let mut p = Playback::new(video);
+            p.set_mode(mode, &s)?;
+            assert!(p.video.converted_anchors());
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while p.rtx_loading.is_some() && Instant::now() < deadline {
+                p.finish_rtx_load();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                p.rtx_before_neural(&s) && p.neural.is_some(),
+                "{} / {}",
+                p.rtx_status,
+                p.neural_status
+            );
+            let mut data = Vec::new();
+            for y in 0..720 {
+                for x in 0..1280 {
+                    let code = if x > 900 && y > 400 {
+                        255
+                    } else {
+                        ((x / 7 + y / 9) % 190 + 14) as u8
+                    };
+                    data.extend_from_slice(&[code, code, code, 255]);
+                }
+            }
+            let f = Frame::from_pattern(mode, data, 0);
+            p.accept(&f, &s, &mut Stats::new(false))?;
+            let n = p.video.frames.as_ref().unwrap().native.as_ref().unwrap();
+            assert!(n.post_rtx(0).is_some() && !n.sdr_picture(0));
+            let (pic, res) = n.picture(0, mode);
+            assert_eq!((res.width, res.height), (1920, 1080));
+            let final_pixels = readback(&p.video, &pic.raw)?;
+            s.compare_neural = false;
+            s.compare_rtx = true;
+            p.set_compare(true, &s)?;
+            let n = p.video.frames.as_ref().unwrap().native.as_ref().unwrap();
+            let rtx_only = readback(&p.video, &n.picture(0, mode).0.raw)?;
+            assert!(
+                final_pixels
+                    .chunks_exact(4)
+                    .zip(rtx_only.chunks_exact(4))
+                    .filter(|(a, b)| a != b)
+                    .count()
+                    > 100,
+                "HDR neural step did not affect the converted and upscaled picture"
+            );
+            assert!(
+                final_pixels
+                    .chunks_exact(4)
+                    .any(|p| (u32::from_le_bytes(p.try_into().unwrap()) & 1023) > 600),
+                "Lost converted HDR highlights"
+            );
             Ok(())
         })
     }
@@ -1083,7 +1215,7 @@ mod tests {
                     &[0., 0., 1., 1.],
                 );
             }
-            video.enhancement_texture((mode.width, mode.height), (960, 540))?;
+            video.enhancement_texture((mode.width, mode.height), (960, 540), false)?;
             let rgba = [240u8, 8, 16, 255].repeat(960 * 540);
             unsafe {
                 video.context.UpdateSubresource(
@@ -1564,7 +1696,7 @@ mod tests {
             assert_eq!(metrics.enhanced, 4);
             let normal = s.clone();
             s.vfg_rate_priority = false;
-            p.effects_changed(&normal, &s);
+            p.effects_changed(&normal, &s)?;
             assert!(p.generation.working_frames().is_none());
             for step in 6..=7 {
                 feed(&mut p, &s, step, &mut metrics)?;
@@ -1574,7 +1706,7 @@ mod tests {
             let prior = s.clone();
             s.vfg_rate_priority = true;
             s.rtx_height = mode.height;
-            p.effects_changed(&prior, &s);
+            p.effects_changed(&prior, &s)?;
             ready(&mut p);
             let work = p.generation.working_frames().unwrap();
             assert_eq!(

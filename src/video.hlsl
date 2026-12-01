@@ -32,18 +32,37 @@ float3 nitsToPq(float3 nits) {
     float3 p = pow(saturate(nits / 10000.0), 2610.0 / 16384.0);
     return pow((3424.0 / 4096.0 + (2413.0 / 128.0) * p) / (1 + (2392.0 / 128.0) * p), 2523.0 / 32.0);
 }
-float3 hdrToSdr(float3 pq) {
-    float3 nits = pqToNits(pq);
-    float3 rgb = mul(float3x3(
+float3 rec2020To709(float3 light) {
+    return mul(float3x3(
          1.66049, -0.58764, -0.07285,
         -0.12455,  1.13290, -0.00835,
-        -0.01815, -0.10058,  1.11873), nits);
-    rgb = saturate(rgb / (100.0 + dot(nits, float3(0.2627, 0.6780, 0.0593))));
+        -0.01815, -0.10058,  1.11873), light);
+}
+float3 srgbEncode(float3 rgb) {
+    rgb = saturate(rgb);
     return lerp(12.92 * rgb, 1.055 * pow(rgb, 1.0 / 2.4) - 0.055, step(0.0031308, rgb));
+}
+float3 hdrToSdr(float3 pq) {
+    float3 nits = pqToNits(pq);
+    return srgbEncode(rec2020To709(nits) / (100.0 + dot(nits, float3(0.2627, 0.6780, 0.0593))));
+}
+// Store the SDR result at 203-nit reference white on the shared HDR10 surface.
+// The inverse reads that result for another SDR effect, an SDR monitor or a clip.
+static const float sdrWhiteNits = 203.0;
+float3 sdrToPq(float3 rgb) {
+    float3 light = lerp(rgb / 12.92, pow((rgb + 0.055) / 1.055, 2.4), step(0.04045, rgb));
+    return nitsToPq(sdrWhiteNits * mul(float3x3(
+        0.627404, 0.329283, 0.043313,
+        0.069097, 0.919540, 0.011362,
+        0.016391, 0.088013, 0.895595), light));
+}
+float3 storedSdr(float3 pq) {
+    return srgbEncode(rec2020To709(pqToNits(pq)) / sdrWhiteNits);
 }
 float4 convert(Vertex vertex) : SV_Target {
     float2 uv = vertex.uv;
     if (options & 4) uv.y = 1 - uv.y;
+    if (inputFormat == 8) return float4(storedSdr(image0.SampleLevel(pointSampler, uv, 0).rgb), 1);
     if (inputFormat == 7) return float4(hdrToSdr(image0.SampleLevel(pointSampler, uv, 0).rgb), 1);
     if (inputFormat == 0) return float4(image0.SampleLevel(pointSampler, uv, 0).rgb, 1);
 
@@ -108,6 +127,17 @@ float4 neuralBlend(Vertex vertex) : SV_Target {
     float3 input = image1.SampleLevel(smoothSampler, vertex.uv, 0).rgb;
     float3 enhanced = motionField.SampleLevel(smoothSampler, vertex.uv, 0).rgb;
     return float4(saturate(original + (enhanced - input) * (options / 100.0)), 1);
+}
+
+float4 neuralBlendSdrInHdr(Vertex vertex) : SV_Target {
+    return float4(sdrToPq(neuralBlend(vertex).rgb), 1);
+}
+float4 sdrVsrInput(Vertex v) : SV_Target {
+    float3 pq = image0.SampleLevel(smoothSampler, v.uv, 0).rgb;
+    return float4(options == 1 ? storedSdr(pq) : hdrToSdr(pq), 1);
+}
+float4 sdrVsrOutput(Vertex v) : SV_Target {
+    return float4(sdrToPq(image0.Load(int3(v.position.xy, 0)).rgb), 1);
 }
 
 // CUDA's D3D interop accepts RGBA8 carriers. Preserve the packed RGB10A2 bits exactly.

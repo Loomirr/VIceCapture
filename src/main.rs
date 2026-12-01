@@ -265,10 +265,17 @@ struct Scheduled {
 struct RtxConfig {
     path: PathBuf,
     hdr: bool,
+    color: config::EffectColor,
     mode: config::RtxMode,
     strength: u32,
     input: (u32, u32),
     output: (u32, u32),
+}
+
+impl RtxConfig {
+    fn packed_hdr(&self) -> bool {
+        self.hdr && self.color == config::EffectColor::MatchInput
+    }
 }
 
 struct RtxLoad {
@@ -293,9 +300,19 @@ fn rtx_output_size(mode: Mode, settings: &Settings, display_height: u32) -> (u32
     (width, height)
 }
 
+// An HDR picture effect needs the driver's converted capture before inference.
+fn convert_before_effects(s: &Settings) -> bool {
+    s.hdr == config::Hdr::Rtx
+        && ((s.rtx && s.rtx_strength > 0 && s.rtx_color == config::EffectColor::MatchInput)
+            || (s.neural
+                && s.neural_strength > 0
+                && s.neural_color == config::EffectColor::MatchInput))
+}
+
 fn rtx_vfg_size(mode: Mode, settings: &Settings, display_height: u32) -> Option<(u32, u32)> {
     if settings.rtx
         && settings.vfg_rate_priority
+        && !convert_before_effects(settings)
         && !(mode.hdr10 && settings.hdr != config::Hdr::Off)
     {
         let output = rtx_output_size(mode, settings, display_height);
@@ -390,7 +407,12 @@ impl Playback {
     }
 
     fn toolbar_effects(&self, view: &mut ui::View, settings: &Settings) {
-        let state = |selected: bool, running: bool, loading: bool, bypassed: bool, zero: bool| {
+        let state = |selected: bool,
+                     running: bool,
+                     loading: bool,
+                     bypassed: bool,
+                     zero: bool,
+                     color: config::EffectColor| {
             if !selected {
                 ui::EffectState::Off
             } else if self.mode.is_none() {
@@ -402,8 +424,11 @@ impl Playback {
             } else if loading {
                 ui::EffectState::Selected("Loading")
             } else if running {
-                if self.native_hdr(settings) {
-                    ui::EffectState::Selected("HDR")
+                if self.video.hdr_anchors()
+                    || color == config::EffectColor::Sdr
+                    || settings.hdr == config::Hdr::Rtx
+                {
+                    ui::EffectState::Selected(color.label(self.video.hdr_anchors()))
                 } else {
                     ui::EffectState::On
                 }
@@ -417,6 +442,7 @@ impl Playback {
             self.rtx_loading.is_some(),
             self.trial.bypass() || self.compare && !settings.compare_rtx,
             settings.rtx_strength == 0,
+            settings.rtx_color,
         );
         view.neural = state(
             settings.neural,
@@ -424,6 +450,7 @@ impl Playback {
             false,
             self.compare && !settings.compare_neural,
             settings.neural_strength == 0,
+            settings.neural_color,
         );
     }
     fn generation_status(&self, settings: &Settings) -> String {
@@ -456,7 +483,8 @@ impl Playback {
         self.scheduled = None;
         self.last_image = None;
         self.video.set_mode(mode)?;
-        self.video.configure_hdr(settings.hdr)?;
+        self.video
+            .configure_hdr(settings.hdr, convert_before_effects(settings))?;
         self.configure_picture(settings);
         if self.compare {
             self.video.begin_comparison()?;
@@ -485,9 +513,6 @@ impl Playback {
             self.picture_error = Some(message);
         }
     }
-    fn native_hdr(&self, s: &Settings) -> bool {
-        s.hdr != crate::config::Hdr::Off && self.mode.is_some_and(|m| m.hdr10)
-    }
     fn configure_neural(&mut self, settings: &Settings) {
         self.neural = None;
         self.neural_input = None;
@@ -495,10 +520,10 @@ impl Playback {
         self.previous = None;
         self.scheduled = None;
         self.reset_pacing();
-        if let Err(e) = self
-            .video
-            .configure_hdr_neural(settings.neural && settings.neural_strength > 0)
-        {
+        if let Err(e) = self.video.configure_hdr_neural(
+            settings.neural && settings.neural_strength > 0,
+            settings.neural_color,
+        ) {
             self.neural_status = format!("DLSS 5 unavailable · {e:#}");
             return;
         }
@@ -515,9 +540,10 @@ impl Playback {
         match video::neural::NeuralPicture::new(&self.video, mode, settings) {
             Ok(picture) => {
                 self.neural_status = format!(
-                    "DLSS 5 · {}p · {}% blend",
+                    "DLSS 5 · {}p · {}% blend · {}",
                     picture.height(),
-                    settings.neural_strength
+                    settings.neural_strength,
+                    settings.neural_color.label(self.video.hdr_anchors())
                 );
                 self.neural = Some(picture);
             }
@@ -526,7 +552,13 @@ impl Playback {
         eprintln!("{}", self.neural_status);
     }
 
-    fn effects_changed(&mut self, before: &Settings, next: &Settings) {
+    fn effects_changed(&mut self, before: &Settings, next: &Settings) -> Result<()> {
+        if let Some(mode) = self.mode
+            && !mode.hdr10
+            && convert_before_effects(before) != convert_before_effects(next)
+        {
+            return self.set_mode(mode, next);
+        }
         if (
             before.sharpen,
             before.sharpen_strength,
@@ -574,7 +606,8 @@ impl Playback {
         if before.neural != next.neural
             || running(before) != running(next)
             || (running(next)
-                && (before.neural_height != next.neural_height
+                && (before.neural_color != next.neural_color
+                    || before.neural_height != next.neural_height
                     || before.neural_runtime_dir != next.neural_runtime_dir))
         {
             self.configure_neural(next);
@@ -582,9 +615,10 @@ impl Playback {
             && let Some(picture) = &self.neural
         {
             self.neural_status = format!(
-                "DLSS 5 · {}p · {}% blend",
+                "DLSS 5 · {}p · {}% blend · {}",
                 picture.height(),
-                next.neural_strength
+                next.neural_strength,
+                next.neural_color.label(self.video.hdr_anchors())
             );
             self.previous = None;
             self.scheduled = None;
@@ -628,13 +662,20 @@ impl Playback {
         self.sync_vfg_size(next);
         if (
             before.rtx,
+            before.rtx_color,
             before.rtx_mode,
             before.rtx_strength,
             before.rtx_height,
-        ) != (next.rtx, next.rtx_mode, next.rtx_strength, next.rtx_height)
-        {
+        ) != (
+            next.rtx,
+            next.rtx_color,
+            next.rtx_mode,
+            next.rtx_strength,
+            next.rtx_height,
+        ) {
             self.configure_rtx(next);
         }
+        Ok(())
     }
     fn cancel_trial(&mut self, settings: &Settings, message: &str) {
         if self.trial.active() {
@@ -651,7 +692,7 @@ impl Playback {
         self.last_image = self.previous.map(|anchor| Image::Anchor(anchor.index));
         self.fg_error = None;
         self.generation = Generation::Off;
-        if self.native_hdr(settings) {
+        if self.video.hdr_anchors() {
             self.previous = None;
             self.scheduled = None;
             self.last_image = None;
@@ -731,7 +772,7 @@ impl Playback {
         self.rtx_request = None;
         self.last_enhanced = false;
         self.rtx_status = "RTX off".into();
-        if self.native_hdr(settings) {
+        if self.video.hdr_anchors() {
             self.video.clear_enhancement();
             self.previous = None;
             self.scheduled = None;
@@ -765,7 +806,8 @@ impl Playback {
             )?;
             Ok(RtxConfig {
                 path,
-                hdr: self.native_hdr(settings),
+                hdr: self.video.hdr_anchors(),
+                color: settings.rtx_color,
                 mode: settings.rtx_mode,
                 strength: settings.rtx_strength,
                 input: if height < mode.height {
@@ -818,7 +860,7 @@ impl Playback {
                     job.strength,
                     job.input,
                     job.output,
-                    job.hdr,
+                    job.packed_hdr(),
                     luid,
                 );
                 let _ = sender.send(outcome);
@@ -846,7 +888,7 @@ impl Playback {
         }
         let bound = result.and_then(|mut rtx| {
             self.video
-                .enhancement_texture(config.input, config.output)?;
+                .enhancement_texture(config.input, config.output, config.packed_hdr())?;
             rtx.bind(
                 self.video
                     .rtx_textures()
@@ -856,7 +898,12 @@ impl Playback {
         });
         match bound {
             Ok(rtx) => {
-                self.rtx_status = format!("RTX {}p · {}", config.output.1, config.mode.label());
+                self.rtx_status = format!(
+                    "RTX {}p · {} · {}",
+                    config.output.1,
+                    config.mode.label(),
+                    config.color.label(config.hdr)
+                );
                 self.rtx = Some(rtx);
                 if config.hdr {
                     self.signature = None;
@@ -911,9 +958,20 @@ impl Playback {
         self.last_enhanced &= self.last_image == latest && !change_anchors && settings.compare_rtx;
         self.last_image = latest;
         // Rebuild the most recent still immediately when changing the pre-FG branch.
-        if change_anchors && let Some(anchor) = self.previous {
+        if (change_anchors || self.video.hdr_anchors())
+            && let Some(anchor) = self.previous
+        {
             self.video.restore_capture();
-            if !held
+            if self.video.converted_anchors()
+                && !settings.compare_rtx
+                && let Some(model) = &mut self.neural
+            {
+                model.reset_history();
+            }
+            if self.rtx_before_neural(settings) {
+                self.prepared_rtx = self.run_rtx(Image::Anchor(anchor.index), Some(anchor));
+            }
+            if (!held || settings.compare_neural)
                 && let Some((sig, time)) = self.neural_input
                 && let Some(picture) = &mut self.neural
                 && let Err(error) = picture.apply(
@@ -928,11 +986,13 @@ impl Playback {
                 self.neural_status = format!("DLSS 5 interrupted · {error:#}");
             }
         }
-        if self.native_hdr(settings)
+        if self.video.hdr_anchors()
             && let Some(anchor) = self.previous
         {
-            self.video.reset_hdr_rtx(anchor.index);
-            if self.rtx_visible(settings) && !self.trial.bypass() {
+            if !self.rtx_before_neural(settings)
+                && self.rtx_visible(settings)
+                && !self.trial.bypass()
+            {
                 self.prepared_rtx = self.run_rtx(Image::Anchor(anchor.index), Some(anchor));
             }
             self.video.sync_hdr_engine(anchor.index);
@@ -941,6 +1001,16 @@ impl Playback {
             self.video.end_comparison();
         }
         Ok(())
+    }
+
+    fn rtx_before_neural(&self, s: &Settings) -> bool {
+        self.video.converted_anchors()
+            && s.rtx_color == config::EffectColor::Sdr
+            && (!s.neural
+                || s.neural_color == config::EffectColor::MatchInput
+                || s.neural_strength == 0)
+            && self.rtx_visible(s)
+            && !self.trial.bypass()
     }
 
     fn run_rtx(&mut self, image: Image, capture: Option<Anchor>) -> Option<Duration> {
@@ -957,7 +1027,7 @@ impl Playback {
                     }
                     _ => None,
                 };
-                effect.process(anchor)?;
+                effect.process(anchor, hdr)?;
                 if hdr && let Image::Anchor(i) = image {
                     self.video.store_hdr_rtx(i)?;
                 }
@@ -995,7 +1065,7 @@ impl Playback {
                 if !interpolated_rtx && input.is_some() {
                     rtx_time = Some(duration);
                 }
-            } else if self.native_hdr(settings) {
+            } else if self.video.hdr_anchors() {
                 // Native HDR is enhanced once per distinct capture, before interpolation.
                 enhanced = false;
             } else if input.is_none() && self.last_enhanced && self.last_image == Some(image) {
@@ -1271,6 +1341,11 @@ impl Playback {
         let processing_start = Instant::now();
         self.video.upload(frame, anchor.index)?;
         let finish_hdr_anchor = self.video.hdr_effect_surfaces();
+        let was_prepared = self.prepared_rtx.take().is_some();
+        let rtx_first = self.rtx_before_neural(settings);
+        if rtx_first {
+            self.prepared_rtx = self.run_rtx(Image::Anchor(anchor.index), Some(anchor));
+        }
         if let Some(picture) = &mut self.neural {
             let result = sampled
                 .map_or_else(|| Video::signature(frame), Ok)
@@ -1295,10 +1370,10 @@ impl Playback {
                 self.reset_pacing();
             }
         }
-        let was_prepared = self.prepared_rtx.take().is_some();
-        if self.rtx_visible(settings)
+        if !rtx_first
+            && self.rtx_visible(settings)
             && !self.trial.bypass()
-            && (self.native_hdr(settings) || self.generation.working_frames().is_some())
+            && (self.video.hdr_anchors() || self.generation.working_frames().is_some())
         {
             self.prepared_rtx = self.run_rtx(Image::Anchor(anchor.index), Some(anchor));
         }
@@ -1375,7 +1450,7 @@ impl Playback {
             }
             if available && !cut {
                 let processed_at_capture = self.prepared_rtx.is_some()
-                    || (self.native_hdr(settings)
+                    || (self.video.hdr_anchors()
                         && self.neural.is_some()
                         && (!self.compare || settings.compare_neural));
                 return self.emit(
@@ -1810,18 +1885,16 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     ui.adjust(kind, &settings)?;
                 }
                 Command::Neural => {
+                    let before = settings.clone();
                     settings.neural = !settings.neural;
-                    playback.configure_neural(&settings);
+                    playback.effects_changed(&before, &settings)?;
                     redraw = true;
                     ui.reveal();
                 }
                 Command::Rtx => {
+                    let before = settings.clone();
                     settings.rtx = !settings.rtx;
-                    if settings.framegen && settings.engine == Engine::Xess {
-                        playback.configure_generation(&settings);
-                    }
-                    playback.sync_vfg_size(&settings);
-                    playback.configure_rtx(&settings);
+                    playback.effects_changed(&before, &settings)?;
                     redraw = true;
                     ui.reveal();
                 }
@@ -2028,7 +2101,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     });
                     metrics.reset_rates(Default::default());
                 } else {
-                    playback.effects_changed(&settings, &next);
+                    playback.effects_changed(&settings, &next)?;
                 }
                 if recovering
                     || next.mic_input != settings.mic_input
@@ -2302,7 +2375,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                             let before = settings.clone();
                             settings.subtitle_region = rect;
                             settings.protect_subtitles = true;
-                            playback.effects_changed(&before, &settings);
+                            playback.effects_changed(&before, &settings)?;
                             profiles::update_loaded(&mut settings);
                             if let Err(e) = config::save(config_path, &settings) {
                                 ui.notice(&e.to_string());
@@ -2318,7 +2391,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                                 let before = settings.clone();
                                 settings.map_sample = Some(sample);
                                 settings.protect_map = true;
-                                playback.effects_changed(&before, &settings);
+                                playback.effects_changed(&before, &settings)?;
                                 profiles::update_loaded(&mut settings);
                                 if let Err(e) = config::save(config_path, &settings) {
                                     ui.notice(&format!("Map selected · save failed · {e}"));

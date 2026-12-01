@@ -541,7 +541,6 @@ pub struct Vsr {
     mapped: [NvImage; 2],
     buffers: [NvImage; 2],
     _textures: Option<[ID3D11Texture2D; 2]>,
-    hdr: bool,
 }
 
 // The loader transfers ownership of the unopened D3D bindings to the render thread.
@@ -568,7 +567,6 @@ impl Vsr {
             mapped: Default::default(),
             buffers: Default::default(),
             _textures: None,
-            hdr,
         });
         let _current = vsr.cuda.enter()?;
         let api = &vsr.api;
@@ -644,10 +642,14 @@ impl Vsr {
         Ok(())
     }
 
-    pub fn process(&mut self, anchor: Option<(&mut Vfg, usize, u64)>) -> Result<()> {
+    pub fn process(
+        &mut self,
+        anchor: Option<(&mut Vfg, usize, u64)>,
+        current_capture: bool,
+    ) -> Result<()> {
         let _context = self.cuda.enter()?;
-        if self.hdr {
-            // The packed VSR runtime returns the preceding submission. Prime with this
+        if current_capture {
+            // VSR on the HDR capture path returns the preceding submission. Prime with this
             // capture so the normal output below is aligned with its timestamp.
             self.dispatch(None)?;
         }

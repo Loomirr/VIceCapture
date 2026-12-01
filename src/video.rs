@@ -587,7 +587,21 @@ impl Video {
                 .map_or(&frames.anchors[index], |t| &t.raw[index]);
             self.draw_capture(frames, raw, format, options);
             if let Some(native) = &frames.native {
-                self.draw_capture(frames, &native.originals[index], 6, options);
+                if let Some(c) = &native.converter {
+                    self.scale_texture(
+                        raw,
+                        frames.mode,
+                        &c.input,
+                        (frames.mode.width, frames.mode.height),
+                    );
+                    c.processor
+                        .render()
+                        .context("Converting SDR capture with NVIDIA RTX Video HDR")?;
+                    self.context
+                        .CopyResource(&native.originals[index].raw, &c.output.raw);
+                } else {
+                    self.draw_capture(frames, &native.originals[index], 6, options);
+                }
                 native.reset(index);
                 if native.neural.is_none() && native.upscaled.is_none() {
                     self.sync_hdr_engine(index);
@@ -814,7 +828,12 @@ impl Video {
         width > 0 && height > 0
     }
 
-    pub fn enhancement_texture(&mut self, input: (u32, u32), output: (u32, u32)) -> Result<()> {
+    pub fn enhancement_texture(
+        &mut self,
+        input: (u32, u32),
+        output: (u32, u32),
+        packed_hdr: bool,
+    ) -> Result<()> {
         let mode = self
             .frames
             .as_ref()
@@ -835,8 +854,37 @@ impl Video {
                 anchors: [make()?, make()?],
                 input,
                 output,
-                pack: unsafe { pixel(&self.device, s!("packHdrVsr"))? },
-                unpack: unsafe { pixel(&self.device, s!("unpackHdrVsr"))? },
+                to_input: unsafe {
+                    pixel(
+                        &self.device,
+                        if packed_hdr {
+                            s!("packHdrVsr")
+                        } else {
+                            s!("sdrVsrInput")
+                        },
+                    )?
+                },
+                from_output: unsafe {
+                    pixel(
+                        &self.device,
+                        if packed_hdr {
+                            s!("unpackHdrVsr")
+                        } else {
+                            s!("sdrVsrOutput")
+                        },
+                    )?
+                },
+                sdr: !packed_hdr,
+                post_neural: if native.converter.is_some() && !packed_hdr {
+                    Some(make()?)
+                } else {
+                    None
+                },
+                hdr_detail: if native.converter.is_some() && !packed_hdr {
+                    Some(unsafe { pixel(&self.device, s!("neuralBlendHdr"))? })
+                } else {
+                    None
+                },
             });
         }
         self.enhancement_input = Some(unsafe {
@@ -845,7 +893,7 @@ impl Video {
                 input.0,
                 input.1,
                 COLOR,
-                mode.hdr10 || input != (mode.width, mode.height),
+                self.hdr_anchors() || input != (mode.width, mode.height),
             )?
         });
         let (width, height) = output;
@@ -881,9 +929,26 @@ impl Video {
         // CUDA registers each D3D texture once. Give RTX its own video input GPU resource
         // so NVIDIA frame generation can keep both anchors and its output registered.
         unsafe {
-            if let Some(vsr) = frames.native.as_ref().and_then(|n| n.upscaled.as_ref()) {
+            if let Some(n) = &frames.native
+                && let Some(vsr) = &n.upscaled
+            {
+                if let Image::Anchor(i) = image
+                    && n.keeps_converted_hdr(vsr)
+                {
+                    let sdr = self
+                        .treatment
+                        .as_ref()
+                        .map_or(&frames.anchors[i], |t| &t.raw[i]);
+                    self.scale_texture(sdr, mode, input, vsr.input);
+                    return Ok(());
+                }
+                if vsr.sdr
+                    && let Image::Anchor(i) = image
+                {
+                    self.set_constants(mode, 0, u32::from(n.sdr_before_rtx(i)));
+                }
                 self.draw(
-                    &vsr.pack,
+                    &vsr.to_input,
                     &input.target,
                     std::slice::from_ref(&source.view),
                     full_view(vsr.input.0, vsr.input.1),
@@ -990,6 +1055,11 @@ impl Video {
                 self.nis = None;
             }
             if let (Some(image), Some(frames)) = (image, &self.frames) {
+                let index = match image {
+                    Image::Anchor(i) => i,
+                    Image::Generated => self.last_upload.map_or(0, |(i, _, _)| i),
+                };
+                let sdr_picture = frames.native.as_ref().is_some_and(|n| n.sdr_picture(index));
                 let mut texture_size = frames.mode;
                 let texture = match (picture, image) {
                     (_, Image::Anchor(i)) if let Some(n) = &frames.native => {
@@ -1005,6 +1075,7 @@ impl Video {
                                 &frames.anchors[i].target,
                                 mode,
                                 (frames.mode.width, frames.mode.height),
+                                sdr_picture,
                             );
                             &frames.anchors[i]
                         }
@@ -1017,6 +1088,7 @@ impl Video {
                             &frames.generated.target,
                             frames.mode,
                             (frames.mode.width, frames.mode.height),
+                            sdr_picture,
                         );
                         &frames.generated
                     }
@@ -1169,7 +1241,7 @@ impl Video {
                     self.retain_hud(i, &self.back_buffer, viewport);
                 }
                 if native {
-                    self.stage_native_replay();
+                    self.stage_native_replay(sdr_picture);
                     self.update_native_status(output, requested_scale, scale);
                 }
                 self.queue_replay(

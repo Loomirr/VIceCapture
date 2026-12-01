@@ -140,8 +140,8 @@ macro_rules! number {
     };
 }
 pub const RTX: usize = 1;
-pub const FAMILY: usize = 6;
-pub const TIER: usize = 7;
+pub const FAMILY: usize = 7;
+pub const TIER: usize = 8;
 const MODELS: [[Option<RtxMode>; 4]; 5] = {
     use RtxMode::*;
     [
@@ -316,6 +316,9 @@ pub const PAGES: [&[Field]; 8] = [
             "Enhance video with the selected RTX model.",
             rtx
         ).section("RTX").quick(super::Quick::Rtx),
+        choices!("RTX color mode", "Use HDR when available, or process the picture in SDR.", rtx_color,
+            ["HDR if available" => crate::config::EffectColor::MatchInput, "SDR" => crate::config::EffectColor::Sdr])
+            .section("RTX").quick(super::Quick::Rtx),
         Field {
             label: "RTX model",
             applies: |_| true,
@@ -365,9 +368,12 @@ pub const PAGES: [&[Field]; 8] = [
         action("RTX on", "Capture to presentation · 95th percentile", Input::Reading(2)).advanced().section("RTX"),
         toggle!(
             "DLSS 5 neural rendering",
-            "Experimental SDR effect before frame gen.",
+            "Enhance captured frames before frame generation.",
             neural
         ).section("DLSS 5").quick(super::Quick::Neural),
+        choices!("DLSS 5 color mode", "Use HDR when available, or process the picture in SDR.", neural_color,
+            ["HDR if available" => crate::config::EffectColor::MatchInput, "SDR" => crate::config::EffectColor::Sdr])
+            .section("DLSS 5").quick(super::Quick::Neural),
         choices!("DLSS 5 working size", "Higher resolutions use more GPU time.", neural_height,
             ["Up to 720p" => 720, "Up to 1080p" => 1080]).when(|s| s.neural).advanced().section("DLSS 5"),
         slider!(
