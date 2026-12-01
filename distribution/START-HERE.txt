@@ -14,6 +14,8 @@ First launch
 
 Picture and motion
   Click RTX or DLSS 5 to toggle the effect. Right-click to adjust strength.
+  Click the filter to open Sharpening. S cycles filters during playback.
+  Close saves pending settings. Esc discards pending edits.
   Pink means selected. On HDR input, each button shows its processing mode.
   Right-click RTX or DLSS 5 to choose HDR if available or SDR for that effect.
   Press P to create or load a profile. Your last saved or loaded profile opens

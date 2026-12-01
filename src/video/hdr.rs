@@ -396,7 +396,7 @@ impl Video {
         self.hdr.last_scale = Some((size, selected));
     }
     pub fn output_filter(&self, selected: Scale) -> Scale {
-        if self.native_hdr_active() && matches!(selected, Scale::Nis | Scale::Fsr31) {
+        if self.native_hdr_active() && selected == Scale::Fsr31 {
             Scale::Fsr1
         } else {
             selected

@@ -1733,6 +1733,10 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
             }
         }
         for command in commands {
+            let command = match command {
+                Command::Settings if ui.panel.is_some() => Command::Panel(ui::PanelEvent::CLOSE),
+                other => other,
+            };
             next_overlay = Instant::now();
             let was_tracking = settings.stats && settings.hud_timing;
             let mut apply_settings = None;
@@ -1984,12 +1988,22 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     continue;
                 }
                 Command::Panel(event) => {
+                    let closing = event.closes_panel();
+                    if closing && !ui.panel.as_mut().is_some_and(|p| p.has_pending_edits()) {
+                        if ui.panel.is_some() {
+                            ui.toggle_settings(&settings)?;
+                        }
+                        continue;
+                    }
                     if let Some(next) = ui.panel_event(event, &settings)? {
                         match config::save(config_path, &next) {
                             Ok(()) => {
                                 playback
                                     .cancel_trial(&settings, "Test canceled · settings applied");
                                 apply_settings = Some(next);
+                                if closing {
+                                    ui.toggle_settings(&settings)?;
+                                }
                             }
                             Err(error) => {
                                 if let Some(panel) = &ui.panel {

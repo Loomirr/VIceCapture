@@ -39,11 +39,18 @@ const HEAD: i32 = 106;
 pub enum Event {
     Click(u16),
     Edited,
-    Selection(u16, isize),
+    Selection(HWND, u16, isize),
     Focus(u16),
     Strength(u16),
     Scroll(i32),
     ScrollTo(i32),
+}
+
+impl Event {
+    pub const CLOSE: Self = Self::Click(CLOSE);
+    pub fn closes_panel(self) -> bool {
+        matches!(self, Self::Click(CLOSE))
+    }
 }
 
 pub(super) fn caption(hwnd: HWND) -> String {
@@ -160,10 +167,10 @@ fn fill_device_combo(combo: HWND, choices: Choices, value: &str) -> Vec<String> 
                 None,
                 Some(LPARAM(wide(&name).as_ptr() as isize)),
             );
-            if key == value {
-                SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(keys.len())), None);
-            }
             keys.push(key);
+        }
+        if let Some(index) = keys.iter().position(|key| key == value) {
+            SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(index)), None);
         }
     }
     keys
@@ -361,8 +368,20 @@ impl Panel {
             (720, 630)
         }
     }
-    pub fn select_quick(&mut self, kind: Quick) -> Result<()> {
+    pub fn select_quick(&mut self, kind: Quick, settings: &Settings) -> Result<()> {
         self.capture();
+        // Toolbar actions can change playback while another panel is open.
+        // Refresh untouched fields while carrying pending edits between panels.
+        for (page, fields) in PAGES.iter().enumerate() {
+            for (i, field) in fields.iter().enumerate() {
+                let current = (field.read)(settings);
+                if self.values[page][i] == self.baseline[page][i] {
+                    self.values[page][i].clone_from(&current);
+                }
+                self.baseline[page][i] = current;
+            }
+        }
+        self.applied = settings.clone();
         self.quick = Some(kind);
         self.page = match kind {
             Quick::Volume => 2,
@@ -400,11 +419,21 @@ impl Panel {
                 .as_ref()
                 .zip(catalog)
                 .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+            || self.capture_list_open()
         {
             return;
         }
         self.catalog = catalog.cloned();
         self.refresh_mode_list();
+    }
+
+    fn capture_list_open(&self) -> bool {
+        self.page == CAPTURE
+            && self.rows.iter().zip(PAGES[CAPTURE]).any(|(row, field)| {
+                matches!(field.input, Input::Device(_) | Input::NativeMode)
+                    && unsafe { SendMessageW(row.controls[0], CB_GETDROPPEDSTATE, None, None) }.0
+                        != 0
+            })
     }
 
     fn selected_catalog(&self) -> Option<&ModeCatalog> {
@@ -485,6 +514,7 @@ impl Panel {
 
     pub fn poll_devices(&mut self) {
         if let Some(scan) = &self.scan
+            && !self.capture_list_open()
             && let Ok(devices) = scan.try_recv()
         {
             self.scan = None;
@@ -578,7 +608,7 @@ impl Panel {
             }
             Some(Quick::Rtx | Quick::Neural) => rtx,
             Some(Quick::FrameGen) => fg,
-            Some(_) => "Adjust the controls, then save your changes.",
+            Some(_) => "Close saves your changes. Esc discards them.",
             None => match self.page {
                 0 => fg,
                 1 => rtx,
@@ -825,6 +855,16 @@ impl Panel {
             },
         );
         for (row, field) in self.rows.iter_mut().zip(fields) {
+            if self.page == RTX && matches!(field.input, Input::Selector(_)) {
+                set_text(
+                    row.hint,
+                    if draft.scale == Scale::Fsr31 && draft.hdr != crate::config::Hdr::Off {
+                        "HDR10 output uses FSR 1 for this selection."
+                    } else {
+                        field.hint
+                    },
+                );
+            }
             let included = if let Some(q) = self.quick {
                 field.quick == Some(q)
             } else {
@@ -1157,10 +1197,14 @@ impl Panel {
                     }
                     Some(text)
                 }
-                Input::Device(_) | Input::Selector(_) => {
-                    let idx = unsafe { SendMessageW(h, CB_GETCURSEL, None, None) }.0 as usize;
-                    row.keys.get(idx).cloned()
-                }
+                Input::Device(_) | Input::Selector(_) => unsafe {
+                    if SendMessageW(h, CB_GETDROPPEDSTATE, None, None).0 != 0 {
+                        None
+                    } else {
+                        let idx = SendMessageW(h, CB_GETCURSEL, None, None).0 as usize;
+                        row.keys.get(idx).cloned()
+                    }
+                },
                 _ => None,
             };
             if let Some(value) = value
@@ -1172,10 +1216,15 @@ impl Panel {
         }
         edited
     }
+    pub fn has_pending_edits(&mut self) -> bool {
+        self.capture();
+        self.values != self.baseline || self.profile_names != self.saved_names
+    }
+
     fn dirty(&self) {
         self.note(
             if self.values != self.baseline || self.profile_names != self.saved_names {
-                "Unsaved changes"
+                "Close to save · Esc to discard"
             } else {
                 ""
             },
@@ -1360,7 +1409,7 @@ impl Panel {
                         field.quick,
                         Some(Quick::Rtx | Quick::Neural | Quick::Filter)
                     ) {
-                        self.select_quick(field.quick.unwrap())?;
+                        self.select_quick(field.quick.unwrap(), s)?;
                     } else {
                         self.note("Enable this effect or input to adjust its level.");
                     }
@@ -1372,7 +1421,10 @@ impl Panel {
                     self.dirty();
                 }
             }
-            Event::Selection(id, index)
+            // Commands from an already rebuilt page may have the same field IDs.
+            Event::Selection(source, id, _)
+                if unsafe { GetDlgItem(Some(self.body), i32::from(id)) }.ok() != Some(source) => {}
+            Event::Selection(_, id, index)
                 if self.page == PROFILES && id == FIELD + PROFILE_LIST as u16 * STRIDE =>
             {
                 if index >= 0 && (index as usize) < self.profile_names.len() {
@@ -1383,7 +1435,7 @@ impl Panel {
                     self.dirty();
                 }
             }
-            Event::Selection(id, index) => {
+            Event::Selection(_, id, index) => {
                 let old_device = self.values[CAPTURE][0].clone();
                 self.capture();
                 self.refresh_fixed_controls();
@@ -1443,7 +1495,6 @@ impl Panel {
                 self.scroll = 0;
                 self.refresh_visibility();
             }
-            Event::Click(CLOSE) => shared.commands.borrow_mut().push(Command::Settings),
             Event::Click(CENTER) => {
                 if shared.panel_position.take().is_some() {
                     shared
@@ -1454,13 +1505,20 @@ impl Panel {
             }
             Event::Click(ADVANCED) => shared.commands.borrow_mut().push(Command::EditConfig),
             Event::Click(id)
-                if id == APPLY
+                if matches!(id, APPLY | CLOSE)
                     || self.page == PROFILES
                         && id >= FIELD
                         && ((id - FIELD) / STRIDE == PROFILE_ACTIONS as u16
                             || id == FIELD + NEW_PROFILE as u16 * STRIDE + 1) =>
             {
                 self.capture();
+                if id == CLOSE && !self.values[PROFILES][NEW_PROFILE].trim().is_empty() {
+                    self.quick = None;
+                    self.page = PROFILES;
+                    self.build_page()?;
+                    self.note("Click Create to keep the new profile, or clear its name to close.");
+                    return Ok(None);
+                }
                 let mut next = s.clone();
                 for (p, page) in PAGES.iter().enumerate() {
                     for (i, f) in page.iter().enumerate() {
@@ -1528,7 +1586,7 @@ impl Panel {
                     self.note("Choose at least one second before or after F4");
                     return Ok(None);
                 }
-                if id == APPLY {
+                if matches!(id, APPLY | CLOSE) {
                     crate::profiles::update_loaded(&mut next);
                 }
                 self.next_profile = Some(select);
@@ -1815,10 +1873,21 @@ unsafe extern "system" fn proc<const IS_PANEL: bool>(
                 match code {
                     BN_CLICKED => queue(Event::Click(id)),
                     EN_CHANGE => queue(Event::Edited),
-                    CBN_SELCHANGE => {
+                    // A highlighted item can still be canceled with Escape. Relayout
+                    // only after acceptance, or for keyboard changes on a closed list.
+                    CBN_SELENDOK | CBN_SELCHANGE
+                        if code == CBN_SELENDOK
+                            || SendMessageW(
+                                HWND(lp.0 as *mut _),
+                                CB_GETDROPPEDSTATE,
+                                None,
+                                None,
+                            )
+                            .0 == 0 =>
+                    {
                         let selected =
                             SendMessageW(HWND(lp.0 as *mut _), CB_GETCURSEL, None, None).0;
-                        queue(Event::Selection(id, selected));
+                        queue(Event::Selection(HWND(lp.0 as *mut _), id, selected));
                     }
                     BN_SETFOCUS | EN_SETFOCUS => queue(Event::Focus(id)),
                     _ => {}
@@ -1966,6 +2035,16 @@ mod tests {
                 SendMessageW(bar, WM_LBUTTONUP, None, Some(LPARAM(404 + (29 << 16))));
             }
             assert!(ui.commands().iter().any(|c| matches!(c, Command::Neural)));
+            unsafe {
+                SendMessageW(bar, WM_LBUTTONUP, None, Some(LPARAM(548 + (29 << 16))));
+            }
+            let commands = ui.commands();
+            assert!(
+                commands
+                    .iter()
+                    .any(|c| matches!(c, Command::Adjust(Quick::Filter)))
+            );
+            assert!(!commands.iter().any(|c| matches!(c, Command::Scale)));
         }
         for (quick, label) in [
             (Quick::Rtx, "RTX color mode"),
@@ -2028,6 +2107,200 @@ mod tests {
     }
 
     #[test]
+    fn native_menu_selections_survive_save_close_and_startup() -> Result<()> {
+        use clap::Parser;
+        let mut s = Settings {
+            framegen: true,
+            stats: true,
+            ..Settings::default()
+        };
+        s.profiles
+            .push(crate::profiles::Profile::capture("Menu test".into(), &s));
+        s.preferred_profile = Some(s.profiles.len() - 1);
+        let path =
+            std::env::temp_dir().join(format!("vice-menu-roundtrip-{}.json", std::process::id()));
+        let args =
+            crate::config::Args::try_parse_from(["vice", "--config", path.to_str().unwrap()])?;
+        let mut ui = Ui::create(&s, None)?;
+        for (page, label, quick, choice, button) in [
+            (RTX, "Upscaling filter", Some(Quick::Filter), 4, CLOSE),
+            (0, "Frame generation model", Some(Quick::FrameGen), 2, APPLY),
+            (RTX, "Color look", None, 1, CLOSE),
+            (
+                super::super::fields::HUD_PAGE,
+                "HUD position",
+                None,
+                3,
+                CLOSE,
+            ),
+        ] {
+            ui.toggle_settings(&s)?;
+            let p = ui.panel.as_mut().unwrap();
+            let index = PAGES[page].iter().position(|f| f.label == label).unwrap();
+            let open = |p: &mut Panel, settings: &Settings, shared: &Shared| -> Result<()> {
+                if let Some(q) = quick {
+                    p.select_quick(q, settings)?;
+                } else {
+                    p.event(Event::Click(TAB + page as u16), settings, shared)?;
+                    if label == "Color look" {
+                        p.event(Event::Click(SECTION + 3), settings, shared)?;
+                    }
+                }
+                assert!(p.rows[index].visible);
+                Ok(())
+            };
+            open(p, &s, &ui.shared)?;
+            let combo = p.rows[index].controls[0];
+            // Let the native dropdown raise its own change notifications.
+            unsafe {
+                SendMessageW(combo, WM_KEYDOWN, Some(WPARAM(0x24)), None);
+                for _ in 0..choice {
+                    SendMessageW(combo, WM_KEYDOWN, Some(WPARAM(0x28)), None);
+                }
+            }
+            for command in ui.commands() {
+                if let Command::Panel(event) = command {
+                    ui.panel_event(event, &s)?;
+                }
+            }
+            let p = ui.panel.as_mut().unwrap();
+            assert_eq!(
+                p.values[page][index],
+                choice.to_string(),
+                "{label} notification"
+            );
+            assert!(p.has_pending_edits());
+            if quick == Some(Quick::Filter) {
+                let row = p
+                    .rows
+                    .iter()
+                    .zip(PAGES[page])
+                    .find(|(r, f)| r.visible && f.label == "Filter sharpness")
+                    .unwrap()
+                    .0;
+                set_text(row.controls[1], "61");
+            }
+            let saved = p
+                .event(Event::Click(button), &s, &ui.shared)?
+                .expect("valid menu change");
+            crate::config::save(&path, &saved)?;
+            ui.panel.take();
+            s = args.settings()?.1;
+            assert_eq!(
+                (PAGES[page][index].read)(&s),
+                choice.to_string(),
+                "{label} startup"
+            );
+            assert_eq!(s.nis_sharpness, 61);
+            let mut reopened = Panel::new(ui.window, &ui.shared, &s)?;
+            open(&mut reopened, &s, &ui.shared)?;
+            assert_eq!(
+                unsafe { SendMessageW(reopened.rows[index].controls[0], CB_GETCURSEL, None, None) }
+                    .0,
+                choice,
+                "{label} reopened"
+            );
+        }
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn capture_mode_audio_and_pending_quick_edits_survive_panel_switches() -> Result<()> {
+        let mut s = Settings {
+            device: "Test card".into(),
+            audio_input: "Test HDMI".into(),
+            profile_scope: crate::profiles::Scope::Full,
+            ..Settings::default()
+        };
+        s.profiles
+            .push(crate::profiles::Profile::capture("Full setup".into(), &s));
+        let slot = s.profiles.len() - 1;
+        s.preferred_profile = Some(slot);
+        let ui = Ui::create(&s, None)?;
+        let mut p = Panel::new(ui.window, &ui.shared, &s)?;
+        p.event(Event::Click(TAB + CAPTURE as u16), &s, &ui.shared)?;
+        let mut mode = crate::capture::Mode::pattern(&s);
+        mode.format = crate::capture::Format::Nv12;
+        mode.width = 2560;
+        mode.height = 1440;
+        let catalog = Arc::new(ModeCatalog {
+            device_id: s.device.clone(),
+            request: s.device.clone(),
+            modes: vec![mode],
+        });
+        p.set_catalog(Some(&catalog));
+        let native = p.rows[CAP_MODE].controls[0];
+        unsafe {
+            SendMessageW(native, CB_SETCURSEL, Some(WPARAM(1)), None);
+        }
+        let mode_change = Event::Selection(native, FIELD + CAP_MODE as u16 * STRIDE, 1);
+        p.event(mode_change, &s, &ui.shared)?;
+        p.event(Event::Click(SECTION + 1), &s, &ui.shared)?;
+        let audio = PAGES[CAPTURE]
+            .iter()
+            .position(|f| f.label == "Audio input")
+            .unwrap();
+        let device = p.rows[audio].controls[0];
+        let off = p.rows[audio].keys.iter().position(|k| k == "off").unwrap();
+        unsafe {
+            SendMessageW(device, CB_SETCURSEL, Some(WPARAM(off)), None);
+        }
+        p.event(
+            Event::Selection(device, FIELD + audio as u16 * STRIDE, off as isize),
+            &s,
+            &ui.shared,
+        )?;
+        p.select_quick(Quick::Volume, &s)?;
+        let volume = p
+            .rows
+            .iter()
+            .zip(PAGES[p.page])
+            .find(|(row, f)| row.visible && f.label == "HDMI volume")
+            .unwrap()
+            .0
+            .controls[1];
+        set_text(volume, "37");
+        // An independent toolbar action while the panel is open should be reflected
+        // on the next right click, without losing the pending capture and sound edits.
+        s.scale = Scale::Nis;
+        p.select_quick(Quick::Filter, &s)?;
+        p.event(mode_change, &s, &ui.shared)?;
+        let filter = PAGES[RTX]
+            .iter()
+            .position(|f| f.label == "Upscaling filter")
+            .unwrap();
+        assert_eq!(
+            unsafe { SendMessageW(p.rows[filter].controls[0], CB_GETCURSEL, None, None) }.0,
+            4
+        );
+        let mut saved = p.event(Event::CLOSE, &s, &ui.shared)?.unwrap();
+        assert!(crate::profiles::recall(&mut saved, slot));
+        assert_eq!(
+            (saved.width, saved.height, saved.volume, saved.scale),
+            (2560, 1440, 37, Scale::Nis)
+        );
+        assert_eq!(saved.audio_input, "off");
+        assert_eq!(saved.pixel_format.as_deref(), Some("NV12"));
+        let mut reopened = Panel::new(ui.window, &ui.shared, &saved)?;
+        reopened.event(Event::Click(TAB + CAPTURE as u16), &saved, &ui.shared)?;
+        reopened.set_catalog(Some(&catalog));
+        assert_eq!(
+            unsafe {
+                SendMessageW(
+                    reopened.rows[CAP_MODE].controls[0],
+                    CB_GETCURSEL,
+                    None,
+                    None,
+                )
+            }
+            .0,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
     fn filter_choices_keep_each_draft_and_only_show_relevant_controls() -> Result<()> {
         let mut s = Settings {
             scale: crate::config::Scale::Fsr1,
@@ -2059,7 +2332,11 @@ mod tests {
                 );
             }
             p.event(
-                Event::Selection(FIELD + selector as u16 * STRIDE, choice as isize),
+                Event::Selection(
+                    p.rows[selector].controls[0],
+                    FIELD + selector as u16 * STRIDE,
+                    choice as isize,
+                ),
                 &s,
                 shared,
             )?;

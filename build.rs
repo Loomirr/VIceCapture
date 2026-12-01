@@ -15,44 +15,46 @@ fn compile_nis() -> io::Result<()> {
     // SDK FP32 group sizes for NVIDIA and other D3D11 adapters.
     for threads in [128, 256] {
         for (name, scaler) in [("scale", 1), ("sharpen", 0)] {
-            let shader = format!(
-                "#define NIS_SCALER {scaler}\n#define NIS_THREAD_GROUP_SIZE {threads}\n{source}"
-            );
-            let mut code = None;
-            let mut errors = None;
-            unsafe {
-                if let Err(e) = D3DCompile(
-                    shader.as_ptr().cast(),
-                    shader.len(),
-                    s!("NIS_Main.hlsl"),
-                    None,
-                    None,
-                    s!("main"),
-                    s!("cs_5_0"),
-                    D3DCOMPILE_OPTIMIZATION_LEVEL3,
-                    0,
-                    &mut code,
-                    Some(&mut errors),
-                ) {
-                    let message = errors
-                        .map(|blob| {
-                            String::from_utf8_lossy(std::slice::from_raw_parts(
-                                blob.GetBufferPointer().cast(),
-                                blob.GetBufferSize(),
-                            ))
-                            .into_owned()
-                        })
-                        .unwrap_or_else(|| e.to_string());
-                    return Err(io::Error::other(message));
+            for (space, hdr) in [("sdr", 0), ("pq", 2)] {
+                let shader = format!(
+                    "#define NIS_SCALER {scaler}\n#define NIS_THREAD_GROUP_SIZE {threads}\n#define NIS_HDR_MODE {hdr}\n{source}"
+                );
+                let mut code = None;
+                let mut errors = None;
+                unsafe {
+                    if let Err(e) = D3DCompile(
+                        shader.as_ptr().cast(),
+                        shader.len(),
+                        s!("NIS_Main.hlsl"),
+                        None,
+                        None,
+                        s!("main"),
+                        s!("cs_5_0"),
+                        D3DCOMPILE_OPTIMIZATION_LEVEL3,
+                        0,
+                        &mut code,
+                        Some(&mut errors),
+                    ) {
+                        let message = errors
+                            .map(|blob| {
+                                String::from_utf8_lossy(std::slice::from_raw_parts(
+                                    blob.GetBufferPointer().cast(),
+                                    blob.GetBufferSize(),
+                                ))
+                                .into_owned()
+                            })
+                            .unwrap_or_else(|| e.to_string());
+                        return Err(io::Error::other(message));
+                    }
+                    let blob = code.unwrap();
+                    fs::write(
+                        out.join(format!("nis_{name}_{threads}_{space}.cso")),
+                        std::slice::from_raw_parts(
+                            blob.GetBufferPointer().cast::<u8>(),
+                            blob.GetBufferSize(),
+                        ),
+                    )?;
                 }
-                let blob = code.unwrap();
-                fs::write(
-                    out.join(format!("nis_{name}_{threads}.cso")),
-                    std::slice::from_raw_parts(
-                        blob.GetBufferPointer().cast::<u8>(),
-                        blob.GetBufferSize(),
-                    ),
-                )?;
             }
         }
     }

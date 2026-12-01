@@ -1051,6 +1051,113 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires HDR output on the selected adapter"]
+    fn nis_sharpens_ten_bit_hdr_at_native_smaller_and_larger_sizes() -> Result<()> {
+        use crate::capture::Pattern;
+        use crate::config::Hdr;
+        hidden_video(|video| {
+            let (w, h) = (640, 360);
+            let s = Settings {
+                width: w,
+                height: h,
+                hdr: Hdr::Native,
+                framegen: false,
+                ..Default::default()
+            };
+            let mode = Pattern::Hdr(1).mode(&s);
+            let mut p = Playback::new(video);
+            p.set_mode(mode, &s)?;
+            // Soft detail exercises sharpening. Bright, flat ten-bit steps expose
+            // quantization if either the downsample or compute target drops to eight bits.
+            let mut data = Vec::with_capacity((w * h * 3) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let code = if y < h / 2 {
+                        600 + ((x / 20) % 24) as u16 * 7
+                    } else {
+                        let phase = (x as f32 + y as f32 * 0.25) * std::f32::consts::TAU / 9.0;
+                        (358.0 + 110.0 * phase.sin()).round() as u16
+                    };
+                    data.extend_from_slice(&(code << 6).to_le_bytes());
+                }
+            }
+            for _ in 0..w * h / 2 {
+                data.extend_from_slice(&(512u16 << 6).to_le_bytes());
+            }
+            p.video.upload(&Frame::from_pattern(mode, data, 0), 0)?;
+            for (width, height) in [(640, 360), (960, 540), (480, 270)] {
+                unsafe {
+                    SetWindowPos(
+                        p.video.window,
+                        None,
+                        0,
+                        0,
+                        width,
+                        height,
+                        SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+                    )?;
+                }
+                let mut pixels = |scale, strength| -> Result<Vec<u16>> {
+                    p.video.render(
+                        Some(Image::Anchor(0)),
+                        Picture::Capture,
+                        scale,
+                        strength,
+                        None,
+                    )?;
+                    let back = unsafe { p.video.swap_chain.GetBuffer::<ID3D11Texture2D>(0)? };
+                    Ok(readback(&p.video, &back)?
+                        .chunks_exact(4)
+                        .map(|p| (u32::from_le_bytes(p.try_into().unwrap()) & 1023) as u16)
+                        .collect())
+                };
+                let linear = pixels(Scale::Linear, 0)?;
+                let low = pixels(Scale::Nis, 0)?;
+                let high = pixels(Scale::Nis, 100)?;
+                assert!(p.video.native_hdr_active());
+                assert_eq!(p.video.output_filter(Scale::Nis), Scale::Nis);
+                assert!(p.video.hdr_status().unwrap().contains("NIS"));
+                assert!(
+                    low.iter()
+                        .zip(&high)
+                        .filter(|(a, b)| a.abs_diff(**b) >= 2)
+                        .count()
+                        > 100
+                );
+                // Uniform HDR patches retain their ten-bit code values through every pass.
+                let stride = width as usize;
+                let mut checked = 0;
+                for y in (10..height as usize - 10).step_by(11) {
+                    for x in (10..stride - 10).step_by(11) {
+                        let i = y * stride + x;
+                        let code = linear[i];
+                        if code > 515
+                            && (code % 4 == 1 || code % 4 == 2)
+                            && (y - 5..=y + 5).all(|row| {
+                                linear[row * stride + x - 5..=row * stride + x + 5]
+                                    .iter()
+                                    .all(|v| *v == code)
+                            })
+                        {
+                            assert!(
+                                high[i].abs_diff(code) <= 1,
+                                "PQ patch {code} became {}",
+                                high[i]
+                            );
+                            checked += 1;
+                        }
+                    }
+                }
+                assert!(
+                    checked > 5,
+                    "missing bright ten-bit reference patches at {width}×{height}"
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     #[ignore = "requires the NVIDIA TrueHDR driver, VSR and neural runtime"]
     fn converted_sdr_capture_runs_sdr_vsr_then_hdr_neural() -> Result<()> {
         hidden_video(|video| {

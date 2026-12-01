@@ -594,6 +594,8 @@ impl Ui {
                             .borrow_mut()
                             .push(if message.wParam.0 == 0x7a {
                                 Command::Fullscreen
+                            } else if message.wParam.0 == 0x1b {
+                                Command::Escape
                             } else {
                                 Command::Settings
                             });
@@ -1003,7 +1005,7 @@ impl Ui {
         if self.panel.is_none() {
             self.panel = Some(panel::Panel::new(self.window, &self.shared, settings)?);
         }
-        self.panel.as_mut().unwrap().select_quick(kind)?;
+        self.panel.as_mut().unwrap().select_quick(kind, settings)?;
         self.update_popups(settings, false)?;
         self.reveal();
         Ok(())
@@ -1520,7 +1522,7 @@ unsafe extern "system" fn toolbar_proc(
                             308..=363 => Some(Command::Rtx),
                             368..=439 => Some(Command::Neural),
                             444..=512 => Some(Command::FrameGen),
-                            516..=591 => Some(Command::Scale),
+                            516..=591 => Some(Command::Adjust(Quick::Filter)),
                             595..=642 => Some(Command::Fullscreen),
                             646..=718 => Some(Command::Settings),
                             722..=794 => Some(Command::Profiles),

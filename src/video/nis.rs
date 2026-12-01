@@ -6,7 +6,7 @@ mod coefficients {
 
 type Size = (u32, u32);
 
-// SDR configuration and constant-buffer layout from NVIDIA's NIS_Config.h (SDK 1.0.3).
+// SDR and HDR10 configuration and constant-buffer layout from NVIDIA's NIS_Config.h (SDK 1.0.3).
 #[repr(C)]
 struct Config {
     parameters: [f32; 18],
@@ -16,29 +16,45 @@ struct Config {
 }
 
 impl Config {
-    fn new(input: Size, output: Size, percent: u32) -> Self {
+    fn new(input: Size, output: Size, percent: u32, pq: bool) -> Self {
         let slider = percent.min(100) as f32 / 100.0 - 0.5;
         let (max_scale, min_scale) = if slider >= 0.0 {
             (1.25, 1.25)
         } else {
             (1.75, 1.0)
         };
-        let strength_min = (0.4 + slider * min_scale * 1.2).max(0.0);
-        let strength_max = 1.6 + slider * max_scale * 1.8;
-        let limit_min = (0.14 + slider * min_scale * 0.32).max(0.1);
-        let limit_max = 0.5 + slider * min_scale * 0.6;
+        let (threshold, contrast_min, contrast_max, start_y, end_y) = if pq {
+            (32.0, 1.5, 5.0, 0.35, 0.55)
+        } else {
+            (64.0, 2.0, 10.0, 0.45, 0.9)
+        };
+        let (strength_min, strength_max, limit_min, limit_max) = if pq {
+            (
+                (0.4 + slider * min_scale * 1.1).max(0.0),
+                2.2 + slider * max_scale * 1.8,
+                (0.10 + slider * min_scale * 0.28).max(0.06),
+                0.6 + slider * min_scale * 0.6,
+            )
+        } else {
+            (
+                (0.4 + slider * min_scale * 1.2).max(0.0),
+                1.6 + slider * max_scale * 1.8,
+                (0.14 + slider * min_scale * 0.32).max(0.1),
+                0.5 + slider * min_scale * 0.6,
+            )
+        };
         let (iw, ih) = (input.0 as f32, input.1 as f32);
         let (ow, oh) = (output.0 as f32, output.1 as f32);
         Self {
             parameters: [
                 2.0 * 1127.0 / 1024.0,
-                64.0 / 1024.0,
-                2.0,
-                1.0 / 8.0,
+                threshold / 1024.0,
+                contrast_min,
+                1.0 / (contrast_max - contrast_min),
                 1.0,
                 1.0 / 255.0,
-                0.45,
-                1.0 / (0.9 - 0.45),
+                start_y,
+                1.0 / (end_y - start_y),
                 strength_min,
                 strength_max - strength_min,
                 limit_min,
@@ -64,6 +80,7 @@ struct Output {
 }
 
 pub(super) struct Nis {
+    pq: bool,
     scale: ID3D11ComputeShader,
     sharpen: ID3D11ComputeShader,
     tables: [Option<ID3D11ShaderResourceView>; 2],
@@ -74,7 +91,7 @@ pub(super) struct Nis {
 }
 
 impl Nis {
-    fn new(video: &Video) -> Result<Self> {
+    fn new(video: &Video, pq: bool) -> Result<Self> {
         let device = &video.device;
         let nvidia = video.vendor == 0x10de;
         let shader = |bytes: &[u8]| -> Result<ID3D11ComputeShader> {
@@ -131,17 +148,20 @@ impl Nis {
                 Some(&mut constants),
             )?;
         }
+        macro_rules! program {
+            ($kind:literal) => {
+                match (nvidia, pq) {
+                    (true, false) => &include_bytes!(concat!(env!("OUT_DIR"), "/nis_", $kind, "_128_sdr.cso"))[..],
+                    (false, false) => &include_bytes!(concat!(env!("OUT_DIR"), "/nis_", $kind, "_256_sdr.cso"))[..],
+                    (true, true) => &include_bytes!(concat!(env!("OUT_DIR"), "/nis_", $kind, "_128_pq.cso"))[..],
+                    (false, true) => &include_bytes!(concat!(env!("OUT_DIR"), "/nis_", $kind, "_256_pq.cso"))[..],
+                }
+            }
+        }
         Ok(Self {
-            scale: shader(if nvidia {
-                include_bytes!(concat!(env!("OUT_DIR"), "/nis_scale_128.cso"))
-            } else {
-                include_bytes!(concat!(env!("OUT_DIR"), "/nis_scale_256.cso"))
-            })?,
-            sharpen: shader(if nvidia {
-                include_bytes!(concat!(env!("OUT_DIR"), "/nis_sharpen_128.cso"))
-            } else {
-                include_bytes!(concat!(env!("OUT_DIR"), "/nis_sharpen_256.cso"))
-            })?,
+            pq,
+            scale: shader(program!("scale"))?,
+            sharpen: shader(program!("sharpen"))?,
             tables: [table(&coefficients::SCALE)?, table(&coefficients::USM)?],
             constants: constants.context("Creating NIS constant buffer")?,
             configured: None,
@@ -173,8 +193,14 @@ impl Video {
         if !scaling && sharpness == 0 {
             return Ok(source.view.clone());
         }
-        if self.nis.is_none() {
-            self.nis = Some(Nis::new(self)?);
+        let pq = self.native_hdr_active();
+        let format = if pq {
+            DXGI_FORMAT_R16G16B16A16_FLOAT
+        } else {
+            COLOR
+        };
+        if self.nis.as_ref().is_none_or(|n| n.pq != pq) {
+            self.nis = Some(Nis::new(self, pq)?);
         }
         let mut view = source.view.clone();
         if input != (mode.width, mode.height) {
@@ -185,7 +211,7 @@ impl Video {
                 .is_none_or(|(size, _)| *size != input)
             {
                 nis.downsample = Some((input, unsafe {
-                    Texture::create(&self.device, input.0, input.1, COLOR, true)?
+                    Texture::create(&self.device, input.0, input.1, format, true)?
                 }));
             }
             let staging = &self.nis.as_ref().unwrap().downsample.as_ref().unwrap().1;
@@ -199,7 +225,7 @@ impl Video {
                     &self.device,
                     output.0,
                     output.1,
-                    COLOR,
+                    format,
                     D3D11_BIND_UNORDERED_ACCESS,
                 )?;
                 let mut uav = None;
@@ -214,7 +240,7 @@ impl Video {
             let target = nis.output.as_ref().unwrap();
             let ctx = &self.context;
             if nis.configured != Some((input, output, sharpness)) {
-                let config = Config::new(input, output, sharpness);
+                let config = Config::new(input, output, sharpness, pq);
                 ctx.UpdateSubresource(&nis.constants, 0, None, (&raw const config).cast(), 0, 0);
                 nis.configured = Some((input, output, sharpness));
             }
