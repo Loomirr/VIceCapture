@@ -65,7 +65,7 @@ pub(super) fn set_text(hwnd: HWND, text: &str) {
         let _ = SetWindowTextW(hwnd, PCWSTR(wide(text).as_ptr()));
     }
 }
-fn style(hwnd: HWND, kind: isize) {
+pub(super) fn style(hwnd: HWND, kind: isize) {
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, kind);
         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -103,14 +103,14 @@ fn button(parent: HWND, name: &str, id: u16) -> Result<HWND> {
         WS_TABSTOP.0 | BS_OWNERDRAW as u32 | BS_NOTIFY as u32,
     )
 }
-struct Fonts {
+pub(super) struct Fonts {
     heading: HFONT,
-    body: HFONT,
-    strong: HFONT,
+    pub(super) body: HFONT,
+    pub(super) strong: HFONT,
     small: HFONT,
 }
 impl Fonts {
-    fn new(dpi: i32) -> Self {
+    pub(super) fn new(dpi: i32) -> Self {
         let create = |size: i32, weight| unsafe {
             CreateFontW(
                 -(size * dpi + 48) / 96,
@@ -146,7 +146,7 @@ impl Drop for Fonts {
         }
     }
 }
-fn font(hwnd: HWND, value: HFONT) {
+pub(super) fn font(hwnd: HWND, value: HFONT) {
     unsafe {
         SendMessageW(
             hwnd,
@@ -1939,7 +1939,7 @@ unsafe extern "system" fn proc<const IS_PANEL: bool>(
         DefWindowProcW(hwnd, msg, wp, lp)
     }
 }
-unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
+pub(super) unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
     unsafe {
         let dc = item.hDC;
         let k = GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA);

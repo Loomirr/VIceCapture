@@ -2,6 +2,7 @@ use crate::capture::{Format, Frame, Mode, Plane};
 #[path = "replay_mp4.rs"]
 mod mp4;
 use anyhow::{Context, Result, ensure};
+pub(crate) use mp4::IntraDecoder;
 use std::{
     collections::VecDeque,
     fs::{self, File},

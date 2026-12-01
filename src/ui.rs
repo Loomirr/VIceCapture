@@ -543,7 +543,7 @@ impl Ui {
                 {
                     finish_volume(&self.shared, true);
                 }
-                if message.message == WM_KEYDOWN && matches!(message.wParam.0, 0x1b | 0x78) {
+                if message.message == WM_KEYDOWN && matches!(message.wParam.0, 0x09 | 0x1b | 0x78) {
                     let root = GetAncestor(message.hwnd, GA_ROOT);
                     let mut name = [0u16; 64];
                     let len = GetClassNameW(root, &mut name);
@@ -552,8 +552,15 @@ impl Ui {
                         .copied()
                         .eq("VIceCapture.Rewind".encode_utf16())
                     {
-                        let _ = PostMessageW(Some(root), WM_CLOSE, WPARAM(0), LPARAM(0));
-                        continue;
+                        if message.wParam.0 == 0x09 {
+                            if IsDialogMessageW(root, &message).as_bool() {
+                                continue;
+                            }
+                        } else if SendMessageW(message.hwnd, CB_GETDROPPEDSTATE, None, None).0 <= 0
+                        {
+                            let _ = PostMessageW(Some(root), WM_CLOSE, WPARAM(0), LPARAM(0));
+                            continue;
+                        }
                     }
                 }
                 if Some(message.hwnd) == self.shared.volume_edit.get()

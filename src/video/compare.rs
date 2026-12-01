@@ -590,6 +590,7 @@ mod tests {
             let data = std::fs::read(&bmp)?;
             assert_eq!(u32::from_le_bytes(data[18..22].try_into()?), w);
             assert_eq!(u32::from_le_bytes(data[22..26].try_into()?), h);
+            crate::ui::rewind::verify_nvenc_preview(v.window, clip, &data)?;
             let pixel = |x: u32, y: u32| data[(54 + ((h - 1 - y) * w + x) * 4) as usize];
             assert!(
                 pixel(40, 40).abs_diff(41) < 7,

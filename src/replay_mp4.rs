@@ -315,9 +315,9 @@ pub(super) fn decode(shot: &Shot, packet: &super::AccessUnit) -> Result<Shot> {
     let _mf = crate::capture::Foundation::start()?;
     IntraDecoder::new(packet.width, packet.height)?.read(shot, packet)
 }
-struct IntraDecoder(IMFTransform);
+pub(crate) struct IntraDecoder(IMFTransform);
 impl IntraDecoder {
-    fn new(w: u32, h: u32) -> Result<Self> {
+    pub(crate) fn new(w: u32, h: u32) -> Result<Self> {
         use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
         unsafe {
             let decoder: IMFTransform =
@@ -341,7 +341,7 @@ impl IntraDecoder {
             anyhow::bail!("Windows H.264 decoder has no NV12 output")
         }
     }
-    fn read(&self, shot: &Shot, packet: &super::AccessUnit) -> Result<Shot> {
+    pub(crate) fn read(&self, shot: &Shot, packet: &super::AccessUnit) -> Result<Shot> {
         use std::mem::ManuallyDrop;
         let (w, h) = (packet.width, packet.height);
         let decoder = &self.0;

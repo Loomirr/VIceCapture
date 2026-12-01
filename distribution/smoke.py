@@ -169,7 +169,12 @@ def test_replay_exports(base, env, root, nvenc=False, fruc=None, rate=60):
                 if pid.value == proc.pid:
                     return hwnd
         try:
-            main = wait_for(lambda: window("ViceCapture.Main"))
+            def main_window():
+                if proc.poll() is not None:
+                    output, _ = proc.communicate()
+                    raise RuntimeError(f"Replay test exited during startup ({proc.returncode}): {output}")
+                return window("ViceCapture.Main")
+            main = wait_for(main_window, timeout=12)
             sleep(1.8)
             user.PostMessageW(main, 0x100, 0x74, 0)  # F5, original screenshot
             screenshots = lambda: [p for p in folder.glob("*.bmp") if ".partial." not in p.name]
@@ -193,14 +198,14 @@ def test_replay_exports(base, env, root, nvenc=False, fruc=None, rate=60):
             user.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
             user.GetDpiForWindow.argtypes = [wintypes.HWND]
             rect = wintypes.RECT()
-            assert user.GetClientRect(rewind, ctypes.byref(rect))
-            dpi = max(96, user.GetDpiForWindow(rewind))
-            margin = 22 * dpi // 96
+            assert user.GetClientRect(slider, ctypes.byref(rect))
+            dpi = max(96, user.GetDpiForWindow(slider))
+            margin = 8 * dpi // 96
             span = rect.right - 2 * margin
-            y = rect.bottom - 101 * dpi // 96
+            y = rect.bottom // 2
             def drag(start, end):
                 for msg, frac in [(0x201, start), (0x200, end), (0x202, end)]:
-                    user.SendMessageW(rewind, msg, 0, y << 16 | (margin + round(span * frac)))
+                    user.SendMessageW(slider, msg, 0, y << 16 | (margin + round(span * frac)))
             drag(0, .25)
             drag(1, .5)
             user.PostMessageW(rewind, 0x111, 104, 0)  # Play selection
