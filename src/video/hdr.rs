@@ -665,7 +665,7 @@ impl Video {
                     "RTX Video HDR · before picture effects".into()
                 }
                 Hdr::Native => "Native HDR10".into(),
-                Hdr::Rtx => "RTX Video HDR · SDR clips".into(),
+                Hdr::Rtx => "RTX Video HDR".into(),
                 Hdr::Off if self.hdr.request == Hdr::Off => return Ok(()),
                 Hdr::Off if !display.is_some_and(|(_, enabled)| enabled) => {
                     "HDR preview needs Windows HDR enabled on this display".into()
@@ -734,7 +734,7 @@ impl Video {
                 .context("Starting NVIDIA TrueHDR display conversion")?,
             );
         }
-        if self.hdr.active == Hdr::Native {
+        {
             let back: ID3D11Texture2D = unsafe { chain.GetBuffer(0)? };
             unsafe {
                 self.device

@@ -178,6 +178,67 @@ impl TargetPacing {
     }
 }
 
+/// Require a continuous run of comfortably on-time generated pairs before
+/// trying a more expensive model. A failed promotion extends the quiet period.
+#[derive(Default)]
+pub struct QualityRecovery {
+    healthy_since: Option<Instant>,
+    last_pair: Option<Instant>,
+    next_probe: Option<Instant>,
+    promoted_at: Option<Instant>,
+    failures: u32,
+}
+
+impl QualityRecovery {
+    pub fn interrupt(&mut self) {
+        self.healthy_since = None;
+        self.last_pair = None;
+    }
+
+    pub fn observe(&mut self, now: Instant, comfortable: bool) -> bool {
+        if !comfortable
+            || self
+                .last_pair
+                .is_none_or(|last| now.duration_since(last) > Duration::from_millis(220))
+        {
+            self.healthy_since = None;
+        }
+        self.last_pair = Some(now);
+        if !comfortable || self.next_probe.is_some_and(|when| now < when) {
+            return false;
+        }
+        let since = self.healthy_since.get_or_insert(now);
+        now.duration_since(*since) >= Duration::from_secs(18)
+    }
+
+    pub fn promoted(&mut self, now: Instant) {
+        self.promoted_at = Some(now);
+        self.next_probe = Some(now + Duration::from_secs(20));
+        self.healthy_since = None;
+    }
+
+    pub fn failed(&mut self, now: Instant) {
+        self.failures = (self.failures + 1).min(4);
+        self.next_probe = Some(now + Duration::from_secs(20 << self.failures));
+        self.healthy_since = None;
+        self.promoted_at = None;
+    }
+
+    pub fn demoted(&mut self, now: Instant) {
+        if self
+            .promoted_at
+            .take()
+            .is_some_and(|at| now.duration_since(at) <= Duration::from_secs(90))
+        {
+            self.failed(now);
+        } else {
+            self.failures = 0;
+            self.next_probe = Some(now + Duration::from_secs(10));
+            self.healthy_since = None;
+        }
+    }
+}
+
 /// Track missed interpolation deadlines per source pair. A one-off stall should not reload a model.
 #[derive(Default)]
 pub struct InferenceBudget {
@@ -274,6 +335,33 @@ mod tests {
     use OutputRate::{Fixed, Target};
     fn hz(rate: f64) -> Duration {
         Duration::from_secs_f64(1.0 / rate)
+    }
+
+    #[test]
+    fn quality_probe_requires_continuous_headroom_and_backs_off_after_a_failed_upgrade() {
+        let start = Instant::now();
+        let mut recovery = QualityRecovery::default();
+        let tick = Duration::from_millis(33);
+        for i in 0..540 {
+            assert!(!recovery.observe(start + tick * i, true));
+        }
+        assert!(!recovery.observe(start + tick * 540, false));
+        let resumed = start + tick * 541;
+        for i in 0..546 {
+            assert!(!recovery.observe(resumed + tick * i, true));
+        }
+        let ready = resumed + tick * 546;
+        assert!(recovery.observe(ready, true));
+        recovery.promoted(ready);
+        recovery.demoted(ready + Duration::from_secs(1));
+        for i in 1..1700 {
+            assert!(!recovery.observe(ready + tick * i, true));
+        }
+        for i in 1700..1850 {
+            recovery.observe(ready + tick * i, true);
+        }
+        assert!(recovery.observe(ready + tick * 1850, true));
+        assert!(!recovery.observe(ready + Duration::from_secs(200), true));
     }
 
     #[test]

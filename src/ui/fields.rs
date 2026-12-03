@@ -278,8 +278,12 @@ pub const PAGES: [&[Field]; 8] = [
             "Reset interpolation across abrupt cuts.",
             fg_scene_detection
         ).when(|s| s.framegen).advanced(),
+        slider!(
+            "Ghost reduction", "Reduce doubled edges on generated frames. Zero disables it.",
+            fg_deghost_strength, 0, 100
+        ).when(|s| s.framegen && s.engine != Engine::Xess).quick(super::Quick::FrameGen),
         choices!(
-            "Prioritize", "Frame rate can lower VFG quality and HDR midpoint resolution.", vfg_rate_priority,
+            "Prioritize", "Frame rate adapts VFG quality and can reduce HDR midpoint size.", vfg_rate_priority,
             ["Frame rate" => true, "Keep quality" => false]
         ).when(|s| s.framegen && matches!(s.engine, Engine::Auto | Engine::Nvidia)).advanced(),
     ],
@@ -554,6 +558,11 @@ pub const PAGES: [&[Field]; 8] = [
             |v| (5..=120).contains(&v),
             "Enter 5 to 120 seconds"
         ).when(|s| s.replay_seconds > 0 && s.replay_nvenc).section("Clips"),
+        toggle!(
+            "Memory saver",
+            "Use a smaller H.264 replay buffer. Precise trims can take longer to save.",
+            replay_memory_saver
+        ).when(|s| s.replay_seconds > 0 && s.replay_nvenc).section("Clips"),
         number!(
             "Before F4",
             "Seconds before the highlight (0–120).",
@@ -569,6 +578,7 @@ pub const PAGES: [&[Field]; 8] = [
             "Enter 0 to 60 seconds"
         ).when(|s| s.replay_seconds > 0 && s.replay_nvenc).section("Clips"),
         choices!("Clip picture","Enhanced samples the processed picture, including frame gen.",replay_effects,["Clean capture"=>false,"Enhanced"=>true]).when(|s| s.replay_seconds > 0).section("Clips"),
+        choices!("Clip color", "HDR preview saves a 10-bit HEVC clip plus an SDR share copy. Slow motion saves SDR.",replay_hdr, ["SDR" => false, "HDR + SDR" => true]).when(|s| s.replay_seconds > 0 && s.replay_nvenc && s.replay_effects).section("Clips"),
         number!(
             "Before F4",
             "Seconds before the clip key · 0–15.",

@@ -14,6 +14,10 @@ use windows::Win32::UI::{
 };
 
 const CLASS: PCWSTR = w!("VIceCapture.Rewind");
+pub struct ExportNotice {
+    pub message: String,
+    pub file: Option<std::path::PathBuf>,
+}
 #[derive(Default)]
 pub struct Review {
     window: Option<HWND>,
@@ -22,6 +26,7 @@ pub struct Review {
     exports: Vec<JoinHandle<Result<std::path::PathBuf>>>,
 }
 struct State {
+    media_notice: media_notice::MediaNotice,
     snapshot: Snapshot,
     selected: usize,
     slider: HWND,
@@ -62,6 +67,7 @@ impl Review {
         let selected = snapshot.frames.len() - 1;
         let dpi = unsafe { GetDpiForWindow(parent) }.max(96) as i32;
         let mut state = Box::new(State {
+            media_notice: Default::default(),
             snapshot,
             selected,
             slider: HWND::default(),
@@ -240,13 +246,14 @@ impl Review {
             &Default::default(),
             [0; 8],
         )
+        .map(|notice| notice.message)
     }
     pub fn advance(
         &mut self,
         settings: &Settings,
         audio: &std::sync::Arc<crate::replay::Sound>,
         adapter: [u8; 8],
-    ) -> Option<String> {
+    ) -> Option<ExportNotice> {
         if let (Some(s), Some(hwnd)) = (&mut self.state, self.window)
             && s.preview.update(
                 s.selected,
@@ -346,16 +353,22 @@ impl Review {
             {
                 title(s.buttons[1], "Save clip");
             }
-            let msg = match self.exports.remove(0).join() {
-                Ok(Ok(path)) => format!("Saved {}", path.display()),
-                Ok(Err(_)) if canceled => "Slow-motion export canceled".into(),
-                Ok(Err(e)) => format!("Save failed · {e:#}"),
-                Err(_) => "Save worker stopped".into(),
+            let (msg, saved) = match self.exports.remove(0).join() {
+                Ok(Ok(path)) => (format!("Saved {}", path.display()), Some(path)),
+                Ok(Err(_)) if canceled => ("Slow-motion export canceled".into(), None),
+                Ok(Err(e)) => (format!("Save failed · {e:#}"), None),
+                Err(_) => ("Save worker stopped".into(), None),
             };
             if let Some(w) = self.window {
                 title(w, &msg);
             }
-            return Some(msg);
+            if let (Some(state), Some(window), Some(path)) = (&self.state, self.window, &saved) {
+                let _ = state.media_notice.show(window, path);
+            }
+            return Some(ExportNotice {
+                message: msg,
+                file: saved,
+            });
         }
         None
     }
@@ -694,6 +707,9 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         }
         let data = GetWindowLongPtrW(w, GWLP_USERDATA) as *mut State;
         if !data.is_null() {
+            if let Some(result) = (*data).media_notice.message(w, msg, wp, lp) {
+                return result;
+            }
             match msg {
                 WM_TIMER if wp.0 == 1 => {
                     let s = &mut *data;

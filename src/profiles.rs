@@ -45,6 +45,8 @@ pub struct Effects {
     map_sample: Option<crate::looks::MapSample>,
     #[serde(default)]
     night_strength: u32,
+    #[serde(default)]
+    replay_hdr: bool,
     framegen: bool,
     engine: Engine,
     quality: Quality,
@@ -57,6 +59,8 @@ pub struct Effects {
     duplicate_threshold: f32,
     fg_budget_percent: u32,
     fg_scene_detection: bool,
+    #[serde(default = "crate::config::default_deghost_strength")]
+    fg_deghost_strength: u32,
     #[serde(default)]
     neural: bool,
     #[serde(default = "crate::config::default_neural_strength")]
@@ -70,6 +74,8 @@ pub struct Effects {
     neural_color: crate::config::EffectColor,
     rtx_mode: RtxMode,
     rtx_strength: u32,
+    #[serde(default)]
+    replay_memory_saver: bool,
     rtx_height: u32,
     scale: Scale,
     #[serde(default = "crate::config::default_fsr_sharpness")]
@@ -119,6 +125,7 @@ impl Effects {
             map_sample: settings.map_sample.clone(),
             night_strength: settings.night_strength,
             framegen: settings.framegen,
+            replay_hdr: settings.replay_hdr,
             engine: settings.engine,
             quality: settings.quality,
             vfg_rate_priority: settings.vfg_rate_priority,
@@ -128,6 +135,7 @@ impl Effects {
             duplicate_threshold: settings.duplicate_threshold,
             fg_budget_percent: settings.fg_budget_percent,
             fg_scene_detection: settings.fg_scene_detection,
+            fg_deghost_strength: settings.fg_deghost_strength,
             neural: settings.neural,
             neural_strength: settings.neural_strength,
             neural_height: settings.neural_height,
@@ -136,6 +144,7 @@ impl Effects {
             neural_color: settings.neural_color,
             rtx_mode: settings.rtx_mode,
             rtx_strength: settings.rtx_strength,
+            replay_memory_saver: settings.replay_memory_saver,
             rtx_height: settings.rtx_height,
             scale: settings.scale,
             fsr_sharpness: settings.fsr_sharpness,
@@ -163,6 +172,7 @@ impl Effects {
         settings.map_sample = self.map_sample.clone();
         settings.night_strength = self.night_strength;
         settings.framegen = self.framegen;
+        settings.replay_hdr = self.replay_hdr;
         settings.engine = self.engine;
         settings.quality = self.quality;
         settings.vfg_rate_priority = self.vfg_rate_priority;
@@ -172,6 +182,7 @@ impl Effects {
         settings.duplicate_threshold = self.duplicate_threshold;
         settings.fg_budget_percent = self.fg_budget_percent;
         settings.fg_scene_detection = self.fg_scene_detection;
+        settings.fg_deghost_strength = self.fg_deghost_strength;
         settings.neural = self.neural;
         settings.neural_strength = self.neural_strength;
         settings.neural_height = self.neural_height;
@@ -180,6 +191,7 @@ impl Effects {
         settings.neural_color = self.neural_color;
         settings.rtx_mode = self.rtx_mode;
         settings.rtx_strength = self.rtx_strength;
+        settings.replay_memory_saver = self.replay_memory_saver;
         settings.rtx_height = self.rtx_height;
         settings.scale = self.scale;
         settings.fsr_sharpness = self.fsr_sharpness;
@@ -199,6 +211,7 @@ impl Effects {
             && self.color_strength <= 100
             && (2..=8).contains(&self.fg_multiplier)
             && (25..=100).contains(&self.fg_budget_percent)
+            && self.fg_deghost_strength <= 100
             && (0.0..=8.0).contains(&self.duplicate_threshold)
             && self.fsr_sharpness <= 100
             && self.sharp_strength <= 100
@@ -343,6 +356,7 @@ pub fn defaults() -> Vec<Profile> {
         protect_map: false,
         map_sample: None,
         night_strength: 0,
+        replay_hdr: false,
         framegen: false,
         engine: Engine::Auto,
         quality: Quality::Low,
@@ -353,6 +367,7 @@ pub fn defaults() -> Vec<Profile> {
         duplicate_threshold: 0.16,
         fg_budget_percent: 100,
         fg_scene_detection: true,
+        fg_deghost_strength: crate::config::default_deghost_strength(),
         neural: false,
         neural_strength: crate::config::default_neural_strength(),
         neural_height: crate::config::default_neural_height(),
@@ -361,6 +376,7 @@ pub fn defaults() -> Vec<Profile> {
         neural_color: Default::default(),
         rtx_mode: RtxMode::StreamingMedium,
         rtx_strength: 100,
+        replay_memory_saver: false,
         rtx_height: 1440,
         scale: Scale::Linear,
         fsr_sharpness: crate::config::default_fsr_sharpness(),
@@ -558,6 +574,7 @@ mod tests {
             fps: 59.94,
             audio_delay_ms: 42,
             audio_output: Some("Test speaker".into()),
+            replay_memory_saver: true,
             volume: 25,
             ..Settings::default()
         };
@@ -566,9 +583,11 @@ mod tests {
         settings.width = 3840;
         settings.volume = 80;
         settings.audio_output = None;
+        settings.replay_memory_saver = false;
         settings.render_adapter = Some("Selected GPU".into());
         assert_eq!(active(&settings), None);
         assert!(recall(&mut settings, 0));
+        assert!(settings.replay_memory_saver);
         assert_eq!(
             (settings.width, settings.height, settings.fps),
             (2560, 1440, 59.94)

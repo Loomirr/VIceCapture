@@ -1,4 +1,4 @@
-use crate::replay::{IntraDecoder, Shot};
+use crate::replay::{H264Decoder, Shot};
 use anyhow::{Context, Result};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -33,7 +33,7 @@ impl Preview {
                             {
                                 let com = crate::platform::Com::init()?;
                                 let mf = crate::capture::Foundation::start()?;
-                                let decoder = IntraDecoder::new(size.0, size.1)?;
+                                let decoder = H264Decoder::new(size.0, size.1)?;
                                 // Tuple fields drop in order, releasing the decoder before its runtime.
                                 session = Some((size, decoder, mf, com));
                             }

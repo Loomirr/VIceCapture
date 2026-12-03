@@ -1,4 +1,5 @@
 use super::*;
+use crate::nvidia::encoder::RecordingFrame;
 use crate::replay::{CaptureOptions, Shot};
 use std::{collections::VecDeque, time::Instant};
 
@@ -15,6 +16,7 @@ pub(super) struct Tap {
     size: (u32, u32),
     encoder: Option<crate::nvidia::encoder::Worker>,
     packed: Texture,
+    hdr: bool,
     clean: Option<Texture>,
     shader: ID3D11PixelShader,
     slots: Vec<ID3D11Texture2D>,
@@ -36,7 +38,9 @@ impl Tap {
         let w = ((mode.width as f64 * factor).round() as u32 / 4 * 4).max(4);
         let h = ((mode.height as f64 * factor).round() as u32 / 2 * 2).max(2);
         unsafe {
-            let packed = Texture::create(&v.device, w / 4, h + h / 2, COLOR, true)?;
+            let hdr = opt.hdr && v.hdr.read_view.is_some();
+            let rows = (h + h / 2) * if hdr { 3 } else { 1 };
+            let packed = Texture::create(&v.device, w / 4, rows, COLOR, true)?;
             let clean = if opt.effects {
                 None
             } else {
@@ -60,14 +64,19 @@ impl Tap {
                     "\n",
                     include_str!("replay.hlsl")
                 ),
-                s!("packReplay"),
+                if hdr {
+                    s!("packReplayHdr")
+                } else {
+                    s!("packReplay")
+                },
             )?;
             Ok(Self {
                 size: (w, h),
-                encoder: opt
-                    .nvenc
-                    .then(|| crate::nvidia::encoder::Worker::new(v.luid, w, h, opt.fps())),
+                encoder: opt.nvenc.then(|| {
+                    crate::nvidia::encoder::Worker::new(v.luid, w, h, opt.fps(), opt.memory_saver)
+                }),
                 packed,
+                hdr,
                 clean,
                 slots,
                 pending: VecDeque::new(),
@@ -121,8 +130,15 @@ impl Tap {
             v.draw(
                 &self.shader,
                 &self.packed.target,
-                &[view],
-                full_view(w / 4, h + h / 2),
+                &[
+                    view,
+                    if self.hdr {
+                        v.hdr.read_view.clone()
+                    } else {
+                        None
+                    },
+                ],
+                full_view(w / 4, (h + h / 2) * if self.hdr { 3 } else { 1 }),
             );
             v.context
                 .CopyResource(&self.slots[self.next_slot], &self.packed.raw);
@@ -131,7 +147,7 @@ impl Tap {
         self.next_slot = (self.next_slot + 1) % self.slots.len();
         Ok(true)
     }
-    fn read(&mut self, ctx: &ID3D11DeviceContext) -> Result<Option<Shot>> {
+    fn read(&mut self, ctx: &ID3D11DeviceContext) -> Result<Option<RecordingFrame>> {
         let Some(&(slot, time)) = self.pending.front() else {
             return Ok(None);
         };
@@ -154,30 +170,42 @@ impl Tap {
             let rows = (h + h / 2) as usize;
             let width = w as usize;
             let pitch = data.RowPitch as usize;
-            let mut bytes = std::sync::Arc::<[u8]>::new_uninit_slice(width * rows);
-            // Write directly into the shared replay frame. Every pixel byte is
-            // initialized before unmapping, excluding any D3D row padding.
-            let dest = std::sync::Arc::get_mut(&mut bytes)
-                .unwrap()
-                .as_mut_ptr()
-                .cast::<u8>();
-            let src = data.pData.cast::<u8>();
-            if pitch == width {
-                std::ptr::copy_nonoverlapping(src, dest, width * rows);
-            } else {
-                for y in 0..rows {
-                    std::ptr::copy_nonoverlapping(src.add(y * pitch), dest.add(y * width), width);
+            let copy_rows = |first: usize, rows: usize| {
+                let mut bytes = std::sync::Arc::<[u8]>::new_uninit_slice(width * rows);
+                // Write directly into the shared replay frame. Every pixel byte is
+                // initialized before unmapping, excluding any D3D row padding.
+                let dest = std::sync::Arc::get_mut(&mut bytes)
+                    .unwrap()
+                    .as_mut_ptr()
+                    .cast::<u8>();
+                let src = data.pData.cast::<u8>().add(first * pitch);
+                if pitch == width {
+                    std::ptr::copy_nonoverlapping(src, dest, width * rows);
+                } else {
+                    for y in 0..rows {
+                        std::ptr::copy_nonoverlapping(
+                            src.add(y * pitch),
+                            dest.add(y * width),
+                            width,
+                        );
+                    }
                 }
-            }
+                bytes.assume_init()
+            };
+            let pixels = copy_rows(0, rows);
+            let p010 = self.hdr.then(|| copy_rows(rows, rows * 2));
             ctx.Unmap(tex, 0);
             self.pending.pop_front();
-            Ok(Some(Shot {
-                time,
-                w,
-                h,
-                pixels: bytes.assume_init(),
-                nv12: true,
-                encoded: None,
+            Ok(Some(RecordingFrame {
+                shot: Shot {
+                    time,
+                    w,
+                    h,
+                    pixels,
+                    nv12: true,
+                    encoded: None,
+                },
+                p010,
             }))
         }
     }
@@ -194,8 +222,8 @@ impl Video {
         let result = tap
             .read(&self.context)
             .and_then(|image| match &mut tap.encoder {
-                Some(encoder) => encoder.poll(image),
-                None => Ok(image),
+                Some(encoder) => encoder.poll_frame(image),
+                None => Ok(image.map(|i| i.shot)),
             });
         match result {
             Ok(v) => v,
@@ -261,9 +289,10 @@ impl Video {
                     )?;
                 }
             }
+            let want_hdr = opt.hdr && self.hdr.read_view.is_some();
             let mut t = match self.tap.take() {
-                Some(t) => t,
-                None => Tap::new(self, self.frames.as_ref().unwrap().mode, opt)?,
+                Some(t) if t.hdr == want_hdr => t,
+                _ => Tap::new(self, self.frames.as_ref().unwrap().mode, opt)?,
             };
             let scheduled = t
                 .next_time

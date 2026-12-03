@@ -222,6 +222,8 @@ mod tests {
         result
     }
 
+    include!("replay_hdr_tests.rs");
+
     #[test]
     #[ignore = "requires an explicitly selected hardware adapter"]
     fn hidden_picture_grades_menu_masks_and_smart_scaling() -> Result<()> {
@@ -484,6 +486,225 @@ mod tests {
                     settings.sharpen_threshold = 100;
                     assert_eq!(draw(&settings)?, plain);
                 }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly selected GPU"]
+    fn deghost_preserves_correct_motion_and_removes_blended_edges() -> Result<()> {
+        hidden_video(|mut video| {
+            let w = 384usize;
+            let h = 216usize;
+            let mode = Mode::pattern(&Settings {
+                width: w as u32,
+                height: h as u32,
+                ..Default::default()
+            });
+            video.set_mode(mode)?;
+            video.prepare_deghost(true, None)?;
+            // Use the same GPU render target and anchor order for reduced VFG and
+            // native-size passes. Raw clean replay and anchors must stay untouched.
+            let frames = video.frames.as_ref().unwrap();
+            let write = |tex: &Texture, data: &[u8]| unsafe {
+                video.context.UpdateSubresource(
+                    &tex.raw,
+                    0,
+                    None,
+                    data.as_ptr().cast(),
+                    (w * 4) as u32,
+                    0,
+                );
+            };
+            let mut texture = Vec::new();
+            if let Ok(path) = std::env::var("VICE_CAPTURE_TEST_BGRA") {
+                texture = std::fs::read(path)?;
+                anyhow::ensure!(
+                    texture.len() == w * h * 4,
+                    "Expected 384×216 RGBA test picture"
+                );
+            }
+            let scene = |xshift: usize| -> Vec<u8> {
+                let mut image = vec![255u8; w * h * 4];
+                for y in 0..h {
+                    for x in 0..w {
+                        let i = (y * w + x) * 4;
+                        let sx = (x + xshift) % w;
+                        let value = if (sx / 4).is_multiple_of(2) { 235 } else { 18 };
+                        if !texture.is_empty() {
+                            image[i..i + 3]
+                                .copy_from_slice(&texture[(y * w + sx) * 4..(y * w + sx) * 4 + 3]);
+                        } else {
+                            image[i..i + 3].fill(value);
+                        }
+                    }
+                }
+                image
+            };
+            let a = scene(0);
+            let b = scene(12);
+            let moved = scene(4);
+            let mut prediction = moved.clone();
+            // A double exposure contaminates the first half of a held foreground.
+            for y in 0..h {
+                for x in 0..w / 2 {
+                    let i = (y * w + x) * 4;
+                    for c in 0..3 {
+                        prediction[i + c] =
+                            ((2 * u32::from(a[i + c]) + u32::from(b[i + c]) + 1) / 3) as u8;
+                    }
+                }
+            }
+            write(&frames.anchors[0], &a);
+            write(&frames.anchors[1], &b);
+            write(frames.fg_output(), &prediction);
+            video.suppress_ghosts(None, 0, 1, 1. / 3., 55);
+            let result = readback(&video, &video.deghost.as_ref().unwrap().surface.raw)?;
+            let mut scores = [0u64; 3];
+            for y in 2..h - 2 {
+                for x in 2..w - 2 {
+                    let i = (y * w + x) * 4;
+                    if x < w / 2 - 2 {
+                        for c in 0..3 {
+                            scores[0] += u64::from(prediction[i + c].abs_diff(a[i + c]));
+                            scores[1] += u64::from(result[i + c].abs_diff(a[i + c]));
+                        }
+                    } else if x > w / 2 + 2 {
+                        for c in 0..3 {
+                            scores[2] += u64::from(result[i + c].abs_diff(moved[i + c]));
+                        }
+                    }
+                }
+            }
+            let samples = (h - 4) * (w / 2 - 4) * 3;
+            eprintln!(
+                "Ghost test · injected edge error {:.3} → {:.3} / 255 · clean moving half error {:.3} / 255",
+                scores[0] as f64 / samples as f64,
+                scores[1] as f64 / samples as f64,
+                scores[2] as f64 / samples as f64
+            );
+            assert!(scores[1] < scores[0], "Double-exposed edges should improve");
+            assert!(
+                scores[2] < samples as u64,
+                "True moving texture changed substantially"
+            );
+            assert_eq!(readback(&video, &frames.anchors[0].raw)?, a);
+            video.prepare_deghost(false, None)?;
+            assert!(video.deghost.is_none());
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires local NVIDIA VFG"]
+    fn vfg_quality_worker_swaps_models_without_reregistering_frames() -> Result<()> {
+        hidden_video(|mut video| {
+            let settings = Settings {
+                width: 640,
+                height: 360,
+                framegen: true,
+                engine: Engine::Nvidia,
+                quality: crate::config::Quality::Low,
+                fg_multiplier: 3,
+                ..Default::default()
+            };
+            let mode = Mode::pattern(&settings);
+            video.set_mode(mode)?;
+            let crate::Generation::Nvidia(mut vfg) =
+                crate::Generation::start(&mut video, mode, &settings, 720)?
+            else {
+                unreachable!()
+            };
+            let original = video.textures().unwrap().map(|t| t.as_raw());
+            let raw = |level: u8| [level, level, level, 255].repeat(640 * 360);
+            video.upload(&Frame::from_pattern(mode, raw(40), 1), 0)?;
+            video.upload(&Frame::from_pattern(mode, raw(110), 2), 1)?;
+            vfg.generate(&video, (0, 1), (1, 2), 1, 3, false)?;
+            vfg.probe(crate::config::Quality::Medium)?;
+            let start = Instant::now();
+            while !vfg.adopt_probe()? {
+                assert!(
+                    start.elapsed() < Duration::from_secs(30),
+                    "VFG loader timed out"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(vfg.quality, crate::config::Quality::Medium);
+            assert_eq!(video.textures().unwrap().map(|t| t.as_raw()), original);
+            vfg.generate(&video, (0, 1), (1, 2), 2, 3, false)?;
+            let data = readback(&video, video.textures().unwrap()[2])?;
+            assert!(data[0] >= 38 && data[0] <= 115);
+            if let Ok(path) = std::env::var("VICE_CAPTURE_TEST_BGRA") {
+                let pixels = std::fs::read(path)?;
+                anyhow::ensure!(
+                    pixels.len() == 384 * 216 * 4,
+                    "Expected 384x216 RGBA fixture"
+                );
+                let shifted = |shift: usize, bgr: bool| {
+                    let mut result = vec![255u8; 640 * 360 * 4];
+                    for y in 0..360 {
+                        for x in 0..640 {
+                            let src = (y * 216 / 360 * 384 + ((x + shift) % 640) * 384 / 640) * 4;
+                            let dst = (y * 640 + x) * 4;
+                            result[dst..dst + 3].copy_from_slice(&pixels[src..src + 3]);
+                            if bgr {
+                                result.swap(dst, dst + 2);
+                            }
+                        }
+                    }
+                    result
+                };
+                video.prepare_deghost(true, None)?;
+                let mut raw_error = 0u64;
+                let mut corrected_error = 0u64;
+                let mut held_error = 0u64;
+                let mut count = 0;
+                for n in 0..4usize {
+                    let previous = n % 2;
+                    let current = 1 - previous;
+                    let seq = n as u64 + 3;
+                    if n == 0 {
+                        video
+                            .upload(&Frame::from_pattern(mode, shifted(0, true), seq), previous)?;
+                    }
+                    video.upload(
+                        &Frame::from_pattern(mode, shifted((n + 1) * 12, true), seq + 1),
+                        current,
+                    )?;
+                    for index in [1u32, 2] {
+                        vfg.generate(&video, (previous, seq), (current, seq + 1), index, 3, false)?;
+                        let truth = shifted(n * 12 + index as usize * 4, false);
+                        let held = shifted((n + usize::from(index == 2)) * 12, false);
+                        let raw = readback(&video, video.textures().unwrap()[2])?;
+                        video.suppress_ghosts(None, previous, current, index as f32 / 3., 55);
+                        let corrected =
+                            readback(&video, &video.deghost.as_ref().unwrap().surface.raw)?;
+                        for y in 12..348 {
+                            for x in 24..616 {
+                                for ch in 0..3 {
+                                    let pos = (y * 640 + x) * 4 + ch;
+                                    raw_error += u64::from(raw[pos].abs_diff(truth[pos]));
+                                    corrected_error +=
+                                        u64::from(corrected[pos].abs_diff(truth[pos]));
+                                    held_error += u64::from(held[pos].abs_diff(truth[pos]));
+                                    count += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                eprintln!(
+                    "VFG Medium real texture pan, 8 generated frames, RGB MAE / 255: held {:.4}, VFG {:.4}, VFG + ghost reduction {:.4}",
+                    held_error as f64 / count as f64,
+                    raw_error as f64 / count as f64,
+                    corrected_error as f64 / count as f64
+                );
+                assert!(raw_error < held_error);
+                assert!(
+                    corrected_error < raw_error + count / 20,
+                    "Correct VFG motion changed substantially"
+                );
             }
             Ok(())
         })
@@ -757,7 +978,7 @@ mod tests {
                 ..Default::default()
             });
             let (w, h) = (1920, 1080);
-            let mut encoder = crate::nvidia::encoder::Worker::new(v.luid, w, h, 60);
+            let mut encoder = crate::nvidia::encoder::Worker::new(v.luid, w, h, 60, false);
             let start = Instant::now();
             let raw = |base: u8| {
                 let mut data = vec![128u8; (w * h * 3 / 2) as usize];
@@ -811,6 +1032,12 @@ mod tests {
             std::fs::remove_dir(folder)?;
             Ok(())
         })
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly selected NVIDIA hardware encoder"]
+    fn memory_saver_preserves_motion_through_seek_and_mid_gop_export() -> Result<()> {
+        hidden_video(|v| crate::replay::verify_memory_saver(v.luid))
     }
 
     #[test]

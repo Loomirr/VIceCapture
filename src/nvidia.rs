@@ -65,6 +65,104 @@ const U8: u32 = 1;
 const INTERLEAVED: u32 = 0;
 const CUDA_MEMORY: u32 = 1;
 
+#[derive(Clone)]
+struct VfgSpec {
+    dir: PathBuf,
+    luid: [u8; 8],
+    width: u32,
+    height: u32,
+    scene_detection: bool,
+}
+
+impl VfgSpec {
+    fn initialize(
+        &self,
+        api: &Api,
+        cuda: &Cuda,
+        quality: Quality,
+        multiplier: u32,
+        handle: &mut Handle,
+        stream: &mut Handle,
+    ) -> Result<()> {
+        unsafe {
+            let mut version = 0;
+            check((api.version)(&mut version), "Reading NVIDIA SDK version")?;
+            check((cuda.create_stream)(stream, 1), "Creating CUDA stream")?;
+            check(
+                (api.create)(c"VideoFrameGeneration".as_ptr(), handle),
+                "Creating NVIDIA VFG",
+            )?;
+            check(
+                (api.set_stream)(*handle, c"CudaStream".as_ptr(), *stream),
+                "Setting CUDA stream",
+            )?;
+            for (name, value) in [
+                (c"InputWidth", self.width),
+                (c"InputHeight", self.height),
+                (c"Mode", quality as u32),
+                (
+                    c"AutomaticShotChangeDetectionEnabled",
+                    u32::from(self.scene_detection),
+                ),
+            ] {
+                check(
+                    (api.set_u32)(*handle, name.as_ptr(), value),
+                    "Configuring NVIDIA VFG",
+                )?;
+            }
+            check((api.load)(*handle), "Loading NVIDIA VFG model")?;
+            check(
+                (api.set_u32)(*handle, c"FrameMultiplier".as_ptr(), multiplier),
+                "Selecting NVIDIA VFG multiplier",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+// Owns only the SDK model and its private stream. CUDA allocations and D3D
+// registration stay with the active viewer, even while a probe is warming.
+struct QualityModel {
+    api: Api,
+    cuda: Cuda,
+    effect: Handle,
+    stream: Handle,
+}
+// No concurrent calls. Each operation enters the retained device primary context.
+unsafe impl Send for QualityModel {}
+impl QualityModel {
+    fn load(spec: &VfgSpec, quality: Quality, multiplier: u32) -> Result<Self> {
+        let mut model = Self {
+            cuda: Cuda::new(spec.luid)?,
+            api: Api::load(&spec.dir, "nvVFXVideoFrameGeneration.dll", None)?,
+            effect: ptr::null_mut(),
+            stream: ptr::null_mut(),
+        };
+        let _context = model.cuda.enter()?;
+        spec.initialize(
+            &model.api,
+            &model.cuda,
+            quality,
+            multiplier,
+            &mut model.effect,
+            &mut model.stream,
+        )?;
+        Ok(model)
+    }
+}
+impl Drop for QualityModel {
+    fn drop(&mut self) {
+        self.api
+            .release(&self.cuda, self.effect, self.stream, std::iter::empty());
+    }
+}
+
+struct QualityLoad {
+    quality: Quality,
+    ready: std::sync::mpsc::Receiver<Result<QualityModel>>,
+    retire: std::sync::mpsc::Sender<QualityModel>,
+}
+
 pub struct Vfg {
     api: Api,
     cuda: Cuda,
@@ -75,6 +173,8 @@ pub struct Vfg {
     textures: [ID3D11Texture2D; 3],
     pub quality: Quality,
     pub height: u32,
+    spec: VfgSpec,
+    probe: Option<QualityLoad>,
     work: Option<VfgWork>,
     enhanced: [Option<u64>; 2],
     copied: Option<(usize, u64)>,
@@ -372,6 +472,14 @@ impl Vfg {
             textures,
             quality,
             height: mode.height,
+            spec: VfgSpec {
+                dir: dir.to_owned(),
+                luid: video.luid,
+                width: mode.width,
+                height: mode.height,
+                scene_detection,
+            },
+            probe: None,
             work,
             enhanced: [None; 2],
             copied: None,
@@ -380,38 +488,13 @@ impl Vfg {
         let _current = effect.cuda.enter()?;
         unsafe {
             let api = &effect.api;
-            let mut version = 0;
-            check((api.version)(&mut version), "Reading NVIDIA SDK version")?;
-            check(
-                (effect.cuda.create_stream)(&mut effect.stream, 1),
-                "Creating CUDA stream",
-            )?;
-            check(
-                (api.create)(c"VideoFrameGeneration".as_ptr(), &mut effect.effect),
-                "Creating NVIDIA VFG",
-            )?;
-            check(
-                (api.set_stream)(effect.effect, c"CudaStream".as_ptr(), effect.stream),
-                "Setting CUDA stream",
-            )?;
-            for (name, value) in [
-                (c"InputWidth", mode.width),
-                (c"InputHeight", mode.height),
-                (c"Mode", quality as u32),
-                (
-                    c"AutomaticShotChangeDetectionEnabled",
-                    u32::from(scene_detection),
-                ),
-            ] {
-                check(
-                    (api.set_u32)(effect.effect, name.as_ptr(), value),
-                    "Configuring NVIDIA VFG",
-                )?;
-            }
-            check((api.load)(effect.effect), "Loading NVIDIA VFG model")?;
-            check(
-                (api.set_u32)(effect.effect, c"FrameMultiplier".as_ptr(), multiplier),
-                "Selecting NVIDIA VFG multiplier",
+            effect.spec.initialize(
+                &effect.api,
+                &effect.cuda,
+                quality,
+                multiplier,
+                &mut effect.effect,
+                &mut effect.stream,
             )?;
             for index in 0..3 {
                 check(
@@ -438,6 +521,84 @@ impl Vfg {
             )?;
         }
         Ok(effect)
+    }
+
+    pub fn probing(&self) -> bool {
+        self.probe.is_some()
+    }
+
+    pub fn cancel_probe(&mut self) {
+        self.probe = None;
+    }
+
+    pub fn probe(&mut self, quality: Quality) -> Result<()> {
+        let (send, ready) = std::sync::mpsc::sync_channel(0);
+        let (retire, old) = std::sync::mpsc::channel();
+        let spec = self.spec.clone();
+        let multiplier = self.multiplier;
+        std::thread::Builder::new()
+            .name("vfg-quality-probe".into())
+            .spawn(move || {
+                let result = QualityModel::load(&spec, quality, multiplier);
+                // A rendezvous leaves disposal on this worker if playback changes
+                // modes before the new model is ready. Retirement is also off-thread.
+                if send.send(result).is_ok() {
+                    drop(old.recv());
+                }
+            })?;
+        self.probe = Some(QualityLoad {
+            quality,
+            ready,
+            retire,
+        });
+        Ok(())
+    }
+
+    pub fn adopt_probe(&mut self) -> Result<bool> {
+        let Some(job) = self.probe.as_ref() else {
+            return Ok(false);
+        };
+        let received = match job.ready.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(false),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err(anyhow::anyhow!("VFG quality worker stopped"))
+            }
+            Ok(result) => result,
+        };
+        let job = self.probe.take().unwrap();
+        let mut candidate = received?;
+        let bound = (|| -> Result<()> {
+            ensure!(
+                candidate.cuda.context == self.cuda.context,
+                "Unexpected VFG CUDA context"
+            );
+            let _context = self.cuda.enter()?;
+            unsafe {
+                check(
+                    (candidate.api.set_u32)(
+                        candidate.effect,
+                        c"FrameMultiplier".as_ptr(),
+                        self.multiplier,
+                    ),
+                    "Restoring active frame multiplier",
+                )?;
+                check(
+                    (candidate.api.set_image)(
+                        candidate.effect,
+                        c"DstImage0".as_ptr(),
+                        &self.images[2],
+                    ),
+                    "Binding the existing VFG output",
+                )?;
+            }
+            std::mem::swap(&mut self.effect, &mut candidate.effect);
+            std::mem::swap(&mut self.stream, &mut candidate.stream);
+            self.quality = job.quality;
+            self.copied = None;
+            Ok(())
+        })();
+        let _ = job.retire.send(candidate);
+        bound.map(|()| true)
     }
 
     pub fn reset_inputs(&mut self) {

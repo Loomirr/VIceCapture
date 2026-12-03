@@ -143,6 +143,7 @@ pub struct Video {
     pub fresh_presentation: bool,
     convert: ID3D11PixelShader,
     flow: Option<(ID3D11PixelShader, ID3D11PixelShader)>,
+    deghost: Option<Deghost>,
     guidance: Option<(ID3D11PixelShader, Texture)>,
     constants: ID3D11Buffer,
     samplers: [Option<ID3D11SamplerState>; 2],
@@ -162,6 +163,18 @@ pub struct Video {
     comparison: Option<compare::References>,
     split_shader: Option<ID3D11PixelShader>,
     last_upload: Option<(usize, u32, u32)>,
+}
+
+struct Deghost {
+    shader: ID3D11PixelShader,
+    surface: Texture,
+    size: (u32, u32),
+    valid: std::cell::Cell<bool>,
+}
+impl Deghost {
+    fn output<'a>(filter: Option<&'a Self>, raw: &'a Texture) -> &'a Texture {
+        filter.filter(|f| f.valid.get()).map_or(raw, |f| &f.surface)
+    }
 }
 
 struct Frames {
@@ -428,6 +441,7 @@ impl Video {
                 fresh_presentation: true,
                 convert,
                 flow: None,
+                deghost: None,
                 guidance: None,
                 constants,
                 samplers,
@@ -457,6 +471,7 @@ impl Video {
 
     pub fn set_mode(&mut self, mode: Mode) -> Result<()> {
         self.tap = None;
+        self.deghost = None;
         self.temporal = None;
         self.temporal_failure = None;
         self.temporal_logged = false;
@@ -517,6 +532,9 @@ impl Video {
     }
 
     pub fn upload(&mut self, frame: &Frame, index: usize) -> Result<()> {
+        if let Some(filter) = &self.deghost {
+            filter.valid.set(false);
+        }
         let (format, options) = frame.with_plane(|plane| unsafe {
             let frames = self
                 .frames
@@ -624,6 +642,72 @@ impl Video {
                 );
             }
         }
+    }
+
+    pub fn prepare_deghost(&mut self, enabled: bool, work: Option<&VfgWork>) -> Result<()> {
+        let Some(frames) = self.frames.as_ref().filter(|_| enabled) else {
+            self.deghost = None;
+            return Ok(());
+        };
+        let mode = work
+            .map(|w| w.mode)
+            .or(self.hdr_generation_mode())
+            .unwrap_or(frames.mode);
+        let size = (mode.width, mode.height);
+        if let Some(f) = &self.deghost
+            && f.size == size
+        {
+            f.valid.set(false);
+            return Ok(());
+        }
+        self.deghost = None;
+        self.deghost = Some(Deghost {
+            shader: unsafe { pixel(&self.device, s!("suppressGhost"))? },
+            surface: unsafe { Texture::create(&self.device, size.0, size.1, COLOR, true)? },
+            size,
+            valid: false.into(),
+        });
+        Ok(())
+    }
+
+    pub(super) fn suppress_ghosts(
+        &self,
+        work: Option<&VfgWork>,
+        previous: usize,
+        current: usize,
+        phase: f32,
+        strength: u32,
+    ) {
+        let (Some(f), Some(frames)) = (&self.deghost, &self.frames) else {
+            return;
+        };
+        let raw = work.map_or_else(|| frames.fg_output(), |w| &w.surfaces[2]);
+        // The SDR VSR path transfers enhanced anchors directly into CUDA. Their
+        // D3D working surfaces can be stale; sample the current capture textures.
+        let previous = frames.fg_anchor(previous);
+        let current = frames.fg_anchor(current);
+        unsafe {
+            self.set_constants(
+                Mode {
+                    width: f.size.0,
+                    height: f.size.1,
+                    ..frames.mode
+                },
+                phase.to_bits(),
+                strength,
+            );
+            self.draw(
+                &f.shader,
+                &f.surface.target,
+                &[
+                    raw.view.clone(),
+                    previous.view.clone(),
+                    current.view.clone(),
+                ],
+                full_view(f.size.0, f.size.1),
+            );
+        }
+        f.valid.set(true);
     }
 
     pub fn prepare_flow(&mut self) -> Result<()> {
@@ -905,6 +989,11 @@ impl Video {
             (Image::Generated, Some(w)) => (&w.surfaces[2], w.mode),
             (Image::Generated, None) => (&frames.generated, frames.mode),
         };
+        let source = if image == Image::Generated {
+            Deghost::output(self.deghost.as_ref(), source)
+        } else {
+            source
+        };
         // CUDA registers each D3D texture once. Give RTX its own video input GPU resource
         // so NVIDIA frame generation can keep both anchors and its output registered.
         unsafe {
@@ -1050,12 +1139,12 @@ impl Video {
                     }
                     (_, Image::Generated) if native => {
                         texture_size = self.hdr_generation_mode().unwrap_or(frames.mode);
-                        frames.fg_output()
+                        Deghost::output(self.deghost.as_ref(), frames.fg_output())
                     }
                     (_, Image::Generated) if frames.native.is_some() => {
                         // Windows HDR can change while the engine is still processing PQ inputs.
                         self.pq_to_sdr(
-                            &frames.fg_output().view,
+                            &Deghost::output(self.deghost.as_ref(), frames.fg_output()).view,
                             &frames.generated.target,
                             self.hdr_generation_mode().unwrap_or(frames.mode),
                             (frames.mode.width, frames.mode.height),
@@ -1074,10 +1163,12 @@ impl Video {
                     }
                     (Picture::Working(work), Image::Generated) => {
                         texture_size = work.mode;
-                        &work.surfaces[2]
+                        Deghost::output(self.deghost.as_ref(), &work.surfaces[2])
                     }
                     (_, Image::Anchor(index)) => &frames.anchors[index],
-                    (_, Image::Generated) => &frames.generated,
+                    (_, Image::Generated) => {
+                        Deghost::output(self.deghost.as_ref(), &frames.generated)
+                    }
                 };
                 let aspect = frames.mode.width as f32 / frames.mode.height as f32;
                 let (w, h) = (size.0 as f32, size.1 as f32);
@@ -1234,6 +1325,7 @@ impl Video {
                 if native {
                     self.update_native_status(output, requested_scale, scale);
                 }
+                self.finish_rtx_hdr()?;
                 self.queue_replay(
                     std::time::Instant::now(),
                     ReplaySource::Preview {
@@ -1242,7 +1334,6 @@ impl Video {
                         sdr_in_hdr: sdr_picture,
                     },
                 );
-                self.finish_rtx_hdr()?;
                 if let Some(split) = compare
                     && let Some((latest, _, _)) = self.last_upload
                 {

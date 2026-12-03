@@ -110,7 +110,9 @@ pub fn luma(mode: Mode, p: &Plane<'_>, x: usize, y: usize) -> i16 {
     }
 }
 impl MapSample {
-    fn edges(rect: [f32; 4], m: Mode, p: &Plane<'_>) -> [i16; 32] {
+    // Signed inner/outer luma at each of eight probes along the four edges.
+    // Keep the coordinates identical to saved border samples.
+    fn probes(rect: [f32; 4], m: Mode, p: &Plane<'_>, i: usize, distance: f32) -> [i16; 2] {
         let [l, t, r, b] = rect;
         let sample = |x: f32, y: f32| {
             luma(
@@ -120,18 +122,16 @@ impl MapSample {
                 (y * m.height as f32) as usize,
             )
         };
-        std::array::from_fn(|i| {
-            let k = ((i % 8) as f32 + 0.5) / 8.;
-            let (x, y, dx, dy) = match i / 8 {
-                0 => (l + (r - l) * k, t, 0., 1.),
-                1 => (l + (r - l) * k, b, 0., -1.),
-                2 => (l, t + (b - t) * k, 1., 0.),
-                _ => (r, t + (b - t) * k, -1., 0.),
-            };
-            let dx = dx * 3. / m.width as f32;
-            let dy = dy * 3. / m.height as f32;
-            sample(x + dx, y + dy) - sample(x - dx, y - dy)
-        })
+        let k = ((i % 8) as f32 + 0.5) / 8.;
+        let (x, y, dx, dy) = match i / 8 {
+            0 => (l + (r - l) * k, t, 0., 1.),
+            1 => (l + (r - l) * k, b, 0., -1.),
+            2 => (l, t + (b - t) * k, 1., 0.),
+            _ => (r, t + (b - t) * k, -1., 0.),
+        };
+        let dx = dx * distance / m.width as f32;
+        let dy = dy * distance / m.height as f32;
+        [sample(x + dx, y + dy), sample(x - dx, y - dy)]
     }
     pub fn learn(rect: [f32; 4], m: Mode, p: &Plane<'_>) -> Result<Self> {
         ensure!(
@@ -140,7 +140,10 @@ impl MapSample {
                 && rect[3] - rect[1] > 0.015,
             "Draw around the minimap border"
         );
-        let edges = Self::edges(rect, m, p);
+        let edges = std::array::from_fn(|i| {
+            let [inside, outside] = Self::probes(rect, m, p, i, 3.);
+            inside - outside
+        });
         ensure!(
             edges.iter().filter(|e| e.abs() >= 18).count() >= 8,
             "Too little visible border. Draw tightly around the minimap."
@@ -151,16 +154,44 @@ impl MapSample {
         if !valid_region(self.rect) {
             return false;
         }
-        let current = Self::edges(self.rect, m, p);
+        let probes: [[i16; 2]; 32] = std::array::from_fn(|i| Self::probes(self.rect, m, p, i, 3.));
         let mut total = 0;
         let mut matching = 0;
-        for (a, b) in self.edges.iter().copied().zip(current) {
+        for (a, [inside, outside]) in self.edges.iter().copied().zip(probes) {
             if a.unsigned_abs() >= 18 {
+                let b = inside - outside;
                 total += 1;
                 matching += i32::from(a.signum() == b.signum() && b.abs() >= 12);
             }
         }
-        total >= 8 && matching * 4 >= total * 3
+        if total >= 8 && matching * 4 >= total * 3 {
+            return true;
+        }
+        // A translucent map can be lighter than one environment and darker
+        // than another. Accept a change of polarity only for a four-sided
+        // outline learned at this exact position. Isolated texture and menu
+        // dividers should not pass as a map.
+        if total < 22 {
+            return false;
+        }
+        let mut sides = [0u8; 4];
+        for (i, [inside, outside]) in probes.into_iter().enumerate() {
+            let edge = (inside - outside).abs();
+            if self.edges[i].unsigned_abs() < 18 || edge < 12 {
+                continue;
+            }
+            let [far_in, far_out] = Self::probes(self.rect, m, p, i, 9.);
+            let inner_texture = (inside - far_in).abs();
+            let outer_texture = (outside - far_out).abs();
+            if edge >= inner_texture.min(outer_texture) + 6
+                && 2 * edge >= inner_texture + outer_texture
+            {
+                sides[i / 8] += 1;
+            }
+        }
+        sides.iter().all(|&n| n >= 4)
+            && sides.iter().filter(|&&n| n >= 5).count() >= 3
+            && sides.iter().sum::<u8>() >= 22
     }
 }
 
@@ -253,6 +284,52 @@ mod tests {
                 frame != 110
             );
             assert_eq!(subtitle_band(m, &p, [0., 0., 0.5, 0.25]), [0.; 4]);
+        }
+        Ok(())
+    }
+    #[test]
+    fn minimap_survives_a_brighter_background_and_releases_on_menus() -> Result<()> {
+        let (w, h) = (640usize, 360usize);
+        let mode = Mode::pattern(&Settings {
+            width: w as u32,
+            height: h as u32,
+            ..Default::default()
+        });
+        let rect = [0.025, 0.75, 0.25, 0.95];
+        let make = |background: u8, map: bool, menu_rows: bool| {
+            let mut data = vec![0; w * h * 4];
+            for (i, pixel) in data.chunks_exact_mut(4).enumerate() {
+                let (x, y) = (i % w, i / w);
+                let inside = (16..160).contains(&x) && (270..342).contains(&y);
+                let luma = if map && inside {
+                    115
+                } else if menu_rows && (270..342).contains(&y) {
+                    55
+                } else {
+                    background
+                };
+                pixel.fill(luma);
+            }
+            data
+        };
+        fn plane(data: &[u8], width: usize) -> Plane<'_> {
+            Plane {
+                data,
+                stride: width * 4,
+                offset: 0,
+                flipped: false,
+            }
+        }
+        let initial = make(35, true, false);
+        let learned = MapSample::learn(rect, mode, &plane(&initial, w))?;
+        for (bg, map, rows) in [
+            (30, true, false),
+            (215, true, false),
+            (215, false, false),
+            (215, false, true),
+        ] {
+            let data = make(bg, map, rows);
+            assert_eq!(learned.present(mode, &plane(&data, w)), map);
         }
         Ok(())
     }

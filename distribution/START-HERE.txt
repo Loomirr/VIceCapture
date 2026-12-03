@@ -32,6 +32,10 @@ Picture and motion
   Those effects require Microsoft's x64 Visual C++ v14 Redistributable. If
   an effect reports a missing runtime, install the x64 package from Microsoft:
   https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist
+  Frame gen > Ghost reduction reduces doubled edges on generated frames.
+  Drag the slider or type a strength. Zero turns it off. XeSS manages its own
+  generated output. With frame-rate priority, VFG can raise quality again
+  after sustained GPU headroom and backs off after a failed upgrade.
   Pick a fixed multiplier or a 60, 90 or 120 FPS target. For a game that
   dips below 30 FPS, Target 90 adjusts the number of generated pictures.
   Press O to see the capture rate, estimated game FPS and measured output.
@@ -72,9 +76,15 @@ Gameplay tools
   four or eight seconds at the recording frame rate. Audio slows and drops
   in pitch with the picture. To stop the export, click Cancel. F4 saves
   at normal speed.
+  Memory saver under Playback > Clips uses a keyframe every half second for
+  1080p60/90 H.264 replay. The buffer keeps your selected history length and
+  F9 shows full-resolution frames. Trims between keyframes can take longer
+  to export. Each profile remembers this option.
   Select a mic under Capture > Audio > Mic input to record game sound and voice in
   separate AAC tracks. Adjust the two recording levels independently. The mic
   is off by default and is only opened when replay is enabled.
+  Click Copy image on a screenshot notification to paste the picture, or Open clip
+  to play a saved recording. These shortcuts work during play and in Rewind.
   Playback > Clips > More options > Save folder changes where screenshots and clips are saved.
   The default is your Windows Videos folder under VIce Capture.
   Playback > Sound > Night audio controls quiet-sound gain and peak compression.
@@ -91,8 +101,10 @@ HDR preview
   VIce checks the HD60 X HDMI signal and temporarily disables the card's SDR
   tone mapping for native HDR. Closing the input restores its previous setting.
   RTX Video HDR converts SDR using a supported NVIDIA driver. With RTX set to SDR
-  and DLSS 5 set to HDR if available, neural rendering uses the converted picture. Screenshots
-  and clips are SDR. Check the Picture status to confirm the active path.
+  and DLSS 5 set to HDR if available, neural rendering uses the converted picture.
+  Under Playback > Clips, select 1080p60 or 1080p90, Enhanced, and Clip color > HDR + SDR.
+  With an active HDR preview, F4 and normal-speed F9 exports save a 10-bit HEVC HDR file
+  plus an H.264 file ending in -SDR.mp4. Screenshots and slow motion use SDR.
 
 Optional NVIDIA features
   For slow-motion export or live NvOFFRUC at 2x, run Set up NvOFFRUC.ps1 from the app folder. It

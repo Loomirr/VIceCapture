@@ -239,7 +239,15 @@ impl Generation {
                 !pair.flow_ready,
             ),
             Self::Off => Ok(()),
-        }
+        }?;
+        video.suppress_ghosts(
+            self.working_frames(),
+            pair.previous.index,
+            pair.anchor.index,
+            pair.index as f32 / pair.slots as f32,
+            settings.fg_deghost_strength,
+        );
+        Ok(())
     }
 }
 
@@ -413,6 +421,7 @@ struct Playback {
     pacing: pacing::TargetPacing,
     budget: pacing::InferenceBudget,
     pending_vfg: Option<(Quality, Option<u32>)>,
+    quality_recovery: pacing::QualityRecovery,
     signature: Option<Signature>,
     last_image: Option<Image>,
     last_enhanced: bool,
@@ -448,6 +457,7 @@ impl Playback {
             pacing: Default::default(),
             budget: Default::default(),
             pending_vfg: None,
+            quality_recovery: Default::default(),
             signature: None,
             last_image: None,
             last_enhanced: false,
@@ -771,6 +781,9 @@ impl Playback {
             self.reset_pacing();
         }
         self.sync_vfg_size(next);
+        if before.fg_deghost_strength != next.fg_deghost_strength {
+            self.configure_deghost(next);
+        }
         if was_xess != self.owns_presentation()
             || (
                 before.rtx,
@@ -806,7 +819,19 @@ impl Playback {
             }
         }
     }
+    fn configure_deghost(&mut self, settings: &Settings) {
+        let enabled = settings.fg_deghost_strength > 0
+            && !matches!(self.generation, Generation::Off)
+            && !self.owns_presentation();
+        if let Err(e) = self
+            .video
+            .prepare_deghost(enabled, self.generation.working_frames())
+        {
+            eprintln!("Ghost reduction unavailable · {e:#}");
+        }
+    }
     fn configure_generation(&mut self, settings: &Settings) {
+        self.quality_recovery = Default::default();
         self.configure_generation_at(settings, None);
     }
 
@@ -860,12 +885,17 @@ impl Playback {
         if !matches!(self.generation, Generation::Vendor(_)) {
             self.video.clear_guidance();
         }
+        self.configure_deghost(settings);
         self.reset_pacing();
         eprintln!("{}", self.generation.label());
     }
 
     fn reset_pacing(&mut self) {
         self.video.reset_temporal_history();
+        if let Generation::Nvidia(vfg) = &mut self.generation {
+            vfg.cancel_probe();
+        }
+        self.quality_recovery.interrupt();
         self.output_work = Duration::ZERO;
         self.budget = Default::default();
         self.pending_vfg = None;
@@ -1335,6 +1365,7 @@ impl Playback {
                             }
                             self.video.prepare_flow()?;
                             self.generation = Generation::OpticalFlow;
+                            self.configure_deghost(settings);
                             self.fg_error = None;
                         }
                     }
@@ -1375,8 +1406,20 @@ impl Playback {
             let cost_per_slot = output_cost + pair.capture_work / multiplier;
             let cheaper_vfg = match &self.generation {
                 Generation::Nvidia(vfg) if settings.vfg_rate_priority => match vfg.quality {
-                    Quality::High => Some((Quality::Medium, None)),
-                    Quality::Medium => Some((Quality::Low, None)),
+                    Quality::High | Quality::Medium => {
+                        let reduced_height = self
+                            .video
+                            .hdr_generation_mode()
+                            .zip(self.mode)
+                            .filter(|(work, native)| work.height < native.height)
+                            .map(|(work, _)| work.height);
+                        let lower = if vfg.quality == Quality::High {
+                            Quality::Medium
+                        } else {
+                            Quality::Low
+                        };
+                        Some((lower, reduced_height))
+                    }
                     Quality::Low if self.video.hdr_anchors() => [1080, 720]
                         .into_iter()
                         .find(|&height| height < vfg.height)
@@ -1453,12 +1496,61 @@ impl Playback {
         } else if !pair.missed {
             self.budget.completed();
         }
+        self.recover_vfg_quality(&pair, settings);
         self.present(
             Some(Image::Anchor(pair.anchor.index)),
             Some(pair.anchor.input),
             settings,
             metrics,
         )
+    }
+
+    fn recover_vfg_quality(&mut self, pair: &Scheduled, settings: &Settings) {
+        let Generation::Nvidia(vfg) = &mut self.generation else {
+            return;
+        };
+        let next = match (vfg.quality, settings.quality) {
+            (Quality::Low, Quality::Medium | Quality::High) => Quality::Medium,
+            (Quality::Medium, Quality::High) => Quality::High,
+            _ => return,
+        };
+        let at = Instant::now();
+        let budget = pair.step * settings.fg_budget_percent / 100;
+        let cost = pair.peak_cost + pair.capture_work / pair.slots;
+        let comfortable = settings.vfg_rate_priority
+            && !self.compare
+            && !self.trial.active()
+            && !pair.missed
+            && pair.last_submission.is_some()
+            && self.pending_vfg.is_none()
+            && self.budget.current_limit().is_none()
+            && !cost.is_zero()
+            && cost <= budget.mul_f32(0.58);
+        let ready = self.quality_recovery.observe(at, comfortable);
+        if vfg.probing() {
+            if !ready {
+                vfg.cancel_probe();
+                self.quality_recovery.failed(at);
+                return;
+            }
+            match vfg.adopt_probe() {
+                Ok(true) => {
+                    self.quality_recovery.promoted(at);
+                    eprintln!(
+                        "VFG rate priority: restored {:?} after sustained GPU headroom",
+                        vfg.quality
+                    );
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    self.quality_recovery.failed(at);
+                    eprintln!("VFG quality probe retained {:?} · {e:#}", vfg.quality);
+                }
+            }
+        } else if ready && let Err(e) = vfg.probe(next) {
+            self.quality_recovery.failed(at);
+            eprintln!("VFG quality probe unavailable · {e:#}");
+        }
     }
 
     fn owns_presentation(&self) -> bool {
@@ -1538,6 +1630,7 @@ impl Playback {
             effective.quality = quality;
             let size = height.map_or(String::new(), |h| format!(" with {h}p midpoints"));
             eprintln!("VFG rate priority: using {quality:?}{size} after repeated missed deadlines");
+            self.quality_recovery.demoted(Instant::now());
             self.configure_generation_at(&effective, height);
             self.previous = None;
             self.scheduled = None;
@@ -1971,9 +2064,13 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 Err(e) => ui.notice(&e.to_string()),
             }
         }
-        if let Some(msg) = review.advance(&settings, &replay.sound, playback.video.luid) {
-            ui.notice(&msg);
-            hitch_notice = Some((Instant::now(), msg));
+        if let Some(notice) = review.advance(&settings, &replay.sound, playback.video.luid) {
+            if let Some(path) = notice.file {
+                ui.saved_media(&path, &notice.message);
+            } else {
+                ui.notice(&notice.message);
+            }
+            hitch_notice = Some((Instant::now(), notice.message));
         }
 
         let mut commands = ui.commands();

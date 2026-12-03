@@ -7,7 +7,15 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 unsafe extern "C" {
-    fn vice_encoder_open(context: Handle, w: u32, h: u32, fps: u32, encoder: *mut Handle) -> i32;
+    fn vice_encoder_open(
+        context: Handle,
+        w: u32,
+        h: u32,
+        fps: u32,
+        gop: u32,
+        encoder: *mut Handle,
+    ) -> i32;
+    fn vice_hevc_open(context: Handle, w: u32, h: u32, fps: u32, encoder: *mut Handle) -> i32;
     fn vice_encoder_frame(
         encoder: Handle,
         nv12: *const u8,
@@ -15,6 +23,7 @@ unsafe extern "C" {
         size: *mut u32,
     ) -> i32;
     fn vice_encoder_unlock(encoder: Handle) -> i32;
+    fn vice_encoder_next_idr(encoder: Handle);
     fn vice_encoder_close(encoder: Handle);
 }
 struct Session(Handle);
@@ -24,18 +33,77 @@ impl Drop for Session {
     }
 }
 
+// Owned by one encoding thread. Drop the native session before popping and
+// releasing the CUDA context. Export can repair a partial GOP independently.
+pub(crate) struct H264Encoder {
+    frame_bytes: usize,
+    session: Session,
+    _current: CurrentCuda,
+    _cuda: Cuda,
+}
+impl H264Encoder {
+    pub(crate) fn new(adapter: [u8; 8], w: u32, h: u32, fps: u32, gop: u32) -> Result<Self> {
+        let cuda = Cuda::new(adapter)?;
+        let current = cuda.enter()?;
+        let mut session = Session(ptr::null_mut());
+        check(
+            unsafe { vice_encoder_open(cuda.context, w, h, fps, gop, &mut session.0) },
+            "Opening NVIDIA H.264 encoder",
+        )?;
+        Ok(Self {
+            frame_bytes: (w * h * 3 / 2) as usize,
+            session,
+            _current: current,
+            _cuda: cuda,
+        })
+    }
+
+    pub(crate) fn frame(&mut self, image: &[u8]) -> Result<Vec<u8>> {
+        ensure!(
+            image.len() == self.frame_bytes,
+            "Unexpected NVENC picture size"
+        );
+        self.session.frame(image)
+    }
+    pub(crate) fn start_group(&mut self) {
+        unsafe { vice_encoder_next_idr(self.session.0) }
+    }
+}
+
+impl Session {
+    fn frame(&self, image: &[u8]) -> Result<Vec<u8>> {
+        let mut data = ptr::null();
+        let mut len = 0;
+        check(
+            unsafe { vice_encoder_frame(self.0, image.as_ptr(), &mut data, &mut len) },
+            "Encoding replay picture",
+        )?;
+        let bytes = unsafe { std::slice::from_raw_parts(data, len as usize) }.to_vec();
+        check(
+            unsafe { vice_encoder_unlock(self.0) },
+            "Releasing encoded replay picture",
+        )?;
+        Ok(bytes)
+    }
+}
+
+pub(crate) struct RecordingFrame {
+    pub shot: Shot,
+    pub p010: Option<Arc<[u8]>>,
+}
+
 pub struct Worker {
-    input: SyncSender<Shot>,
+    input: SyncSender<RecordingFrame>,
     output: Receiver<Result<Shot>>,
     dropped: u64,
     encoded: u64,
 }
 impl Worker {
-    pub fn new(luid: [u8; 8], w: u32, h: u32, fps: u32) -> Self {
+    pub fn new(luid: [u8; 8], w: u32, h: u32, fps: u32, memory_saver: bool) -> Self {
         let (input, frames) = sync_channel(3);
         let (tx, output) = sync_channel(4);
         std::thread::spawn(move || {
-            if let Err(err) = encode(luid, w, h, fps, frames, &tx) {
+            if let Err(err) = encode(luid, w, h, fps, memory_saver, frames, &tx) {
                 let _ = tx.send(Err(err));
             }
         });
@@ -46,7 +114,11 @@ impl Worker {
             encoded: 0,
         }
     }
+    #[cfg(test)]
     pub fn poll(&mut self, image: Option<Shot>) -> Result<Option<Shot>> {
+        self.poll_frame(image.map(|shot| RecordingFrame { shot, p010: None }))
+    }
+    pub(crate) fn poll_frame(&mut self, image: Option<RecordingFrame>) -> Result<Option<Shot>> {
         if let Some(shot) = image
             && let Err(TrySendError::Full(_)) = self.input.try_send(shot)
         {
@@ -123,19 +195,17 @@ fn encode(
     w: u32,
     h: u32,
     fps: u32,
-    frames: Receiver<Shot>,
+    memory_saver: bool,
+    frames: Receiver<RecordingFrame>,
     out: &SyncSender<Result<Shot>>,
 ) -> Result<()> {
-    let cuda = Cuda::new(luid)?;
-    let _ctx = cuda.enter()?;
-    let mut encoder = Session(ptr::null_mut());
-    check(
-        unsafe { vice_encoder_open(cuda.context, w, h, fps, &mut encoder.0) },
-        "Opening NVIDIA H.264 encoder",
-    )?;
+    let gop = if memory_saver { (fps / 2).max(1) } else { 1 };
+    let mut encoder = H264Encoder::new(luid, w, h, fps, gop)?;
     eprintln!("NVENC H.264 · {w}×{h} at {fps} FPS");
     let mut thumbnails = SeekThumbnails::default();
-    for mut shot in frames {
+    let mut previous = None;
+    let mut hdr_encoder: Option<Session> = None;
+    for (index, RecordingFrame { mut shot, p010 }) in frames.into_iter().enumerate() {
         ensure!(
             shot.nv12
                 && shot.w == w
@@ -143,23 +213,41 @@ fn encode(
                 && shot.pixels.len() == (w * h * 3 / 2) as usize,
             "Invalid NVENC input"
         );
-        let mut data = ptr::null();
-        let mut len = 0;
-        check(
-            unsafe { vice_encoder_frame(encoder.0, shot.pixels.as_ptr(), &mut data, &mut len) },
-            "Encoding replay picture",
-        )?;
-        let h264 = unsafe { std::slice::from_raw_parts(data, len as usize) }.to_vec();
-        check(
-            unsafe { vice_encoder_unlock(encoder.0) },
-            "Releasing encoded replay picture",
-        )?;
+        let h264 = encoder.frame(&shot.pixels)?;
+        let hdr_hevc = if let Some(pixels) = p010 {
+            ensure!(
+                pixels.len() == (w * h * 3) as usize,
+                "Invalid P010 recording frame"
+            );
+            if hdr_encoder.is_none() {
+                let mut hevc = Session(ptr::null_mut());
+                check(
+                    unsafe { vice_hevc_open(encoder._cuda.context, w, h, fps, &mut hevc.0) },
+                    "Opening the 10-bit NVIDIA HEVC encoder",
+                )?;
+                eprintln!("NVENC HEVC Main10 · {w}×{h} at {fps} FPS · PQ BT.2020");
+                hdr_encoder = Some(hevc);
+            }
+            Some(hdr_encoder.as_ref().unwrap().frame(&pixels)?)
+        } else {
+            None
+        };
         thumbnails.attach(&mut shot);
         shot.encoded = Some(Arc::new(AccessUnit {
             width: w,
             height: h,
             h264,
+            hdr_hevc,
+            previous: if index.is_multiple_of(gop as usize) {
+                None
+            } else {
+                previous.take()
+            },
+            adapter: luid,
         }));
+        if memory_saver {
+            previous = shot.encoded.clone();
+        }
         if out.send(Ok(shot)).is_err() {
             break;
         }
@@ -184,6 +272,7 @@ mod tests {
                 width: 640,
                 height: 360,
                 h264: vec![i],
+                ..Default::default()
             });
             let mut shot = Shot {
                 time,

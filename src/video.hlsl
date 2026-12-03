@@ -248,6 +248,42 @@ float4 synthesize(Vertex vertex) : SV_Target {
     return float4(lerp(anchor, lerp(previous, current, t), confidence), 1);
 }
 
+// Blended double edges resemble the same mixture of two endpoint colors over a
+// small patch. A genuinely translated edge usually disagrees with that mixture.
+float3 colorAt(Texture2D<float4> tex, float2 uv) {
+    return tex.SampleLevel(smoothSampler, uv, 0).rgb;
+}
+float channelMax(float3 c) { return max(c.r, max(c.g, c.b)); }
+float4 suppressGhost(Vertex v) : SV_Target {
+    float2 uv = v.uv;
+    float3 result = colorAt(image0, uv);
+    float3 a = colorAt(image1, uv);
+    float3 b = colorAt(motionField, uv);
+    float3 delta = b - a;
+    float span = channelMax(abs(delta));
+    [branch] if (span < 0.075) return float4(result, 1);
+    float mixAtPixel = saturate(dot(result - a, delta) / max(dot(delta, delta), 1e-6));
+    float interior = smoothstep(0.08, 0.22, min(mixAtPixel, 1.0 - mixAtPixel));
+    [branch] if (interior <= 0) return float4(result, 1);
+    float error = channelMax(abs(result - lerp(a, b, mixAtPixel)));
+    float edge = 0;
+    [unroll] for (int i = 0; i < 4; ++i) {
+        float2 dir = i == 0 ? float2(1,0) : i == 1 ? float2(0,1) :
+                     i == 2 ? float2(-1,0) : float2(0,-1);
+        float2 p = uv + dir * 2.0 / size;
+        float3 aa = colorAt(image1, p);
+        float3 bb = colorAt(motionField, p);
+        float3 predicted = colorAt(image0, p);
+        error = max(error, channelMax(abs(predicted - lerp(aa, bb, mixAtPixel))));
+        edge = max(edge, max(channelMax(abs(aa - a)), channelMax(abs(bb - b))));
+    }
+    float likelyGhost = interior * smoothstep(0.075, 0.18, span)
+        * smoothstep(0.035, 0.12, edge)
+        * (1 - smoothstep(0.025, 0.11, error / max(span, 0.20)));
+    float3 nearer = asfloat(inputFormat) < 0.5 ? a : b;
+    return float4(lerp(result, nearer, likelyGhost * (options / 100.0)), 1);
+}
+
 float2 exportMotion(Vertex vertex) : SV_Target {
     float2 grid = ceil(size / 16);
     return -2 * motionField.SampleLevel(smoothSampler, vertex.position.xy / (grid * 16), 0).xy;

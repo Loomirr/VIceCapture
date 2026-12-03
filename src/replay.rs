@@ -5,7 +5,7 @@ pub(crate) use compression::ThumbnailCompressor;
 #[path = "replay_mp4.rs"]
 mod mp4;
 use anyhow::{Context, Result, ensure};
-pub(crate) use mp4::IntraDecoder;
+pub(crate) use mp4::H264Decoder;
 use std::{
     collections::VecDeque,
     fs::{self, File},
@@ -26,6 +26,8 @@ pub(crate) fn verify_slow_export(file: &Path, factor: u32) -> Result<()> {
 pub(crate) fn verify_export(file: &Path) -> Result<()> {
     mp4::verify(file)
 }
+#[cfg(test)]
+pub(crate) use mp4::media_tests::verify_memory_saver;
 const FPS: u32 = 15;
 #[cfg(test)]
 const PERIOD: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
@@ -40,10 +42,16 @@ pub struct Shot {
     pub nv12: bool,
     pub encoded: Option<Arc<AccessUnit>>,
 }
+#[derive(Default)]
 pub struct AccessUnit {
     pub width: u32,
     pub height: u32,
     pub h264: Vec<u8>,
+    pub hdr_hevc: Option<Vec<u8>>,
+    // A trim or seek can outlive the ring's leading keyframe. A short, closed
+    // GOP owns only its required references, never the rest of the timeline.
+    pub previous: Option<Arc<AccessUnit>>,
+    pub adapter: [u8; 8],
 }
 impl Shot {
     fn capture(f: &Frame, full: bool) -> Result<Self> {
@@ -374,6 +382,8 @@ pub struct CaptureOptions {
     pub hd: bool,
     pub nvenc: bool,
     pub record_90: bool,
+    pub hdr: bool,
+    pub memory_saver: bool,
     pub effects: bool,
     pub before: u32,
     pub after: u32,
@@ -388,6 +398,8 @@ impl CaptureOptions {
             },
             nvenc: s.replay_nvenc,
             record_90: s.replay_nvenc && s.nvenc_fps == 90,
+            hdr: s.replay_hdr && s.replay_nvenc && s.replay_effects,
+            memory_saver: s.replay_nvenc && s.replay_memory_saver,
             hd: s.replay_hd,
             effects: s.replay_effects,
             before: if s.replay_nvenc {
@@ -464,11 +476,11 @@ impl Replay {
         Ok(())
     }
     pub fn push(&mut self, mut shot: Shot) {
-        if self
-            .frames
-            .back()
-            .is_some_and(|s| (s.w, s.h) != (shot.w, shot.h))
-        {
+        if self.frames.back().is_some_and(|s| {
+            (s.w, s.h) != (shot.w, shot.h)
+                || s.encoded.as_ref().is_some_and(|p| p.hdr_hevc.is_some())
+                    != shot.encoded.as_ref().is_some_and(|p| p.hdr_hevc.is_some())
+        }) {
             self.frames.clear();
             self.compression = None;
             self.seen_through = None;
@@ -487,7 +499,10 @@ impl Replay {
             if let (Some(previous), Some(current)) = (&prev.encoded, &shot.encoded)
                 && (previous.width, previous.height) == (current.width, current.height)
                 && !Arc::ptr_eq(previous, current)
+                && previous.previous.is_none()
+                && current.previous.is_none()
                 && previous.h264 == current.h264
+                && previous.hdr_hevc == current.hdr_hevc
             {
                 shot.encoded = Some(previous.clone());
             }
@@ -766,13 +781,33 @@ impl Snapshot {
             SERIAL.fetch_add(1, Ordering::Relaxed),
             ext
         );
-        let dest = folder.join(name);
+        let hdr = clip
+            && slow.is_none()
+            && self
+                .frames
+                .first()
+                .and_then(|f| f.encoded.as_ref())
+                .is_some_and(|p| p.hdr_hevc.is_some());
+        let stem = name.strip_suffix(".mp4").unwrap_or(&name);
+        let hdr_dest = folder.join(format!("{stem}-HDR.mp4"));
+        let hdr_tmp = hdr_dest.with_extension("partial.mp4");
+        let dest = if hdr {
+            folder.join(format!("{stem}-SDR.mp4"))
+        } else {
+            folder.join(name)
+        };
         let tmp = dest.with_extension(format!("partial.{ext}"));
         let file = File::create_new(&tmp)?;
+        let mut hdr_staged = false;
         let result = (|| {
             if clip {
                 drop(file);
-                mp4::save(self, &tmp, slow)?;
+                mp4::save(self, &tmp, slow, false)?;
+                if hdr {
+                    drop(File::create_new(&hdr_tmp)?);
+                    hdr_staged = true;
+                    mp4::save(self, &hdr_tmp, None, true)?;
+                }
             } else {
                 let mut w = BufWriter::new(file);
                 bmp(
@@ -786,10 +821,20 @@ impl Snapshot {
                 "Slow-motion export canceled"
             );
             fs::rename(&tmp, &dest)?;
+            if hdr {
+                if let Err(error) = fs::rename(&hdr_tmp, &hdr_dest) {
+                    let _ = fs::remove_file(&dest);
+                    return Err(error.into());
+                }
+                return Ok(hdr_dest);
+            }
             Ok(dest)
         })();
         if result.is_err() {
             let _ = fs::remove_file(tmp);
+            if hdr_staged {
+                let _ = fs::remove_file(hdr_tmp);
+            }
         }
         result
     }
@@ -857,6 +902,8 @@ mod tests {
                 seconds: 5,
                 nvenc: false,
                 record_90: false,
+                hdr: false,
+                memory_saver: false,
                 hd: true,
                 effects: true,
                 before,
@@ -1098,6 +1145,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 h264: vec![value; 100],
+                ..Default::default()
             }));
             ring.push(shot);
         }

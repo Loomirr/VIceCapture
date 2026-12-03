@@ -302,7 +302,7 @@ impl Playback {
             format!("Unavailable · {err}")
         } else {
             format!(
-                "{}p{} · {} · {} s buffer",
+                "{}p{} · {}{} · {} s buffer",
                 if record.nvenc {
                     1080
                 } else if record.hd {
@@ -317,6 +317,13 @@ impl Playback {
                     "Enhanced"
                 } else {
                     "Clean capture"
+                },
+                if record.hdr && self.video.output_hdr() != crate::config::Hdr::Off {
+                    " · HDR + SDR"
+                } else if record.hdr {
+                    " · SDR (HDR preview inactive)"
+                } else {
+                    ""
                 },
                 record.seconds
             )

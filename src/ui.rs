@@ -2,6 +2,7 @@ mod devices;
 mod fields;
 mod footer;
 mod hud;
+mod media_notice;
 mod panel;
 pub mod rewind;
 use crate::chrome;
@@ -220,6 +221,7 @@ impl View {
 }
 
 struct Shared {
+    media_notice: media_notice::MediaNotice,
     watch_until: Cell<Option<Instant>>,
     display_dirty: Cell<bool>,
     monitor: Cell<HMONITOR>,
@@ -241,6 +243,7 @@ struct Shared {
 impl Shared {
     fn new(settings: &Settings) -> Self {
         Self {
+            media_notice: Default::default(),
             watch_until: Cell::new(None),
             display_dirty: Cell::new(true),
             monitor: Cell::default(),
@@ -579,7 +582,19 @@ impl Ui {
         }
     }
 
+    pub fn saved_media(&self, path: &std::path::Path, message: &str) {
+        self.notice(message);
+        if self.shared.media_notice.show(self.window, path).is_ok() {
+            unsafe {
+                if let Ok(status) = GetDlgItem(Some(self.window), NOTICE) {
+                    let _ = ShowWindow(status, SW_HIDE);
+                }
+            }
+        }
+    }
+
     pub fn notice(&self, message: &str) {
+        self.shared.media_notice.dismiss(self.window);
         let caption: Vec<u16> = format!("VIce Capture · {message}")
             .encode_utf16()
             .chain([0])
@@ -1228,6 +1243,11 @@ unsafe extern "system" fn main_proc(
 ) -> LRESULT {
     unsafe {
         let shared = window_data(window, message, lparam);
+        if let Some(result) =
+            shared.and_then(|s| s.media_notice.message(window, message, wparam, lparam))
+        {
+            return result;
+        }
         match message {
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
                 if let Some(shared) = shared {

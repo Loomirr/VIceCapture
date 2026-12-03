@@ -321,10 +321,12 @@ pub struct Settings {
     pub replay_hd: bool,
     pub replay_nvenc: bool,
     pub nvenc_fps: u32,
+    pub replay_memory_saver: bool,
     pub nvenc_history: u32,
     pub nvenc_before: u32,
     pub nvenc_after: u32,
     pub replay_effects: bool,
+    pub replay_hdr: bool,
     pub clip_before: u32,
     pub clip_after: u32,
     pub media_folder: String,
@@ -403,12 +405,16 @@ pub struct Settings {
     pub duplicate_threshold: f32,
     pub fg_budget_percent: u32,
     pub fg_scene_detection: bool,
+    pub fg_deghost_strength: u32,
     pub window_width: u32,
     pub window_height: u32,
     pub overlay_position: BarPosition,
     pub overlay_timeout_ms: u64,
 }
 
+pub const fn default_deghost_strength() -> u32 {
+    55
+}
 pub const fn default_neural_strength() -> u32 {
     50
 }
@@ -451,10 +457,12 @@ impl Default for Settings {
             replay_hd: false,
             replay_nvenc: false,
             nvenc_fps: 60,
+            replay_memory_saver: false,
             nvenc_history: 30,
             nvenc_before: 20,
             nvenc_after: 5,
             replay_effects: false,
+            replay_hdr: false,
             clip_before: 8,
             clip_after: 2,
             media_folder: String::new(),
@@ -531,6 +539,7 @@ impl Default for Settings {
             duplicate_threshold: 0.16,
             fg_budget_percent: 100,
             fg_scene_detection: true,
+            fg_deghost_strength: default_deghost_strength(),
             window_width: 860,
             window_height: 560,
             overlay_position: BarPosition::Bottom,
@@ -919,7 +928,8 @@ impl Args {
         );
         ensure!(
             (2..=8).contains(&settings.fg_multiplier)
-                && (25..=100).contains(&settings.fg_budget_percent),
+                && (25..=100).contains(&settings.fg_budget_percent)
+                && settings.fg_deghost_strength <= 100,
             "Invalid frame generation multiplier or budget"
         );
         ensure!(
