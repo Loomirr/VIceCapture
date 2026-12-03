@@ -2,6 +2,15 @@ use super::*;
 use crate::replay::{CaptureOptions, Shot};
 use std::{collections::VecDeque, time::Instant};
 
+pub(crate) enum ReplaySource {
+    Capture,
+    Preview {
+        area: D3D11_VIEWPORT,
+        generated: bool,
+        sdr_in_hdr: bool,
+    },
+}
+
 pub(super) struct Tap {
     size: (u32, u32),
     encoder: Option<crate::nvidia::encoder::Worker>,
@@ -204,9 +213,12 @@ impl Video {
         self.tap = None;
         self.replay_view = None;
     }
-    pub fn queue_replay(&mut self, time: Instant, area: Option<D3D11_VIEWPORT>, generated: bool) {
+    pub fn queue_replay(&mut self, time: Instant, source: ReplaySource) {
         let opt = self.replay_options;
-        if !opt.gpu() || opt.effects != area.is_some() || self.frames.is_none() {
+        if !opt.gpu()
+            || opt.effects != matches!(source, ReplaySource::Preview { .. })
+            || self.frames.is_none()
+        {
             return;
         }
         if self.tap.as_ref().is_some_and(|t| {
@@ -220,6 +232,20 @@ impl Video {
         }) {
             return;
         }
+        let (area, generated) = match source {
+            ReplaySource::Capture => (None, false),
+            ReplaySource::Preview {
+                area,
+                generated,
+                sdr_in_hdr,
+            } => {
+                // Tone mapping is only needed for pictures accepted by the SDR encoder.
+                if self.native_hdr_active() {
+                    self.stage_native_replay(sdr_in_hdr);
+                }
+                (Some(area), generated)
+            }
+        };
         let result = (|| -> Result<()> {
             if area.is_some() && self.replay_view.is_none() {
                 unsafe {

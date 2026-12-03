@@ -65,6 +65,16 @@ impl Monitor {
     }
 }
 
+pub fn working_set_bytes() -> Option<u64> {
+    let mut process = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut process, process.cb) }
+        .as_bool()
+        .then_some(process.WorkingSetSize as u64)
+}
+
 fn system_sample(previous: &mut Option<(u64, u64)>) -> Sample {
     unsafe {
         let mut sample = Sample::default();
@@ -78,13 +88,7 @@ fn system_sample(previous: &mut Option<(u64, u64)>) -> Sample {
                 memory.ullTotalPhys,
             ));
         }
-        let mut process = PROCESS_MEMORY_COUNTERS {
-            cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-            ..Default::default()
-        };
-        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut process, process.cb).as_bool() {
-            sample.working_set = Some(process.WorkingSetSize as u64);
-        }
+        sample.working_set = working_set_bytes();
         let mut idle = FILETIME::default();
         let mut kernel = FILETIME::default();
         let mut user = FILETIME::default();

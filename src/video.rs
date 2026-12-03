@@ -35,6 +35,7 @@ mod scene;
 mod temporal;
 mod treatment;
 pub use compare::Comparison;
+pub(crate) use replay::ReplaySource;
 pub use scene::Signature;
 pub mod neural;
 
@@ -1084,7 +1085,7 @@ impl Video {
                 let output = (width.round().max(1.) as u32, height.round().max(1.) as u32);
                 let upscale = scale == Scale::Fsr1
                     && (output.0 > texture_size.width || output.1 > texture_size.height);
-                let options = match scale {
+                let mut options = match scale {
                     Scale::Nearest => 0,
                     Scale::Linear | Scale::Fsr1 | Scale::Fsr31 | Scale::Nis => 1,
                     Scale::Sharp => 2,
@@ -1108,8 +1109,13 @@ impl Video {
                         ));
                     }
                     let (easu, rcas) = self.fsr.as_ref().unwrap();
-                    let source = if (texture_size.width, texture_size.height) == output {
+                    let source = if !upscale {
                         self.fsr_target = None;
+                        if (texture_size.width, texture_size.height) != output {
+                            // Sample the reduced picture on its final pixel grid inside RCAS.
+                            options = 3;
+                            (texture_size.width, texture_size.height) = output;
+                        }
                         texture.view.clone()
                     } else {
                         if self
@@ -1128,15 +1134,9 @@ impl Video {
                             ));
                         }
                         let scratch = &self.fsr_target.as_ref().unwrap().0;
-                        let resize = if upscale {
-                            self.set_constants(texture_size, output.0, output.1);
-                            easu
-                        } else {
-                            self.set_constants(texture_size, 0, 1);
-                            &self.blit
-                        };
+                        self.set_constants(texture_size, output.0, output.1);
                         self.draw(
-                            resize,
+                            easu,
                             &scratch.target,
                             std::slice::from_ref(&texture.view),
                             full_view(output.0, output.1),
@@ -1232,13 +1232,15 @@ impl Video {
                     self.retain_hud(i, &surface, viewport, encoding);
                 }
                 if native {
-                    self.stage_native_replay(sdr_picture);
                     self.update_native_status(output, requested_scale, scale);
                 }
                 self.queue_replay(
                     std::time::Instant::now(),
-                    Some(viewport),
-                    image == Image::Generated,
+                    ReplaySource::Preview {
+                        area: viewport,
+                        generated: image == Image::Generated,
+                        sdr_in_hdr: sdr_picture,
+                    },
                 );
                 if let Some(split) = compare
                     && let Some((latest, _, _)) = self.last_upload

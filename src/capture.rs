@@ -854,7 +854,7 @@ impl Inbox {
             update: Mutex::new(None),
         });
         let worker = inbox.clone();
-        inbox.track(&settings);
+        inbox.track(&settings, false);
         let handle = thread::Builder::new()
             .name("hdmi-capture".into())
             .spawn(move || {
@@ -879,8 +879,9 @@ impl Inbox {
         self.event.signal();
     }
 
-    pub fn track(&self, settings: &Settings) {
-        let t = if (settings.stats && settings.hud_timing)
+    pub fn track(&self, settings: &Settings, observing: bool) {
+        let t = if observing
+            || (settings.stats && settings.hud_timing)
             || (settings.framegen
                 && (settings.target_fps.fps().is_some()
                     || settings.cadence == crate::config::Cadence::Deduplicate))
@@ -1280,7 +1281,16 @@ mod tests {
             latest: Mutex::default(),
             update: Mutex::default(),
         };
-        inbox.track(&settings);
+        let hidden_hud = Settings {
+            stats: false,
+            ..settings.clone()
+        };
+        inbox.track(&hidden_hud, true);
+        let threshold = || f32::from_bits(inbox.signature_threshold.load(Ordering::Relaxed));
+        assert!(threshold().is_finite());
+        inbox.track(&hidden_hud, false);
+        assert!(threshold().is_nan());
+        inbox.track(&settings, false);
         let mode = Mode::pattern(&settings);
         let mut previous = None;
         let start = Instant::now();

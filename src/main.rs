@@ -268,10 +268,10 @@ struct Scheduled {
 
 impl Scheduled {
     fn wake(&self) -> Instant {
-        // Later timesteps can reuse the pair and its motion field. Prepare at most half
-        // a slot early, then hold the one generated surface until presentation is due.
+        // Once the preceding image was submitted, the existing surface can prepare
+        // the next timestep. Present still waits for its own target time.
         if self.index > 1 && self.index < self.slots && self.generated_ready.is_none() {
-            self.when - self.peak_cost.min(self.step / 2)
+            self.when - self.peak_cost.min(self.step)
         } else {
             self.when
         }
@@ -1225,10 +1225,17 @@ impl Playback {
                 pair.peak_cost = pair.peak_cost.max(cost + output_reserve);
                 match result {
                     Ok(()) => {
+                        if pair.flow_ready {
+                            self.budget.measure_warm(cost);
+                        }
                         pair.flow_ready = true;
-                        pair.generated_ready = ((start >= pair.when || cost <= budget)
-                            && Instant::now() < cutoff)
-                            .then_some(cost);
+                        let finish_by = pacing::inference_deadline(
+                            start,
+                            cutoff,
+                            pair.step,
+                            settings.fg_budget_percent,
+                        );
+                        pair.generated_ready = (Instant::now() < finish_by).then_some(cost);
                     }
                     Err(error) => {
                         pair.flow_ready = false;
@@ -1287,22 +1294,27 @@ impl Playback {
             // Count measured work, excluding time waiting for capture or presentation.
             let output_cost = pair.peak_cost.max(output_reserve);
             let cost_per_slot = output_cost + pair.capture_work / multiplier;
+            let cheaper_vfg = match &self.generation {
+                Generation::Nvidia(vfg) if settings.vfg_rate_priority => match vfg.quality {
+                    Quality::High => Some((Quality::Medium, None)),
+                    Quality::Medium => Some((Quality::Low, None)),
+                    Quality::Low if self.video.hdr_anchors() => [1080, 720]
+                        .into_iter()
+                        .find(|&height| height < vfg.height)
+                        .map(|height| (Quality::Low, Some(height))),
+                    Quality::Low => None,
+                },
+                _ => None,
+            };
             if !pair.missed
                 && !cost_per_slot.is_zero()
-                && self.budget.overloaded(cost_per_slot, budget)
+                && self.budget.overloaded(
+                    cost_per_slot,
+                    budget,
+                    cheaper_vfg.is_some() && settings.target_fps.fps().is_some(),
+                )
             {
-                self.pending_vfg = match &self.generation {
-                    Generation::Nvidia(vfg) if settings.vfg_rate_priority => match vfg.quality {
-                        Quality::High => Some((Quality::Medium, None)),
-                        Quality::Medium => Some((Quality::Low, None)),
-                        Quality::Low if self.video.hdr_anchors() => [1080, 720]
-                            .into_iter()
-                            .find(|&height| height < vfg.height)
-                            .map(|height| (Quality::Low, Some(height))),
-                        Quality::Low => None,
-                    },
-                    _ => None,
-                };
+                self.pending_vfg = cheaper_vfg;
                 if self.pending_vfg.is_none()
                     && (pair.capture_work.is_zero() || cost_per_slot > budget)
                 {
@@ -1316,6 +1328,11 @@ impl Playback {
             // timestep one full slot with those resources warm before skipping the rest.
             let now = Instant::now();
             let retry_warm = pair.index == 1 && pair.flow_ready;
+            let next_cost = if pair.flow_ready {
+                self.budget.warm_cost(cost)
+            } else {
+                cost
+            };
             while pair.index < multiplier {
                 metrics.skip(1);
                 pair.index += 1;
@@ -1327,7 +1344,7 @@ impl Playback {
                     && self.pending_vfg.is_none()
                     && !matches!(self.generation, Generation::Off)
                     && pacing::can_submit(now, pair.when, output_reserve, next_cutoff)
-                    && (now.max(pair.wake()) + cost + output_reserve < next_cutoff
+                    && (now.max(pair.wake()) + next_cost + output_reserve < next_cutoff
                         || (retry_warm && now <= pair.when))
                 {
                     self.scheduled = Some(pair);
@@ -2298,7 +2315,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 }
                 redraw = true;
             }
-            inbox.track(&settings);
+            inbox.track(&settings, ui.observing());
             if was_tracking != (settings.stats && settings.hud_timing) {
                 metrics.reset_rates(inbox.counts());
             }
@@ -2389,7 +2406,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                             audio.set(next.volume, muted, next.audio_delay_ms, next.night_strength);
                         }
                         settings = next;
-                        inbox.track(&settings);
+                        inbox.track(&settings, ui.observing());
                         println!("Input profile · {}", settings.profiles[i].name);
                         if let Some(panel) = &mut ui.panel {
                             panel.saved(&settings)?;
@@ -2593,7 +2610,9 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                         });
                     }
                 }
-                playback.video.queue_replay(frame.received, None, false);
+                playback
+                    .video
+                    .queue_replay(frame.received, video::ReplaySource::Capture);
                 if settings.replay_effects && settings.replay_seconds > 0 {
                     replay.hold(frame.received);
                 }
@@ -2691,6 +2710,23 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 };
             });
             let setup = playback.setup_summary(&settings, &ui.current_view(), waiting, rates);
+            let observing = ui.observing();
+            inbox.track(&settings, observing);
+            if observing {
+                ui.publish_reading(
+                    rates,
+                    if waiting {
+                        "Waiting for capture"
+                    } else {
+                        &setup.headline
+                    },
+                    &playback.generation_status(&settings),
+                    playback.output_limits(&settings, rates),
+                    playback.refresh,
+                );
+            } else {
+                ui.clear_reading();
+            }
             if args.background_test && setup.headline != ui.current_view().setup.headline {
                 println!("Live setup · {}", setup.headline);
             }

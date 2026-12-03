@@ -86,6 +86,7 @@ impl GapHistory {
 
 #[derive(Clone, Copy)]
 pub struct FrameRates {
+    pub p95_ms: Option<f64>,
     pub input: f64,
     pub game: Option<f64>,
     pub output: f64,
@@ -261,8 +262,8 @@ impl Stats {
                     .saturating_duration_since(entry.input.arrival)
             })
             .collect();
-        let lag = percentile(&mut sample, 0.95)
-            .map_or("—".to_owned(), |lag| format!("{:.1} ms", ms(lag)));
+        let p95_ms = percentile(&mut sample, 0.95).map(ms);
+        let lag = p95_ms.map_or("—".to_owned(), |ms| format!("{ms:.1} ms"));
         let seconds = elapsed.as_secs_f64();
         let counts = counts();
         let received = counts.received.saturating_sub(self.last_counts.received);
@@ -286,6 +287,7 @@ impl Stats {
         self.window = Instant::now();
         Some((
             FrameRates {
+                p95_ms,
                 input: capture,
                 game,
                 output: fps,

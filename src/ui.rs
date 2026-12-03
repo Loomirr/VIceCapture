@@ -43,6 +43,9 @@ const FOOTER: PCWSTR = w!("ViceCapture.Footer");
 const VIDEO: PCWSTR = w!("ViceCapture.Video");
 const VOLUME_EDIT: i32 = 71;
 const NOTICE: i32 = 79;
+// Local gameplay monitor. The observer renews its subscription while attached.
+const WATCH_READING: u32 = WM_APP + 0x170;
+const READING_ID: i32 = 81;
 // Win32 static control styles SS_CENTER, SS_CENTERIMAGE and SS_NOPREFIX.
 const NOTICE_STYLE: WINDOW_STYLE = WINDOW_STYLE(1 | 0x200 | 0x80);
 const BLACK: COLORREF = rgb(17, 15, 24);
@@ -217,6 +220,7 @@ impl View {
 }
 
 struct Shared {
+    watch_until: Cell<Option<Instant>>,
     view: RefCell<View>,
     commands: RefCell<Vec<Command>>,
     dragging: Cell<bool>,
@@ -235,6 +239,7 @@ struct Shared {
 impl Shared {
     fn new(settings: &Settings) -> Self {
         Self {
+            watch_until: Cell::new(None),
             view: RefCell::new(View::new(settings)),
             commands: RefCell::default(),
             dragging: Cell::default(),
@@ -267,6 +272,8 @@ pub struct Ui {
     footer_rect: RECT,
     footer_visible: bool,
     hud: HWND,
+    reading: HWND,
+    sample_id: Cell<u64>,
     shared: Box<Shared>,
     placement: Option<WINDOWPLACEMENT>,
     last_pointer: POINT,
@@ -368,6 +375,20 @@ impl Ui {
             };
             let windows = (|| -> Result<_> {
                 let clip = child(window, VIDEO, true)?;
+                let reading = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_CHILD,
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(window),
+                    Some(HMENU(READING_ID as _)),
+                    Some(instance),
+                    None,
+                )?;
                 Ok((
                     popup(CONTROLS)?,
                     popup(HUD)?,
@@ -375,9 +396,10 @@ impl Ui {
                     child(clip, VIDEO, true)?,
                     child(window, CONTROLS, false)?,
                     child(window, FOOTER, false)?,
+                    reading,
                 ))
             })();
-            let (toolbar, hud, video_clip, video_window, dock, footer) = match windows {
+            let (toolbar, hud, video_clip, video_window, dock, footer, reading) = match windows {
                 Ok(windows) => windows,
                 Err(error) => {
                     let _ = DestroyWindow(window);
@@ -427,6 +449,8 @@ impl Ui {
                 footer_visible: false,
                 dock,
                 hud,
+                reading,
+                sample_id: Cell::new(0),
                 shared,
                 placement: None,
                 last_pointer: POINT::default(),
@@ -450,6 +474,40 @@ impl Ui {
 
     pub fn current_view(&self) -> std::cell::Ref<'_, View> {
         self.shared.view.borrow()
+    }
+    pub fn observing(&self) -> bool {
+        self.shared
+            .watch_until
+            .get()
+            .is_some_and(|until| Instant::now() < until)
+    }
+    pub fn clear_reading(&self) {
+        if self.sample_id.replace(0) != 0 {
+            unsafe {
+                let _ = SetWindowTextW(self.reading, w!(""));
+            }
+        }
+    }
+    pub fn publish_reading(
+        &self,
+        rates: crate::timing::FrameRates,
+        effects: &str,
+        motion: &str,
+        limits: crate::setup::OutputLimits,
+        refresh: u32,
+    ) {
+        let id = self.sample_id.get().wrapping_add(1);
+        self.sample_id.set(id);
+        let sample = serde_json::json!({
+            "sample": id, "input": rates.input, "game": rates.game, "output": rates.output,
+            "generated": rates.generated, "skipped": rates.skipped, "p95_ms": rates.p95_ms,
+            "effects": effects, "motion": motion,
+            "working_set_bytes": crate::telemetry::working_set_bytes(),
+            "display_limit_hz": limits.display.then_some(refresh), "gpu_limit_x": limits.gpu
+        });
+        unsafe {
+            let _ = SetWindowTextW(self.reading, PCWSTR(wide(&sample.to_string()).as_ptr()));
+        }
     }
     pub fn view(&self, update: impl FnOnce(&mut View)) {
         update(&mut self.shared.view.borrow_mut());
@@ -1163,6 +1221,14 @@ unsafe extern "system" fn main_proc(
     unsafe {
         let shared = window_data(window, message, lparam);
         match message {
+            WATCH_READING => {
+                if let Some(shared) = shared {
+                    shared
+                        .watch_until
+                        .set(Some(Instant::now() + Duration::from_secs(4)));
+                }
+                return LRESULT(0);
+            }
             WM_TIMER if wparam.0 == NOTICE as usize => {
                 let _ = KillTimer(Some(window), NOTICE as usize);
                 if let Ok(h) = GetDlgItem(Some(window), NOTICE) {
@@ -2030,6 +2096,46 @@ fn draw_hud(canvas: &Canvas, view: &View) {
 #[cfg(test)]
 mod framing_tests {
     use super::*;
+
+    #[test]
+    fn gameplay_monitor_reads_a_fresh_sample_with_the_hud_closed() -> Result<()> {
+        let settings = Settings {
+            stats: false,
+            ..Settings::default()
+        };
+        let ui = Ui::create(&settings, None)?;
+        assert!(!ui.observing());
+        unsafe {
+            SendMessageW(ui.window, WATCH_READING, None, None);
+        }
+        assert!(ui.observing());
+        let rates = crate::timing::FrameRates {
+            input: 60.,
+            game: Some(30.),
+            output: 90.,
+            generated: 60.,
+            skipped: 0.,
+            p95_ms: Some(12.5),
+        };
+        ui.publish_reading(rates, "1440p60 SDR", "VFG High", Default::default(), 120);
+        let mut buf = [0u16; 2048];
+        let len = unsafe { GetWindowTextW(GetDlgItem(Some(ui.window), READING_ID)?, &mut buf) };
+        let json: serde_json::Value =
+            serde_json::from_str(&String::from_utf16(&buf[..len as usize])?)?;
+        assert_eq!(json["game"], 30.);
+        assert_eq!(json["output"], 90.);
+        assert_eq!(json["p95_ms"], 12.5);
+        assert_eq!(json["motion"], "VFG High");
+        assert_eq!(json["sample"], 1);
+        assert!(json["display_limit_hz"].is_null());
+        assert!(json["working_set_bytes"].as_u64().is_some_and(|n| n > 0));
+        assert!(!ui.hud_visible);
+        ui.shared.watch_until.set(Some(Instant::now()));
+        assert!(!ui.observing());
+        ui.clear_reading();
+        assert_eq!(unsafe { GetWindowTextW(ui.reading, &mut buf) }, 0);
+        Ok(())
+    }
 
     #[test]
     fn closing_a_hidden_window_retains_its_normal_placement() -> Result<()> {

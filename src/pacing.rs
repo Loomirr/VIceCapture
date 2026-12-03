@@ -17,6 +17,19 @@ pub fn can_submit(ready: Instant, due: Instant, output_work: Duration, deadline:
     ready.max(due) + output_work < deadline
 }
 
+pub fn inference_deadline(
+    start: Instant,
+    cutoff: Instant,
+    slot: Duration,
+    percent: u32,
+) -> Instant {
+    if percent < 100 {
+        cutoff.min(start + slot * percent / 100)
+    } else {
+        cutoff
+    }
+}
+
 /// Bound late source processing to this input period. Reserve room to display
 /// each remaining picture before the next real input is due.
 pub struct RecoveryWindow {
@@ -77,11 +90,9 @@ impl TargetPacing {
             self.remainder = 0.0;
             return None;
         }
-        let period = if (ticks - ticks.round()).abs() <= 0.18 {
-            nominal.as_secs_f64() * ticks.round()
-        } else {
-            observed.as_secs_f64()
-        };
+        // Sum the actual source PTS for an FPS target. Rounding a slightly slow
+        // two-tick pair to 1/30 s on every capture permanently loses that time.
+        let period = observed.as_secs_f64();
         let mut slots = match rate {
             OutputRate::Target(fps) => period * f64::from(fps),
             OutputRate::Fixed(multiplier) => f64::from(multiplier),
@@ -89,8 +100,8 @@ impl TargetPacing {
         if refresh != 0 {
             slots = slots.min(period * f64::from(refresh));
         }
-        // Keep 59.94/29.97 feeds on the same stable cadence as 60/30.
-        if (slots - slots.round()).abs() < 0.012 {
+        // Fixed multipliers stay stable across the 59.94/60 family of clocks.
+        if matches!(rate, OutputRate::Fixed(_)) && (slots - slots.round()).abs() < 0.012 {
             slots = slots.round();
         }
         let total = slots.clamp(0.0, 8.0) + self.remainder;
@@ -108,6 +119,8 @@ impl TargetPacing {
 pub struct InferenceBudget {
     pressure: u8,
     empty_pairs: u8,
+    costly_misses: u64,
+    warm_inference: Option<Duration>,
     temporary_limit: Option<(u32, Instant)>,
 }
 
@@ -128,10 +141,19 @@ impl InferenceBudget {
 
     pub fn completed(&mut self) {
         self.pressure = self.pressure.saturating_sub(1);
+        self.costly_misses <<= 1;
     }
 
     pub fn generated(&mut self) {
         self.empty_pairs = 0;
+    }
+
+    pub fn measure_warm(&mut self, cost: Duration) {
+        self.warm_inference = Some(self.warm_inference.map_or(cost, |old| (old * 3 + cost) / 4));
+    }
+
+    pub fn warm_cost(&self, first_dispatch: Duration) -> Duration {
+        self.warm_inference.unwrap_or(first_dispatch)
     }
 
     pub fn missed_all(&mut self, slots: u32, work: Duration, budget: Duration, now: Instant) {
@@ -149,7 +171,12 @@ impl InferenceBudget {
         }
     }
 
-    pub fn overloaded(&mut self, cost: Duration, budget: Duration) -> bool {
+    pub fn overloaded(
+        &mut self,
+        cost: Duration,
+        budget: Duration,
+        can_lower_quality: bool,
+    ) -> bool {
         // Only react to measured work. A late UI wake or a stale captured frame can miss
         // a deadline even when the GPU has ample headroom.
         if cost < budget.mul_f32(0.8) {
@@ -157,10 +184,14 @@ impl InferenceBudget {
             return false;
         }
         self.pressure += 1;
-        if self.pressure < 5 {
+        self.costly_misses = (self.costly_misses << 1) | u64::from(can_lower_quality);
+        // Four measured expensive misses across 64 pairs can keep a target below
+        // rate indefinitely even when every isolated miss is followed by good pairs.
+        if self.pressure < 5 && !(can_lower_quality && self.costly_misses.count_ones() >= 4) {
             return false;
         }
         self.pressure = 0;
+        self.costly_misses = 0;
         true
     }
 
@@ -186,12 +217,12 @@ mod tests {
         let mut budget = InferenceBudget::default();
         let slot = Duration::from_millis(8);
         for _ in 0..20 {
-            assert!(!budget.overloaded(Duration::from_millis(1), slot));
+            assert!(!budget.overloaded(Duration::from_millis(1), slot, false));
         }
         for _ in 0..4 {
-            assert!(!budget.overloaded(slot * 2, slot));
+            assert!(!budget.overloaded(slot * 2, slot, false));
         }
-        assert!(budget.overloaded(slot * 2, slot));
+        assert!(budget.overloaded(slot * 2, slot, false));
         let now = Instant::now();
         budget.back_off(4, slot, slot * 2, now);
         assert_eq!(budget.limit(4, now), 2);
@@ -280,7 +311,6 @@ mod tests {
     }
     #[test]
     fn repeated_frames_native_motion_and_refresh_caps() {
-        let mut pacing = TargetPacing::default();
         for (feed, unique, target, count) in [
             (60.0, 30.0, 60, 2),
             (60.0, 30.0, 90, 3),
@@ -290,6 +320,7 @@ mod tests {
             (60.0, 60.0, 60, 1),
             (60.0, 60.0, 120, 2),
         ] {
+            let mut pacing = TargetPacing::default();
             for _ in 0..90 {
                 assert_eq!(
                     pacing.slots(Target(target), 0, hz(unique), hz(unique), hz(feed)),
@@ -297,6 +328,7 @@ mod tests {
                 );
             }
         }
+        let mut pacing = TargetPacing::default();
         assert_eq!(
             pacing.slots(Target(120), 0, hz(1.0), hz(1.0), hz(60.0)),
             None
@@ -306,6 +338,68 @@ mod tests {
             None
         );
     }
+    #[test]
+    fn target_follows_elapsed_pts_at_29_8_and_on_two_or_three_capture_ticks() {
+        for feed_clock in [60., 59.94] {
+            let feed = hz(feed_clock);
+            for durations in [
+                vec![hz(29.8); 2980],
+                [feed * 2, feed * 2, feed * 3, feed * 2].repeat(300),
+            ] {
+                let mut target = TargetPacing::default();
+                let mut fixed = TargetPacing::default();
+                let mut elapsed = Duration::ZERO;
+                let mut total = 0;
+                for pair in durations {
+                    let planned = target.slots(Target(90), 120, pair, pair, feed).unwrap();
+                    assert!((3..=5).contains(&planned));
+                    total += planned;
+                    elapsed += pair;
+                    assert!((f64::from(total) - elapsed.as_secs_f64() * 90.).abs() <= 0.501);
+                    assert_eq!(fixed.slots(Fixed(3), 120, pair, pair, feed), Some(3));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn early_inference_can_finish_within_the_slot_and_respects_a_custom_budget() {
+        let start = Instant::now();
+        let slot = Duration::from_millis(11);
+        let due = start + Duration::from_millis(5);
+        let cutoff = due + slot;
+        let ready = start + Duration::from_millis(12);
+        assert!(ready < inference_deadline(start, cutoff, slot, 100));
+        assert!(!can_submit(ready, due, Duration::from_millis(4), cutoff));
+        assert!(ready >= inference_deadline(start, cutoff, slot, 75));
+
+        let mut budget = InferenceBudget::default();
+        assert_eq!(budget.warm_cost(slot), slot);
+        budget.measure_warm(Duration::from_millis(3));
+        budget.measure_warm(Duration::from_millis(7));
+        assert_eq!(budget.warm_cost(slot), Duration::from_millis(4));
+    }
+
+    #[test]
+    fn only_rate_priority_with_a_cheaper_model_tracks_sustained_partial_misses() {
+        let slot = hz(90.);
+        for may_lower in [false, true] {
+            let mut budget = InferenceBudget::default();
+            for miss in 1..=4 {
+                for _ in 0..14 {
+                    budget.completed();
+                }
+                assert_eq!(
+                    budget.overloaded(slot, slot, may_lower),
+                    may_lower && miss == 4
+                );
+            }
+            for _ in 0..100 {
+                assert!(!budget.overloaded(slot / 4, slot, may_lower));
+            }
+        }
+    }
+
     #[test]
     fn fixed_and_target_modes_follow_slow_game_cadence_and_reject_lost_pictures() {
         let mut p = TargetPacing::default();

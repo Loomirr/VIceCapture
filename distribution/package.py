@@ -80,9 +80,10 @@ def build():
     flags += ["-Ctarget-feature=+crt-static", "-Clink-arg=/PDBALTPATH:%_PDB%"]
     env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
     subprocess.run(["cargo", "build", "--target", TRIPLE, "--target-dir",
-                    str(OUT / "build"), "--release", "--locked", "-j", "2"],
+                    str(OUT / "build"), "--release", "--locked", "--bin", "VIceCapture",
+                    "--example", "observe_window", "-j", "2"],
                    cwd=ROOT, env=env, check=True)
-    return OUT / "build" / TRIPLE / "release/VIceCapture.exe"
+    return OUT / "build" / TRIPLE / "release"
 
 
 def rust_notices():
@@ -119,9 +120,12 @@ def package():
     runtime = ROOT / "runtime/framegen"
     notices = ROOT / "target/effects-build/licenses"
     rust_docs = Path(command("rustc", "--print", "sysroot")) / "share/doc/rust"
+    release = build()
     files = {
-        "VIce Capture.exe": build(),
+        "VIce Capture.exe": release / "VIceCapture.exe",
+        "tools/VIce Window Snapshot.exe": release / "examples/observe_window.exe",
         "Set up NvOFFRUC.ps1": ROOT / "distribution/setup-nvoffruc.ps1",
+        "tools/Watch Gameplay.ps1": ROOT / "distribution/Watch Gameplay.ps1",
         "LICENSE": ROOT / "LICENSE",
         "START-HERE.txt": ROOT / "distribution/START-HERE.txt",
         "runtime/framegen/VIceEffectsPortable.dll": runtime / "VIceEffectsPortable.dll",

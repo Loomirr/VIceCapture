@@ -3,4 +3,6 @@
 /settings.local.json
 *.csv
 /VIce Capture.exe
+/tools/Watch Gameplay.ps1
+/tools/VIce Window Snapshot.exe
 __pycache__/

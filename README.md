@@ -51,6 +51,8 @@ Press **O** to show the overlay. Here’s how a 30 FPS game can look on a 60 Hz 
 
 Older builds label the estimate **Unique FPS**. HDMI carries the finished picture. In a still scene, the game can keep rendering identical frames, so the estimate is most useful during motion.
 
+To watch the running viewer from PowerShell, run `& '.\tools\Watch Gameplay.ps1' -Seconds 30` in the extracted folder. Add `-CsvPath gameplay.csv` to save the detected game FPS, presented originals, generated frames, total output, skipped slots, receive-to-Present p95, effects and app RAM locally. Use `-ViewerId 1234` to select a particular VIce process. The monitor works with the overlay closed. To inspect the picture as well, run `& '.\tools\VIce Window Snapshot.exe' --output-dir '.\snapshots' --frames 3`. It saves timestamped PNGs of the VIce window on your PC.
+
 For supported effects, optional DLSS 5 setup and troubleshooting, see the [quick-start guide](distribution/START-HERE.txt).
 
 ## License

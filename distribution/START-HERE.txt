@@ -125,6 +125,15 @@ Settings and support
   For a moving demo without a card, run this in PowerShell in the extracted folder:
     & '.\VIce Capture.exe' --test-pattern --no-audio
 
+  To watch the running viewer during gameplay, open PowerShell in the extracted
+  folder. This prints game, presented original, generated and total output FPS,
+  skipped generation slots, receive-to-Present p95,
+  active effects and process RAM about once a second. Add -CsvPath gameplay.csv
+  to save those readings. Use -ViewerId with the PID if several viewers are open.
+    & '.\tools\Watch Gameplay.ps1' -Seconds 30
+  For a separate one-time screenshot of that viewer, use the same PID:
+    & '.\tools\VIce Window Snapshot.exe' --pid 1234 --output-dir '.\snapshots'
+
   Project and releases: https://github.com/Loomirr/VIceCapture
   VIce Capture's original code uses GPL-3.0-only. See LICENSE in this folder.
   The licenses folder contains the third-party notices for this distribution.

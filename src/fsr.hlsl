@@ -1,7 +1,14 @@
 float4 FsrEasuRF(float2 uv) { return image0.GatherRed(pointSampler, uv); }
 float4 FsrEasuGF(float2 uv) { return image0.GatherGreen(pointSampler, uv); }
 float4 FsrEasuBF(float2 uv) { return image0.GatherBlue(pointSampler, uv); }
-float4 FsrRcasLoadF(int2 p) { return image0.Load(int3(clamp(p, int2(0,0), int2(size)-1), 0)); }
+float4 FsrRcasLoadF(int2 p) {
+    int2 pixel = clamp(p, int2(0, 0), int2(size) - 1);
+    // RCAS reads on the output grid. For a smaller preview, sample each tap
+    // directly from the capture rather than writing and rereading a scaled frame.
+    if (options == 3)
+        return image0.SampleLevel(smoothSampler, (float2(pixel) + 0.5) / size, 0);
+    return image0.Load(int3(pixel, 0));
+}
 void FsrRcasInputF(inout float r, inout float g, inout float b) {}
 
 float4 upscaleFsr(Vertex vertex) : SV_Target {

@@ -244,7 +244,7 @@ pub const PAGES: [&[Field]; 8] = [
              "Intel XeSS-FG (experimental)" => Engine::Xess]
         )).when(|s| s.framegen).quick(super::Quick::FrameGen),
         choices!(
-            "Output mode", "Pick an output FPS or multiply the game’s frame rate.", target_fps,
+            "Output mode", "Fixed follows game FPS. A target adapts when the game dips.", target_fps,
             ["Fixed" => FrameTarget::Fixed, "60 FPS" => FrameTarget::Fps60, "90 FPS" => FrameTarget::Fps90, "120 FPS" => FrameTarget::Fps120]
         ).when(|s| s.framegen && !s.engine.experimental()).quick(super::Quick::FrameGen),
         choices!(

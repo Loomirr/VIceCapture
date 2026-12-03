@@ -363,7 +363,7 @@ mod tests {
                 Ok(())
             };
             v.reset_replay(options);
-            v.queue_replay(Instant::now(), None, false);
+            v.queue_replay(Instant::now(), ReplaySource::Capture);
             check(&mut v, [25, 70, 153])?;
             for (image, color, expected) in [
                 (Image::Anchor(0), [0., 1., 0., 1.], [0, 255, 0]),
@@ -1575,7 +1575,7 @@ mod tests {
                     }
                     let high = pixels(&mut p.video, scale, 100)?;
                     if scale == Scale::Fsr1 {
-                        assert_eq!(p.video.fsr_target.is_none(), width == w as i32);
+                        assert_eq!(p.video.fsr_target.is_none(), width <= w as i32);
                     }
                     assert!(p.video.native_hdr_active());
                     assert_eq!(p.video.output_filter(scale), scale);
