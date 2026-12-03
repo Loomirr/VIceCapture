@@ -151,6 +151,7 @@ while ($clock.Elapsed.TotalSeconds -lt $Seconds -or (!$legacy -and !$count -and 
             ObservedQpc100ns = [long]([decimal][Diagnostics.Stopwatch]::GetTimestamp() * 10000000 / [Diagnostics.Stopwatch]::Frequency)
             CaptureFPS = $data.input; GameFPS = $data.game; OutputFPS = $data.output
             OriginalFPS = $original; GeneratedFPS = $data.generated; SkippedPerSecond = $data.skipped
+            ReplacedGameFramesPerSecond = $data.replaced_unique
             ReceiveToPresentP95Ms = $data.p95_ms; WorkingSetMiB = $workingSet
             Effects = $data.effects; Generation = $data.motion
             DisplayLimitHz = $data.display_limit_hz; GPULimitMultiplier = $data.gpu_limit_x
@@ -164,9 +165,9 @@ while ($clock.Elapsed.TotalSeconds -lt $Seconds -or (!$legacy -and !$count -and 
             $(if ($row.GPULimitMultiplier) { "GPU cap $($row.GPULimitMultiplier)x" }))
         $state = ($labels | Where-Object { $_ }) -join ' | '
         if ($state -and $state -ne $previousSetup) { Write-Host $state; $previousSetup = $state }
-        Write-Host ('{0,5:F1}s  in {1}  game {2}  out {3}  original {4}  generated {5}  skipped/s {6}  p95 {7} ms  RAM {8} MiB' -f
+        Write-Host ('{0,5:F1}s  in {1}  game {2}  out {3}  original {4}  generated {5}  skipped/s {6}  replaced/s {7}  p95 {8} ms  RAM {9} MiB' -f
             $row.ElapsedSeconds, (Format-Reading $row.CaptureFPS), (Format-Reading $row.GameFPS), (Format-Reading $row.OutputFPS),
-            (Format-Reading $row.OriginalFPS), (Format-Reading $row.GeneratedFPS), (Format-Reading $row.SkippedPerSecond), (Format-Reading $row.ReceiveToPresentP95Ms), (Format-Reading $row.WorkingSetMiB))
+            (Format-Reading $row.OriginalFPS), (Format-Reading $row.GeneratedFPS), (Format-Reading $row.SkippedPerSecond), (Format-Reading $row.ReplacedGameFramesPerSecond), (Format-Reading $row.ReceiveToPresentP95Ms), (Format-Reading $row.WorkingSetMiB))
     }
     Start-Sleep -Milliseconds 250
 }

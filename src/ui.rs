@@ -221,6 +221,8 @@ impl View {
 
 struct Shared {
     watch_until: Cell<Option<Instant>>,
+    display_dirty: Cell<bool>,
+    monitor: Cell<HMONITOR>,
     view: RefCell<View>,
     commands: RefCell<Vec<Command>>,
     dragging: Cell<bool>,
@@ -240,6 +242,8 @@ impl Shared {
     fn new(settings: &Settings) -> Self {
         Self {
             watch_until: Cell::new(None),
+            display_dirty: Cell::new(true),
+            monitor: Cell::default(),
             view: RefCell::new(View::new(settings)),
             commands: RefCell::default(),
             dragging: Cell::default(),
@@ -501,7 +505,7 @@ impl Ui {
         let sample = serde_json::json!({
             "sample": id, "input": rates.input, "game": rates.game, "output": rates.output,
             "generated": rates.generated, "skipped": rates.skipped, "p95_ms": rates.p95_ms,
-            "effects": effects, "motion": motion,
+            "replaced_unique": rates.replaced_unique, "effects": effects, "motion": motion,
             "working_set_bytes": crate::telemetry::working_set_bytes(),
             "display_limit_hz": limits.display.then_some(refresh), "gpu_limit_x": limits.gpu
         });
@@ -799,6 +803,10 @@ impl Ui {
 
     pub fn drawable(&self) -> bool {
         !unsafe { IsIconic(self.window) }.as_bool()
+    }
+
+    pub fn display_changed(&self) -> bool {
+        self.shared.display_dirty.replace(false)
     }
 
     pub fn monitor_height(&self) -> u32 {
@@ -1221,6 +1229,20 @@ unsafe extern "system" fn main_proc(
     unsafe {
         let shared = window_data(window, message, lparam);
         match message {
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+                if let Some(shared) = shared {
+                    shared.display_dirty.set(true);
+                }
+            }
+            WM_WINDOWPOSCHANGED => {
+                if let Some(shared) = shared {
+                    let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+                    if shared.monitor.replace(monitor) != monitor {
+                        shared.display_dirty.set(true);
+                    }
+                }
+                // DefWindowProc still delivers WM_SIZE and WM_MOVE to the viewer.
+            }
             WATCH_READING => {
                 if let Some(shared) = shared {
                     shared
@@ -1335,6 +1357,9 @@ unsafe extern "system" fn main_proc(
                 return LRESULT(0);
             }
             WM_DPICHANGED => {
+                if let Some(shared) = shared {
+                    shared.display_dirty.set(true);
+                }
                 let rect = &*(lparam.0 as *const RECT);
                 let _ = SetWindowPos(
                     window,
@@ -2098,6 +2123,51 @@ mod framing_tests {
     use super::*;
 
     #[test]
+    fn display_queries_only_repeat_after_the_monitor_or_its_settings_change() -> Result<()> {
+        let ui = Ui::create(&Settings::default(), None)?;
+        // A normally positioned window receives WM_WINDOWPOSCHANGED during creation.
+        // Hidden test windows can initially have no cached monitor.
+        unsafe {
+            let monitor = MonitorFromWindow(ui.window, MONITOR_DEFAULTTONEAREST);
+            ui.shared.monitor.set(monitor);
+        }
+        assert!(ui.display_changed());
+        assert!(!ui.display_changed());
+        unsafe {
+            SetWindowPos(
+                ui.window,
+                None,
+                1,
+                1,
+                680,
+                400,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )?;
+        }
+        let monitor = unsafe { MonitorFromWindow(ui.window, MONITOR_DEFAULTTONEAREST) };
+        assert_eq!(ui.shared.monitor.get(), monitor);
+        let _ = ui.display_changed();
+        unsafe {
+            SetWindowPos(
+                ui.window,
+                None,
+                2,
+                2,
+                680,
+                400,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )?;
+        }
+        assert!(!ui.display_changed());
+        unsafe {
+            SendMessageW(ui.window, WM_DISPLAYCHANGE, None, None);
+        }
+        assert!(ui.display_changed());
+        assert!(!ui.display_changed());
+        Ok(())
+    }
+
+    #[test]
     fn gameplay_monitor_reads_a_fresh_sample_with_the_hud_closed() -> Result<()> {
         let settings = Settings {
             stats: false,
@@ -2115,6 +2185,7 @@ mod framing_tests {
             output: 90.,
             generated: 60.,
             skipped: 0.,
+            replaced_unique: Some(2.),
             p95_ms: Some(12.5),
         };
         ui.publish_reading(rates, "1440p60 SDR", "VFG High", Default::default(), 120);
@@ -2125,6 +2196,7 @@ mod framing_tests {
         assert_eq!(json["game"], 30.);
         assert_eq!(json["output"], 90.);
         assert_eq!(json["p95_ms"], 12.5);
+        assert_eq!(json["replaced_unique"], 2.);
         assert_eq!(json["motion"], "VFG High");
         assert_eq!(json["sample"], 1);
         assert!(json["display_limit_hz"].is_null());

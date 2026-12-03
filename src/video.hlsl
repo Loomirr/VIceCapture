@@ -49,12 +49,17 @@ float3 hdrToSdr(float3 pq) {
 // Store the SDR result at 203-nit reference white on the shared HDR10 surface.
 // The inverse reads that result for another SDR effect, an SDR monitor or a clip.
 static const float sdrWhiteNits = 203.0;
-float3 sdrToPq(float3 rgb) {
-    float3 light = lerp(rgb / 12.92, pow((rgb + 0.055) / 1.055, 2.4), step(0.04045, rgb));
-    return nitsToPq(sdrWhiteNits * mul(float3x3(
+float3 srgbDecode(float3 rgb) {
+    return lerp(rgb / 12.92, pow((rgb + 0.055) / 1.055, 2.4), step(0.04045, rgb));
+}
+float3 rec709To2020(float3 light) {
+    return mul(float3x3(
         0.627404, 0.329283, 0.043313,
         0.069097, 0.919540, 0.011362,
-        0.016391, 0.088013, 0.895595), light));
+        0.016391, 0.088013, 0.895595), light);
+}
+float3 sdrToPq(float3 rgb) {
+    return nitsToPq(sdrWhiteNits * rec709To2020(srgbDecode(rgb)));
 }
 float3 storedSdr(float3 pq) {
     return srgbEncode(rec2020To709(pqToNits(pq)) / sdrWhiteNits);
@@ -168,12 +173,16 @@ float4 neuralBlendHdr(Vertex vertex) : SV_Target {
 
 // Both sides use the same full-picture UV. Keep the divider inside the raw side.
 float4 originalWipe(Vertex vertex) : SV_Target {
-    bool vertical = options < 2;
+    bool vertical = (options & 3) < 2;
     uint axis = vertical ? uint(vertex.uv.x * size.x) : uint(vertex.uv.y * size.y);
     bool first = (options & 1) == 0;
     if ((axis < inputFormat) != first) discard;
-    if (axis == (first ? inputFormat - 1 : inputFormat)) return float4(0.61,0.84,1,1);
-    return float4(image0.SampleLevel(smoothSampler,vertex.uv,0).rgb,1);
+    if (axis == (first ? inputFormat - 1 : inputFormat)) {
+        float3 divider = float3(0.61,0.84,1);
+        return float4((options & 12) != 0 ? sdrToPq(divider) : divider, 1);
+    }
+    float3 original = image0.SampleLevel(smoothSampler,vertex.uv,0).rgb;
+    return float4((options & 8) != 0 ? sdrToPq(original) : original, 1);
 }
 
 float lumaAt(float3 rgb) {

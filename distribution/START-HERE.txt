@@ -59,8 +59,10 @@ Gameplay tools
   samples the filtered game picture including supported generated frames.
   With Intel XeSS-FG, replay uses enhanced originals. App controls and the
   compare divider stay out of clips. MP4 export uses H.264 and, when HDMI
-  audio is available, AAC. At 720p30 allow about 40 MiB of RAM per second of
-  moving picture. An open review or export can hold another clip in memory.
+  audio is available, AAC. VIce losslessly compresses older 720p pictures in
+  the background when it can save space. Detailed moving footage can still
+  use up to about 40 MiB per second before compression. An open review or
+  export keeps its selected frames in memory.
   For longer clips on NVIDIA, choose Playback > Clips > Instant replay >
   1080p60 or 1080p90. Select Enhanced to save generated frames. Set its rewind history (5-120 seconds), time before F4 (0-120)
   and time after F4 (0-60). The encoder runs while you play. F9 shows a quick
@@ -127,7 +129,7 @@ Settings and support
 
   To watch the running viewer during gameplay, open PowerShell in the extracted
   folder. This prints game, presented original, generated and total output FPS,
-  skipped generation slots, receive-to-Present p95,
+  skipped generation slots, distinct pictures replaced before render, receive-to-Present p95,
   active effects and process RAM about once a second. Add -CsvPath gameplay.csv
   to save those readings. Use -ViewerId with the PID if several viewers are open.
     & '.\tools\Watch Gameplay.ps1' -Seconds 30

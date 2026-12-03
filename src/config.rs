@@ -1039,14 +1039,70 @@ pub fn save(path: &std::path::Path, settings: &Settings) -> Result<()> {
     {
         std::fs::create_dir_all(parent)?;
     }
+    // A crash or a failed write must leave the previously saved profiles readable.
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_SAVE: AtomicU64 = AtomicU64::new(0);
     let mut data = serde_json::to_vec_pretty(settings)?;
     data.push(b'\n');
-    std::fs::write(path, data).with_context(|| format!("Writing {}", path.display()))
+    let name = path
+        .file_name()
+        .context("Settings path needs a file name")?;
+    let (stage, mut file) = loop {
+        let mut stage_name = name.to_os_string();
+        stage_name.push(format!(
+            ".{}-{}.tmp",
+            std::process::id(),
+            NEXT_SAVE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let stage = path.with_file_name(stage_name);
+        match std::fs::File::create_new(&stage) {
+            Ok(file) => break (stage, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("Creating settings beside {}", path.display()));
+            }
+        }
+    };
+    let result = file.write_all(&data);
+    drop(file);
+    let result = result.and_then(|_| std::fs::rename(&stage, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&stage);
+    }
+    result.with_context(|| format!("Saving {}", path.display()))
 }
 
 #[cfg(test)]
 mod placement_tests {
     use super::*;
+
+    #[test]
+    fn saving_profiles_keeps_the_previous_document_on_replace_failure() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("vice-atomic-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("settings.json");
+        let mut settings = Settings::default();
+        save(&path, &settings)?;
+        let previous = std::fs::read(&path)?;
+        // Permit reading/writing the destination, but emulate an editor holding it against rename.
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&path)?;
+        settings.volume = 17;
+        assert!(save(&path, &settings).is_err());
+        assert_eq!(std::fs::read(&path)?, previous);
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 1);
+        drop(locked);
+        save(&path, &settings)?;
+        assert_eq!(read(&path)?.volume, 17);
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn launches_last_selected_profile_then_applies_explicit_cli_options() -> Result<()> {

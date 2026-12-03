@@ -56,6 +56,22 @@ float4 gradeCapture(Vertex v) : SV_Target {
     }
     return float4(saturate(lerp(c,color,grade.y)),1);
 }
+float4 gradeHdrCapture(Vertex v) : SV_Target {
+    int3 pixel = int3(v.position.xy, 0);
+    float3 pq = image0.Load(pixel).rgb;
+    float3 raw = image1.Load(pixel).rgb;
+    float3 graded = motionField.Load(pixel).rgb;
+    if (all(raw == graded)) return float4(pq, 1);
+    float3 nits = pqToNits(pq);
+    float luminance = dot(nits, float3(.2627, .6780, .0593));
+    float3 source = srgbDecode(raw);
+    // Native capture's SDR shoulder divides by (100 + luminance). On RTX-converted
+    // input, preserve the converter's local expansion and transform only the grade delta.
+    float scale = inputFormat == 0 ? 100.0 + luminance :
+        clamp(luminance / max(dot(source, float3(.2126, .7152, .0722)), .01), 100., 10000.);
+    float3 delta = rec709To2020(srgbDecode(graded) - source);
+    return float4(nitsToPq(max(0, nits + scale * delta)), 1);
+}
 // Reconstruct diagonal edges on a larger output grid from the four input texels.
 float4 adaptiveScale(Vertex v) : SV_Target {
     float2 pos=v.uv*size-.5, f=frac(pos), base=(floor(pos)+.5)/size;

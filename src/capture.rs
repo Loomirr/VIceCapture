@@ -576,10 +576,19 @@ struct CaptureChange {
 
 #[derive(Clone, Copy)]
 pub struct ChangeTiming {
+    /// Capture sequence on which this picture first appeared. Copies keep the same ID.
+    pub sequence: u64,
+    previous_sequence: Option<u64>,
     /// Source PTS of the first capture that showed this picture, including on later copies.
     pub timestamp: i64,
     pub received: Instant,
     pub period: Option<Duration>,
+}
+
+impl ChangeTiming {
+    pub fn lost_picture_since(self, last: u64) -> bool {
+        self.previous_sequence.is_some_and(|prior| prior > last)
+    }
 }
 
 pub struct Frame {
@@ -620,6 +629,19 @@ impl Drop for Lock<'_> {
 }
 
 impl Frame {
+    pub fn repeats_picture(
+        &self,
+        previous_id: Option<u64>,
+        signature: crate::video::Signature,
+        previous: crate::video::Signature,
+        threshold: f32,
+    ) -> bool {
+        match (self.change, previous_id) {
+            (Some(change), Some(id)) => change.sequence == id,
+            _ => signature.repeats(previous, threshold),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn from_pattern(mode: Mode, bytes: Vec<u8>, sequence: u64) -> Self {
         Self {
@@ -775,11 +797,13 @@ pub struct CaptureCounts {
     pub received: u64,
     pub sampled: u64,
     pub changed: u64,
+    pub replaced_unique: u64,
 }
 
 #[derive(Default)]
 struct Latest {
     frame: Option<Frame>,
+    taken_picture: Option<u64>,
     counts: CaptureCounts,
     gaps: crate::timing::GapHistory,
 }
@@ -921,6 +945,8 @@ impl Inbox {
                 *previous = Some(CaptureChange {
                     signature,
                     timing: ChangeTiming {
+                        sequence: frame.sequence,
+                        previous_sequence: previous.as_ref().map(|p| p.timing.sequence),
                         timestamp: frame.timestamp,
                         received: frame.received,
                         period: interval,
@@ -932,15 +958,23 @@ impl Inbox {
         } else {
             *previous = None;
         }
-        {
+        let replaced = {
             let mut latest = self.latest.lock().unwrap();
             latest.gaps.observe(frame.received);
             latest.counts.received += 1;
             latest.counts.sampled += u64::from(frame.signature.is_some());
             latest.counts.changed += u64::from(changed);
-            latest.frame = Some(frame);
-        }
+            if changed
+                && let Some(old) = latest.frame.as_ref().and_then(|f| f.change)
+                && Some(old.sequence) != latest.taken_picture
+            {
+                latest.counts.replaced_unique += 1;
+            }
+            latest.frame.replace(frame)
+        };
         self.event.signal();
+        // Returning an old Media Foundation sample to the driver must not hold up take().
+        drop(replaced);
     }
 
     pub fn take_update(&self) -> Option<Update> {
@@ -948,7 +982,20 @@ impl Inbox {
     }
 
     pub fn take(&self) -> Option<Frame> {
-        self.latest.lock().unwrap().frame.take()
+        let mut latest = self.latest.lock().unwrap();
+        let frame = latest.frame.take()?;
+        latest.taken_picture = frame.change.map(|picture| picture.sequence);
+        Some(frame)
+    }
+
+    pub fn lost_picture_since(&self, last: u64) -> bool {
+        self.latest
+            .lock()
+            .unwrap()
+            .frame
+            .as_ref()
+            .and_then(|f| f.change)
+            .is_some_and(|change| change.lost_picture_since(last))
     }
 
     fn capture(&self, settings: &Settings, pattern: Option<Pattern>) -> Result<()> {
@@ -1314,7 +1361,8 @@ mod tests {
             CaptureCounts {
                 received: 60,
                 sampled: 60,
-                changed: 30
+                changed: 30,
+                replaced_unique: 29,
             }
         );
         let newest = inbox.take().unwrap();
@@ -1331,6 +1379,39 @@ mod tests {
                 .abs_diff(Duration::from_secs_f64(1.0 / 30.0))
                 < Duration::from_micros(1)
         );
+        let mut deliver = |id: u64, pixel: u8| {
+            let mut f = Frame::from_pattern(mode, vec![pixel; 48 * 32 * 4], id);
+            f.timestamp = (id * 10_000_000 / 60) as i64;
+            inbox.deliver(f, &mut previous);
+        };
+        let first = change.sequence;
+        let same_pixels = newest.signature.unwrap();
+        // The renderer consumed A. An unread copy of A is harmless. B then changes
+        // back to A before the renderer runs again, with the intervening B truly lost.
+        deliver(61, 116);
+        deliver(62, 180);
+        assert!(!inbox.lost_picture_since(first));
+        assert_eq!(inbox.counts().replaced_unique, 29);
+        deliver(63, 116);
+        deliver(64, 116);
+        assert!(inbox.lost_picture_since(first));
+        assert_eq!(inbox.counts().replaced_unique, 30);
+        let returned = inbox.take().unwrap();
+        let s = returned.signature.unwrap();
+        assert!(s.repeats(same_pixels, settings.duplicate_threshold));
+        assert!(!returned.repeats_picture(
+            Some(first),
+            s,
+            same_pixels,
+            settings.duplicate_threshold
+        ));
+        assert!(returned.repeats_picture(Some(63), s, same_pixels, settings.duplicate_threshold));
+        // Six new pictures arrive during a stall. Only the freshest is consumed.
+        for id in 65..=70 {
+            deliver(id, if id % 2 == 0 { 20 } else { 210 });
+        }
+        assert_eq!(inbox.counts().replaced_unique, 35);
+        assert_eq!(inbox.take().unwrap().change.unwrap().sequence, 70);
         Ok(())
     }
 }

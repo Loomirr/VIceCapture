@@ -258,25 +258,17 @@ impl Playback {
                 }
             ));
         }
-        let grade_suffix = if self.video.native_hdr_active() {
-            " (SDR only)"
-        } else {
-            ""
-        };
         if s.smart_strength > 0 {
-            finishing.push(format!("Smart {}%{grade_suffix}", s.smart_strength));
+            finishing.push(format!("Smart {}%", s.smart_strength));
         }
         if s.deband_strength > 0 {
-            finishing.push(format!("Deband {}%{grade_suffix}", s.deband_strength));
+            finishing.push(format!("Deband {}%", s.deband_strength));
         }
         if s.color_look != looks::Look::Original
             && s.color_strength > 0
             && !(s.color_look == looks::Look::Cube && self.picture_error.is_some())
         {
-            finishing.push(format!(
-                "{:?} {}%{grade_suffix}",
-                s.color_look, s.color_strength
-            ));
+            finishing.push(format!("{:?} {}%", s.color_look, s.color_strength));
         }
         if let Some(err) = &self.picture_error {
             finishing.push(err.clone());

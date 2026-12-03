@@ -450,7 +450,7 @@ pub fn recall_input(
     name: &str,
     mode: crate::capture::Mode,
 ) -> Option<usize> {
-    let index = s.profiles.iter().position(|p| {
+    let matches_input = |p: &Profile| {
         p.auto_on_input
             && p.inputs.as_ref().is_some_and(|i| {
                 [&s.device, device_id, name]
@@ -462,7 +462,13 @@ pub fn recall_input(
                         .as_ref()
                         .is_none_or(|f| f.eq_ignore_ascii_case(mode.format.label()))
             })
-    })?;
+    };
+    // Reopening the same signal can match multiple game presets. Keep the one
+    // the player most recently chose, then fall back to the configured order.
+    let index = s
+        .preferred_profile
+        .filter(|&i| s.profiles.get(i).is_some_and(matches_input))
+        .or_else(|| s.profiles.iter().position(matches_input))?;
     let profile = s.profiles[index].clone();
     profile.effects.apply(s);
     profile.inputs?.apply_audio(s);
@@ -519,6 +525,28 @@ mod tests {
         );
         assert_eq!((s.volume, s.target_fps), (42, FrameTarget::Fps90));
         assert_eq!((s.width, s.device.as_str()), (1920, "device-id"));
+    }
+
+    #[test]
+    fn reconnect_keeps_the_selected_auto_profile_for_the_same_signal() {
+        let mut s = Settings {
+            profile_scope: Scope::Auto,
+            device: "test-device".into(),
+            ..Settings::default()
+        };
+        let mode = crate::capture::Mode::pattern(&s);
+        let first = Profile::capture("Direct".into(), &s);
+        s.neural = true;
+        s.fg_multiplier = 3;
+        s.framegen = true;
+        let second = Profile::capture("Smooth".into(), &s);
+        s.profiles = vec![first, second];
+        assert!(recall(&mut s, 1));
+        assert_eq!(recall_input(&mut s, "test-device", "Card", mode), Some(1));
+        assert!(s.neural && s.framegen && s.fg_multiplier == 3);
+        s.profiles[1].auto_on_input = false;
+        assert_eq!(recall_input(&mut s, "test-device", "Card", mode), Some(0));
+        assert!(!s.neural && !s.framegen);
     }
 
     #[test]

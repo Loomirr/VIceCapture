@@ -13,6 +13,13 @@ pub(super) struct References {
     sdk_mask: Option<Texture>,
 }
 
+#[repr(u32)]
+enum WipeEncoding {
+    Sdr = 0,
+    NativePq = 4,
+    SdrToPq = 8,
+}
+
 impl Video {
     pub fn begin_comparison(&mut self) -> Result<()> {
         let Some(frames) = &self.frames else {
@@ -56,6 +63,7 @@ impl Video {
             } else {
                 self.draw_capture(frames, &frames.anchors[index], format, options);
             }
+            self.sync_hdr_engine(index);
         }
     }
 
@@ -88,15 +96,38 @@ impl Video {
         viewport: D3D11_VIEWPORT,
     ) -> u32 {
         let raw = &self.comparison.as_ref().unwrap().raw[index].view;
-        self.draw_wipe(split, raw, target, viewport)
+        self.draw_wipe(split, raw, target, viewport, WipeEncoding::Sdr)
     }
 
-    pub(super) fn draw_wipe(
+    pub(super) fn draw_display_reference(
+        &self,
+        split: Comparison,
+        index: usize,
+        viewport: D3D11_VIEWPORT,
+    ) {
+        let frames = self.frames.as_ref().unwrap();
+        let raw = &self.comparison.as_ref().unwrap().raw[index].view;
+        let (image, target, encoding) = if self.hdr.active == crate::config::Hdr::Off {
+            (raw, &self.back_buffer, WipeEncoding::Sdr)
+        } else if let Some(native) = frames.native.as_ref().filter(|_| frames.mode.hdr10) {
+            (
+                &native.originals[index].view,
+                &self.hdr.target,
+                WipeEncoding::NativePq,
+            )
+        } else {
+            (raw, &self.hdr.target, WipeEncoding::SdrToPq)
+        };
+        self.draw_wipe(split, image, target, viewport, encoding);
+    }
+
+    fn draw_wipe(
         &self,
         split: Comparison,
         reference: &Option<ID3D11ShaderResourceView>,
         target: &Option<ID3D11RenderTargetView>,
         viewport: D3D11_VIEWPORT,
+        encoding: WipeEncoding,
     ) -> u32 {
         let width = viewport.Width.round().max(1.) as u32;
         let height = viewport.Height.round().max(1.) as u32;
@@ -110,7 +141,7 @@ impl Video {
                     ..frames.mode
                 },
                 cut,
-                split.side as u32,
+                split.side as u32 | encoding as u32,
             );
             self.draw(
                 self.split_shader.as_ref().unwrap(),
@@ -1900,6 +1931,73 @@ mod tests {
                 capture(&mut v, default)? == baseline,
                 "Restoring the controls must restore the original HDR output"
             );
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA TrueHDR and an HDR-enabled monitor"]
+    fn hdr_compare_preserves_sdr_reference_white_before_and_after_effects() -> Result<()> {
+        hidden_video(|mut v| {
+            let settings = Settings {
+                width: 640,
+                height: 360,
+                hdr: crate::config::Hdr::Rtx,
+                hdr_controls: crate::config::HdrControls {
+                    peak_nits: 1600,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mode = Mode::pattern(&settings);
+            let white = Frame::from_pattern(mode, [255u8; 4].repeat(640 * 360), 1);
+            for before_effects in [false, true] {
+                v.set_mode(mode)?;
+                v.configure_hdr(&settings, before_effects)?;
+                v.begin_comparison()?;
+                v.upload(&white, 0)?;
+                let render = |v: &mut Video, side: Option<OriginalSide>| -> Result<[u32; 3]> {
+                    v.render(
+                        Some(Image::Anchor(0)),
+                        Picture::Capture,
+                        Scale::Linear,
+                        0,
+                        side.map(|side| Comparison { side, percent: 50 }),
+                    )?;
+                    assert_eq!(
+                        v.output_hdr(),
+                        crate::config::Hdr::Rtx,
+                        "{:?}",
+                        v.hdr_status()
+                    );
+                    let bytes = readback(v, &unsafe { v.swap_chain.GetBuffer(0)? })?;
+                    let (w, h) = v.size;
+                    Ok([w / 4, 3 * w / 4, w / 2 - 1].map(|x| {
+                        let i = ((h / 2 * w + x) * 4) as usize;
+                        u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) & 1023
+                    }))
+                };
+                let baseline = render(&mut v, None)?;
+                assert!(
+                    baseline[0] > 620 && baseline[1] > 620,
+                    "TrueHDR highlight missing: {baseline:?}"
+                );
+                let left = render(&mut v, Some(OriginalSide::Left))?;
+                let right = render(&mut v, Some(OriginalSide::Right))?;
+                assert!(
+                    (592..=596).contains(&left[0]) && (592..=596).contains(&right[1]),
+                    "Original white must stay at 203 nits, before effects={before_effects}: {left:?} {right:?}"
+                );
+                assert!(
+                    left[1].abs_diff(baseline[1]) <= 1 && right[0].abs_diff(baseline[0]) <= 1,
+                    "Comparison changed the processed side: {baseline:?} {left:?} {right:?}"
+                );
+                assert!(
+                    left[2] < 590,
+                    "Divider was written as unconverted PQ: {left:?}"
+                );
+                v.end_comparison();
+            }
             Ok(())
         })
     }

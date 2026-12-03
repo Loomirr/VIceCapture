@@ -159,6 +159,8 @@ pub(super) struct HdrVsr {
 pub(super) struct NativeFrames {
     // Preserve original PQ values independently of the 8-bit RGB interface to VFG.
     pub originals: [Texture; 2],
+    pub graded: Option<[Texture; 2]>,
+    pub(super) grade_valid: [std::cell::Cell<bool>; 2],
     pub converter: Option<CaptureConverter>,
     pub engine: Option<HdrGeneration>,
     pub neural: Option<[Texture; 2]>,
@@ -174,6 +176,12 @@ pub(super) struct HdrGeneration {
 }
 
 impl NativeFrames {
+    pub fn base(&self, index: usize) -> &Texture {
+        self.graded
+            .as_ref()
+            .filter(|_| self.grade_valid[index].get())
+            .map_or(&self.originals[index], |g| &g[index])
+    }
     pub fn keeps_converted_hdr(&self, vsr: &HdrVsr) -> bool {
         vsr.hdr_detail.is_some() && (self.neural.is_none() || !self.neural_sdr)
     }
@@ -188,7 +196,7 @@ impl NativeFrames {
         {
             &pair[index]
         } else {
-            &self.originals[index]
+            self.base(index)
         }
     }
     pub fn sdr_before_rtx(&self, index: usize) -> bool {
@@ -213,6 +221,7 @@ impl NativeFrames {
         }
     }
     pub fn reset(&self, index: usize) {
+        self.grade_valid[index].set(false);
         self.neural_valid[index].set(false);
         self.rtx_valid[index].set(false);
     }
@@ -357,6 +366,8 @@ impl Video {
             };
             Some(NativeFrames {
                 originals: [tex()?, tex()?],
+                graded: None,
+                grade_valid: Default::default(),
                 converter,
                 engine: None,
                 neural: None,
@@ -453,7 +464,7 @@ impl Video {
                     vsr.hdr_detail.as_ref().unwrap(),
                     &vsr.anchors[index].target,
                     &[
-                        n.originals[index].view.clone(),
+                        n.base(index).view.clone(),
                         input.view.clone(),
                         out.view.clone(),
                     ],
@@ -583,6 +594,10 @@ impl Video {
     pub fn hdr_status(&self) -> Option<&str> {
         self.hdr.status.as_deref()
     }
+    pub fn display_changed(&mut self) {
+        self.hdr.checked = None;
+    }
+
     pub(super) fn refresh_output(&mut self, size: (u32, u32)) -> Result<()> {
         let changed = size != self.size;
         if self.hdr.request == Hdr::Off && self.hdr.active == Hdr::Off {
@@ -594,11 +609,14 @@ impl Video {
             };
         }
         let now = Instant::now();
+        // Window moves and Windows display notifications invalidate the cached HDR state.
+        // Fall back to polling if a driver changes HDR without notifying the window.
+        let recheck = Duration::from_secs(if self.hdr.display.is_some() { 10 } else { 1 });
         if !changed
             && self
                 .hdr
                 .checked
-                .is_some_and(|t| now.duration_since(t) < Duration::from_secs(1))
+                .is_some_and(|t| now.duration_since(t) < recheck)
         {
             return Ok(());
         }

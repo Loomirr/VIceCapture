@@ -1,4 +1,7 @@
 use super::*;
+#[cfg(test)]
+#[path = "treatment_tests.rs"]
+mod tests;
 use crate::{
     config::Settings,
     looks::{Look, Lut, MapSample, subtitle_band},
@@ -23,6 +26,7 @@ pub(super) enum HudOutput {
 pub(super) struct Treatment {
     pub(super) raw: [Texture; 2],
     grade: ID3D11PixelShader,
+    hdr_grade: Option<ID3D11PixelShader>,
     pub(super) scaler: ID3D11PixelShader,
     hud: ID3D11PixelShader,
     buffer: ID3D11Buffer,
@@ -82,6 +86,22 @@ impl Treatment {
                     ],
                     full_view(frames.mode.width, frames.mode.height),
                 );
+                if let Some(n) = &frames.native
+                    && let (Some(shader), Some(graded)) = (&self.hdr_grade, &n.graded)
+                {
+                    v.set_constants(frames.mode, u32::from(n.converter.is_some()), 0);
+                    v.draw(
+                        shader,
+                        &graded[index].target,
+                        &[
+                            n.originals[index].view.clone(),
+                            self.raw[index].view.clone(),
+                            frames.anchors[index].view.clone(),
+                        ],
+                        full_view(frames.mode.width, frames.mode.height),
+                    );
+                    n.grade_valid[index].set(true);
+                }
             } else {
                 v.context
                     .CopyResource(&frames.anchors[index].raw, &self.raw[index].raw);
@@ -118,15 +138,34 @@ impl Video {
             self.sharpen_target = None;
         }
         let had_treatment = self.treatment.take().is_some();
-        let Some(f) = &self.frames else { return Ok(()) };
-        if s.smart_strength == 0
-            && s.deband_strength == 0
-            && (s.color_look == Look::Original || s.color_strength == 0)
-            && !s.protect_subtitles
-            && !(s.protect_map && s.map_sample.is_some())
-        {
-            if had_treatment && let Some((i, format, options)) = self.last_upload {
-                self.draw_capture(f, &f.anchors[i], format, options);
+        let Some(f) = &mut self.frames else {
+            return Ok(());
+        };
+        let has_grade = s.smart_strength > 0
+            || s.deband_strength > 0
+            || (s.color_look != Look::Original && s.color_strength > 0);
+        if let Some(n) = &mut f.native {
+            n.grade_valid = Default::default();
+            if has_grade && n.graded.is_none() {
+                let make = || unsafe {
+                    Texture::create(
+                        &self.device,
+                        f.mode.width,
+                        f.mode.height,
+                        DXGI_FORMAT_R10G10B10A2_UNORM,
+                        true,
+                    )
+                };
+                n.graded = Some([make()?, make()?]);
+            } else if !has_grade {
+                n.graded = None;
+            }
+        }
+        let f = self.frames.as_ref().unwrap();
+        let protect_hud = s.protect_subtitles || (s.protect_map && s.map_sample.is_some());
+        if !has_grade && !protect_hud {
+            if had_treatment {
+                self.restore_capture();
             }
             return Ok(());
         }
@@ -189,6 +228,11 @@ impl Video {
             self.treatment = Some(Treatment {
                 raw: [raw()?, raw()?],
                 grade: pixel_from(&self.device, src, s!("gradeCapture"))?,
+                hdr_grade: if has_grade && f.native.is_some() {
+                    Some(pixel_from(&self.device, src, s!("gradeHdrCapture"))?)
+                } else {
+                    None
+                },
                 scaler: pixel_from(&self.device, src, s!("adaptiveScale"))?,
                 hud: pixel_from(&self.device, src, s!("retainHud"))?,
                 buffer: buf.context("Creating picture constants")?,
@@ -202,7 +246,7 @@ impl Video {
             // A still capture can be redrawn before the next upload after changing a look.
             if let (Some(t), Some((i, format, options))) = (&self.treatment, self.last_upload) {
                 self.draw_capture(f, &t.raw[i], format, options);
-                t.capture(self, f, i);
+                self.restore_capture();
             }
         }
         Ok(())

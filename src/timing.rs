@@ -89,6 +89,7 @@ pub struct FrameRates {
     pub p95_ms: Option<f64>,
     pub input: f64,
     pub game: Option<f64>,
+    pub replaced_unique: Option<f64>,
     pub output: f64,
     pub generated: f64,
     pub skipped: f64,
@@ -269,8 +270,12 @@ impl Stats {
         let received = counts.received.saturating_sub(self.last_counts.received);
         let sampled = counts.sampled.saturating_sub(self.last_counts.sampled);
         let changed = counts.changed.saturating_sub(self.last_counts.changed);
+        let replaced = counts
+            .replaced_unique
+            .saturating_sub(self.last_counts.replaced_unique);
         let capture = received as f64 / seconds;
         let game = (received > 0 && received == sampled).then_some(changed as f64 / seconds);
+        let replaced_unique = game.map(|_| replaced as f64 / seconds);
         let skipped = self.skipped.saturating_sub(self.last_skipped) as f64 / seconds;
         self.last_skipped = self.skipped;
         self.last_counts = counts;
@@ -290,6 +295,7 @@ impl Stats {
                 p95_ms,
                 input: capture,
                 game,
+                replaced_unique,
                 output: fps,
                 generated: generated as f64 / seconds,
                 skipped,
@@ -493,11 +499,17 @@ mod tests {
                         received: 60,
                         sampled,
                         changed,
+                        replaced_unique: changed.min(5),
                     },
                     false,
                 )
                 .unwrap();
             assert_eq!(rates.game.map(f64::round), expected);
+            assert_eq!(
+                rates.replaced_unique.map(f64::round),
+                expected.map(|n| n.min(5.))
+            );
+            assert_eq!(rates.skipped, 0.0);
             if changed == 0 {
                 assert_eq!(rates.game_label(), "No picture change");
             }

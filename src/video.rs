@@ -565,15 +565,19 @@ impl Video {
                     self.draw_capture(frames, &native.originals[index], 6, options);
                 }
                 native.reset(index);
-                if native.neural.is_none() && native.upscaled.is_none() {
-                    self.sync_hdr_engine(index);
-                }
             }
             if let Some(split) = &self.comparison {
                 self.context.CopyResource(&split.raw[index].raw, &raw.raw);
             }
             if let Some(t) = &self.treatment {
                 t.capture(self, frames, index);
+            }
+            if frames
+                .native
+                .as_ref()
+                .is_some_and(|n| n.neural.is_none() && n.upscaled.is_none())
+            {
+                self.sync_hdr_engine(index);
             }
             Ok((format, options))
         })?;
@@ -910,11 +914,7 @@ impl Video {
                 if let Image::Anchor(i) = image
                     && n.keeps_converted_hdr(vsr)
                 {
-                    let sdr = self
-                        .treatment
-                        .as_ref()
-                        .map_or(&frames.anchors[i], |t| &t.raw[i]);
-                    self.scale_texture(sdr, mode, input, vsr.input);
+                    self.scale_texture(&frames.anchors[i], mode, input, vsr.input);
                     return Ok(());
                 }
                 if vsr.sdr
@@ -1040,12 +1040,12 @@ impl Video {
                         } else {
                             self.pq_to_sdr(
                                 &source.view,
-                                &frames.anchors[i].target,
+                                &frames.generated.target,
                                 mode,
                                 (frames.mode.width, frames.mode.height),
                                 sdr_picture,
                             );
-                            &frames.anchors[i]
+                            &frames.generated
                         }
                     }
                     (_, Image::Generated) if native => {
@@ -1242,6 +1242,7 @@ impl Video {
                         sdr_in_hdr: sdr_picture,
                     },
                 );
+                self.finish_rtx_hdr()?;
                 if let Some(split) = compare
                     && let Some((latest, _, _)) = self.last_upload
                 {
@@ -1249,21 +1250,8 @@ impl Video {
                         Image::Anchor(i) => i,
                         Image::Generated => 1 - latest,
                     };
-                    if native {
-                        let anchor = &self
-                            .frames
-                            .as_ref()
-                            .unwrap()
-                            .native
-                            .as_ref()
-                            .unwrap()
-                            .originals[reference];
-                        self.draw_wipe(split, &anchor.view, &surface, viewport);
-                    } else {
-                        self.draw_reference(split, reference, &surface, viewport);
-                    }
+                    self.draw_display_reference(split, reference, viewport);
                 }
-                self.finish_rtx_hdr()?;
             } else if let Some(target) = &self.hdr.target {
                 self.context
                     .ClearRenderTargetView(target, &[0., 0., 0., 1.]);

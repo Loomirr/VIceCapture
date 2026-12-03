@@ -71,6 +71,7 @@ fn sample(data: &[u8], time: i64, duration: i64) -> Result<IMFSample> {
 // The replay window uses bottom-up BGRX. Pad an odd edge by repeating the last texel.
 fn nv12(f: &Shot, w: usize, h: usize, data: &mut [u8]) {
     let (luma, chroma) = data.split_at_mut(w * h);
+    let channels = f.pixels.len() / (f.w as usize * f.h as usize);
     for y in (0..h).step_by(2) {
         for x in (0..w).step_by(2) {
             let mut u = 0;
@@ -78,7 +79,7 @@ fn nv12(f: &Shot, w: usize, h: usize, data: &mut [u8]) {
             for dy in 0..2 {
                 let row = (f.h as usize - 1 - (y + dy).min(f.h as usize - 1)) * f.w as usize;
                 for dx in 0..2 {
-                    let i = (row + (x + dx).min(f.w as usize - 1)) * 4;
+                    let i = (row + (x + dx).min(f.w as usize - 1)) * channels;
                     let (b, g, r) = (
                         f.pixels[i] as i32,
                         f.pixels[i + 1] as i32,
@@ -218,7 +219,10 @@ pub(super) fn save(s: &Snapshot, path: &Path, slow: Option<&SlowMotion>) -> Resu
                     return Ok(decoder.as_ref().unwrap().read(shot, packet)?.pixels);
                 }
                 if shot.nv12 {
-                    return Ok(shot.pixels.clone());
+                    return Ok(match shot.nv12_pixels()? {
+                        std::borrow::Cow::Borrowed(_) => shot.pixels.clone(),
+                        std::borrow::Cow::Owned(raw) => raw.into(),
+                    });
                 }
                 nv12(shot, w as usize, h as usize, &mut input);
                 Ok(Arc::from(input.as_slice()))
@@ -255,10 +259,12 @@ pub(super) fn save(s: &Snapshot, path: &Path, slow: Option<&SlowMotion>) -> Resu
         } else {
             for i in 0..count {
                 let f = source_at(i);
+                let restored;
                 let bytes: &[u8] = if let Some(packet) = &f.encoded {
                     &packet.h264
                 } else if f.nv12 {
-                    &f.pixels
+                    restored = f.nv12_pixels()?;
+                    &restored
                 } else {
                     nv12(f, w as usize, h as usize, &mut input);
                     &input

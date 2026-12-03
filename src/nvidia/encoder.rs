@@ -1,5 +1,5 @@
 use super::*;
-use crate::replay::{AccessUnit, Shot};
+use crate::replay::{AccessUnit, Shot, ThumbnailCompressor};
 use std::sync::{
     Arc,
     mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel},
@@ -78,6 +78,7 @@ const THUMBNAIL_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 15);
 #[derive(Default)]
 struct SeekThumbnails {
     previous: Option<(Instant, Arc<[u8]>)>,
+    compressor: ThumbnailCompressor,
 }
 
 impl SeekThumbnails {
@@ -107,7 +108,7 @@ impl SeekThumbnails {
                     proxy.extend_from_slice(&shot.pixels[index..index + 2]);
                 }
             }
-            let pixels: Arc<[u8]> = proxy.into();
+            let pixels = self.compressor.store(proxy, tw as usize, th as usize);
             self.previous = Some((shot.time, pixels.clone()));
             pixels
         };
@@ -176,6 +177,7 @@ mod tests {
         let mut thumbnails = SeekThumbnails::default();
         let mut history: Vec<Shot> = Vec::new();
         let mut unique = 0;
+        let mut latest_seek = 0;
         for i in 0..90u8 {
             let time = start + Duration::from_secs_f64(f64::from(i) / 90.);
             let packet = Arc::new(AccessUnit {
@@ -195,13 +197,16 @@ mod tests {
             assert_eq!(shot.time, time);
             assert!(Arc::ptr_eq(shot.encoded.as_ref().unwrap(), &packet));
             assert_eq!((shot.w, shot.h), (320, 180));
-            let source = shot.pixels[0] as usize;
-            if source == history.len() {
+            if history.is_empty() || !Arc::ptr_eq(&shot.pixels, &history[latest_seek].pixels) {
                 unique += 1;
-                assert!(shot.pixels.iter().all(|&p| p == i));
+                let uncompressed = Shot {
+                    pixels: vec![i; 320 * 180 * 3 / 2].into(),
+                    ..shot.clone()
+                };
+                assert_eq!(shot.bgrx(), uncompressed.bgrx());
+                latest_seek = history.len();
             } else {
-                assert!(Arc::ptr_eq(&shot.pixels, &history[source].pixels));
-                assert!(time - history[source].time < THUMBNAIL_INTERVAL);
+                assert!(time - history[latest_seek].time < THUMBNAIL_INTERVAL);
             }
             history.push(shot);
         }

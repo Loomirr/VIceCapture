@@ -97,6 +97,20 @@ def measure(args):
                      deband_cas=dict(**nvenc,deband_strength=100,sharpen="cas",sharpen_strength=65),
                      nvenc_cas=dict(**nvenc,sharpen="cas",sharpen_strength=65),
                      nvenc_luma=dict(**nvenc,sharpen="luma",sharpen_strength=65))
+    if args.frame_modes:
+        # Keep the generator as the variable for VFG. Exercise other scaling paths
+        # with engines that can consume them, including SDK-owned presentation.
+        cases = {f"fixed-{n}x": dict(fg_multiplier=n, scale="fsr1") for n in range(2, 9)}
+        cases.update({f"target-{fps}": dict(target_fps=str(fps), scale="fsr1") for fps in (60, 90, 120)})
+        cases.update({
+            "original": dict(framegen=False, scale="nearest"),
+            "auto": dict(engine="auto", target_fps="90", scale="linear"),
+            "optical-flow": dict(engine="optical-flow", target_fps="90", scale="sharp"),
+            "nvoffruc": dict(engine="nvoffruc", target_fps="60", scale="nis"),
+            "dlss": dict(engine="dlss", target_fps="60", scale="fsr1"),
+            "fsr31": dict(engine="fsr31", target_fps="60", scale="fsr31"),
+            "xess": dict(engine="xess", target_fps="60", scale="linear"),
+        })
     if args.case:
         cases = {key: cases[key] for key in args.case}
     results = []
@@ -114,7 +128,7 @@ def measure(args):
             entries = out / f"{name}.csv"
             cmd = [str(args.exe.resolve()), "--config", str(conf), "--background-test",
                    "--test-pattern","--test-pattern-hud","--test-pattern-repeat","2",
-                   "--size","2560x1440","--test-output-size","2560x1440","--fps","60",
+                   "--size",args.size,"--test-output-size",args.output_size or args.size,"--fps","60",
                    "--render-adapter",args.adapter,"--no-vsync","--no-audio","--seconds",
                    str(args.seconds),"--timing-csv",str(entries)]
             if args.continuous:
@@ -124,7 +138,8 @@ def measure(args):
             if args.fog:
                 cmd.append("--test-pattern-fog")
             before = set(media.glob("*.mp4"))
-            mark = key == "export720" or case.get("replay_nvenc", False)
+            recording = case.get("replay_nvenc", False) and case.get("replay_seconds", 0) > 0
+            mark = key == "export720" or recording
             code, log, peak = run_viewer(cmd, media, mark, args.pre_roll+1 if case.get("replay_nvenc") else 4)
             (out / f"{name}.log").write_text(log,encoding="utf-8")
             if code or args.adapter not in log or any(t in log for t in ["unavailable","interrupted","Capture format error"]):
@@ -132,19 +147,28 @@ def measure(args):
             if mark and not any(".partial." not in p.name for p in set(media.glob("*.mp4"))-before):
                 raise RuntimeError("F4 did not finalize an MP4")
             gpu=re.search(r"GPU replay samples · (\d+) original · (\d+) generated",log)
-            if case.get("replay_hd") and (not gpu or sum(map(int,gpu.groups())) < (args.seconds-2)*25):
+            if case.get("replay_hd") and case.get("replay_seconds", 0) > 0 and not recording and (not gpu or sum(map(int,gpu.groups())) < (args.seconds-2)*25):
                 raise RuntimeError("720p30 replay did not keep pace: "+log)
             encoded=re.search(r"NVENC replay · (\d+) encoded · (\d+) queue drops",log)
-            if case.get("replay_nvenc") and (not encoded or not int(encoded[1])):
+            if recording and (not encoded or not int(encoded[1])):
                 raise RuntimeError("No hardware-encoded replay samples: "+log)
             with entries.open(encoding="utf-8") as f:
                 rows=[r for r in csv.DictReader(f) if float(r["present_return_ms"])>=2000]
             times=[float(r["present_return_ms"]) for r in rows]
             latency=sorted(float(r["receive_to_present_ms"]) for r in rows if r["kind"]=="original")
-            result=dict(case=key,run=n+1,output_fps=(len(rows)-1)*1000/(times[-1]-times[0]),
+            if len(rows) < 2 or not latency or times[-1] <= times[0]:
+                raise RuntimeError(f"{name}: insufficient presentation timing samples")
+            # XeSS can submit both an anchor and a midpoint in a single SDK call.
+            span = (times[-1] - times[0]) / 1000
+            sdk_frames = sum(int(r.get("additional_sdk_presents") or 0) for r in rows[1:])
+            generated = sum(r["kind"] == "generated" for r in rows[1:]) + sdk_frames
+            if args.frame_modes and bool(case["framegen"]) != bool(generated):
+                raise RuntimeError(f"{name}: unexpected generated frame count {generated}")
+            result=dict(case=key,run=n+1,output_fps=(len(rows)-1+sdk_frames)/span,generated_fps=generated/span,
                         p50_ms=median(latency),p95_ms=latency[math.ceil(len(latency)*.95)-1],
                         encoded=int(encoded[1]) if encoded else None, queue_drops=int(encoded[2]) if encoded else None,
-                        presentations=len(rows),originals=len(latency),peak_working_mib=peak,
+                        presentations=len(rows)+sum(int(r.get("additional_sdk_presents") or 0) for r in rows),
+                        originals=len(latency),peak_working_mib=peak,
                         replay_samples=[int(x) for x in gpu.groups()] if gpu else [])
             results.append(result)
             (out/"summary.json").write_text(json.dumps(results,indent=2),encoding="utf-8")
@@ -160,8 +184,12 @@ if __name__=="__main__":
     p.add_argument("--continuous", action="store_true", help="Use a continuously moving scene without menu cuts")
     p.add_argument("--dual-audio", action="store_true", help="Record separate synthetic game and mic tracks")
     p.add_argument("--fog", action="store_true", help="Include a banded sky behind the moving HUD scene")
-    p.add_argument("--replay", action="store_true",help="Compare replay quality, enhanced recording and F4 export")
-    p.add_argument("--nvidia-features",action="store_true",help="Measure NvOFFRUC, VFG, sharpening and 1080p60 NVENC")
+    p.add_argument("--size", default="2560x1440", help="Synthetic capture dimensions")
+    p.add_argument("--output-size", help="Preview dimensions; defaults to the capture size")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--frame-modes", action="store_true", help="Exercise fixed 2–8×, Target 60/90/120 and each frame-generation engine")
+    group.add_argument("--replay", action="store_true",help="Compare replay quality, enhanced recording and F4 export")
+    group.add_argument("--nvidia-features",action="store_true",help="Measure NvOFFRUC, VFG, sharpening and 1080p60 NVENC")
     p.add_argument("--pre-roll",type=int,default=3,help="Seconds before F4 for NVENC benchmark")
     p.add_argument("--case", action="append", help="Run only this named benchmark case (repeatable)")
     p.add_argument("--repeats",type=int,default=2)

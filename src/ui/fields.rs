@@ -244,9 +244,9 @@ pub const PAGES: [&[Field]; 8] = [
              "Intel XeSS-FG (experimental)" => Engine::Xess]
         )).when(|s| s.framegen).quick(super::Quick::FrameGen),
         choices!(
-            "Output mode", "Fixed follows game FPS. A target adapts when the game dips.", target_fps,
+            "Output mode", "Target FPS adapts to the game rate, up to the model’s maximum.", target_fps,
             ["Fixed" => FrameTarget::Fixed, "60 FPS" => FrameTarget::Fps60, "90 FPS" => FrameTarget::Fps90, "120 FPS" => FrameTarget::Fps120]
-        ).when(|s| s.framegen && !s.engine.experimental()).quick(super::Quick::FrameGen),
+        ).when(|s| s.framegen).quick(super::Quick::FrameGen),
         choices!(
             "Frames per game frame", "3× turns 30 game FPS into about 90 output FPS.", fg_multiplier,
             ["2×" => 2, "3×" => 3, "4×" => 4, "5×" => 5, "6×" => 6, "7×" => 7, "8×" => 8]
@@ -960,6 +960,39 @@ mod tests {
         assert_eq!(restored.hdr_controls, HdrControls::default());
         assert!(crate::profiles::recall(&mut restored, 0));
         assert_eq!(restored.hdr_controls, tuned);
+        Ok(())
+    }
+
+    #[test]
+    fn all_frame_generators_can_select_and_leave_a_target_without_changing_the_saved_multiplier()
+    -> Result<()> {
+        let output = &PAGES[0][FG_OUTPUT];
+        let multiplier = &PAGES[0][FG_MULTIPLIER];
+        let mut s = Settings {
+            framegen: true,
+            fg_multiplier: 3,
+            ..Default::default()
+        };
+        for engine in [
+            Engine::Auto,
+            Engine::Nvidia,
+            Engine::OpticalFlow,
+            Engine::Nvoffruc,
+            Engine::Fsr31,
+            Engine::Dlss,
+            Engine::Xess,
+        ] {
+            s.engine = engine;
+            assert!((output.applies)(&s));
+            for selection in ["1", "2", "3"] {
+                (output.write)(&mut s, selection)?;
+                assert_eq!((output.read)(&s), selection);
+                assert!(!(multiplier.applies)(&s));
+            }
+            (output.write)(&mut s, "0")?;
+            assert_eq!((multiplier.applies)(&s), !engine.experimental());
+            assert_eq!(s.fg_multiplier, 3);
+        }
         Ok(())
     }
 

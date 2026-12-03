@@ -855,11 +855,11 @@ impl Panel {
             },
         );
         for (row, field) in self.rows.iter_mut().zip(fields) {
-            if self.page == RTX && matches!(field.input, Input::Selector(_)) {
+            if self.page == RTX && field.label == "Upscaling filter" {
                 set_text(
                     row.hint,
                     if draft.scale == Scale::Fsr31 && draft.hdr != crate::config::Hdr::Off {
-                        "HDR10 output uses FSR 1 for this selection."
+                        "When scaling HDR frames, VIce uses FSR 1."
                     } else {
                         field.hint
                     },

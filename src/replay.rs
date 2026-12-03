@@ -1,4 +1,7 @@
 use crate::capture::{Format, Frame, Mode, Plane};
+#[path = "replay_compression.rs"]
+mod compression;
+pub(crate) use compression::ThumbnailCompressor;
 #[path = "replay_mp4.rs"]
 mod mp4;
 use anyhow::{Context, Result, ensure};
@@ -31,6 +34,8 @@ pub struct Shot {
     pub time: Instant,
     pub w: u32,
     pub h: u32,
+    // BGR/BGRX uses three/four bytes per pixel. NV12 normally uses 3/2;
+    // a shorter NV12 buffer holds the losslessly compressed pixels.
     pub pixels: Arc<[u8]>,
     pub nv12: bool,
     pub encoded: Option<Arc<AccessUnit>>,
@@ -50,13 +55,16 @@ impl Shot {
         };
         let w = (m.width as f64 * scale).round().max(1.) as u32;
         let h = (m.height as f64 * scale).round().max(1.) as u32;
-        let mut pixels = vec![0; (w * h * 4) as usize];
+        // A screenshot uses a Windows BGRX bitmap. Clean rewind keeps only
+        // the three color channels and expands them when painting or saving a BMP.
+        let channels = if full { 4 } else { 3 };
+        let mut pixels = vec![0; (w * h) as usize * channels];
         f.with_plane(|p| {
             for y in 0..h {
                 let sy = ((2 * y + 1) * m.height / (2 * h)).min(m.height - 1);
                 let row = if p.flipped { m.height - 1 - sy } else { sy };
                 let pos = p.offset + row as usize * p.stride;
-                if w == m.width && m.format == Format::Bgrx {
+                if channels == 4 && w == m.width && m.format == Format::Bgrx {
                     let dest = ((h - 1 - y) * w * 4) as usize;
                     let len = w as usize * 4;
                     pixels[dest..dest + len].copy_from_slice(&p.data[pos..pos + len]);
@@ -64,12 +72,13 @@ impl Shot {
                 }
                 for x in 0..w {
                     let sx = (((2 * x + 1) * m.width / (2 * w)).min(m.width - 1)) as usize;
-                    let out = (((h - 1 - y) * w + x) * 4) as usize;
+                    let out = ((h - 1 - y) * w + x) as usize * channels;
                     if m.format == Format::Bgrx {
-                        pixels[out..out + 4]
-                            .copy_from_slice(&p.data[pos + sx * 4..pos + sx * 4 + 4]);
+                        pixels[out..out + channels]
+                            .copy_from_slice(&p.data[pos + sx * 4..pos + sx * 4 + channels]);
                     } else {
-                        pixels[out..out + 4].copy_from_slice(&yuv(m, &p, pos, sx, sy as usize));
+                        pixels[out..out + channels]
+                            .copy_from_slice(&yuv(m, &p, pos, sx, sy as usize)[..channels]);
                     }
                 }
             }
@@ -86,12 +95,43 @@ impl Shot {
     }
 }
 impl Shot {
+    fn nv12_pixels(&self) -> Result<std::borrow::Cow<'_, [u8]>> {
+        let (w, h) = (self.w as usize, self.h as usize);
+        let raw_size = w * h * 3 / 2;
+        ensure!(
+            self.nv12
+                && w >= 2
+                && h >= 2
+                && w.is_multiple_of(2)
+                && h.is_multiple_of(2)
+                && self.pixels.len() <= raw_size,
+            "Invalid rewind NV12 frame"
+        );
+        if self.pixels.len() == raw_size {
+            return Ok(std::borrow::Cow::Borrowed(&self.pixels));
+        }
+        Ok(compression::restore(&self.pixels, w, h)
+            .context("Could not restore lossless rewind frame")?
+            .into())
+    }
+
     pub fn bgrx(&self) -> std::borrow::Cow<'_, [u8]> {
+        let (w, h) = (self.w as usize, self.h as usize);
         if !self.nv12 {
+            if self.pixels.len() == w * h * 3 {
+                let mut expanded = Vec::with_capacity(w * h * 4);
+                for bgr in self.pixels.chunks_exact(3) {
+                    expanded.extend_from_slice(bgr);
+                    expanded.push(255);
+                }
+                return expanded.into();
+            }
             return std::borrow::Cow::Borrowed(&self.pixels);
         }
-        let (w, h) = (self.w as usize, self.h as usize);
-        let (ys, uv) = self.pixels.split_at(w * h);
+        let Ok(pixels) = self.nv12_pixels() else {
+            return vec![0; w * h * 4].into();
+        };
+        let (ys, uv) = pixels.split_at(w * h);
         let mut out = vec![0; w * h * 4];
         for y in 0..h {
             for x in 0..w {
@@ -322,6 +362,7 @@ impl Sound {
 pub struct Replay {
     seen_through: Option<Instant>,
     frames: VecDeque<Arc<Shot>>,
+    compression: Option<compression::HistoryCompressor>,
     next: Option<Instant>,
     settings: CaptureOptions,
     pending: Option<(Instant, Instant)>,
@@ -390,6 +431,7 @@ impl Replay {
     pub fn configure(&mut self, opt: CaptureOptions) -> bool {
         let canceled = self.pending.take().is_some();
         self.settings = opt;
+        self.compression = None;
         self.sound.seconds.store(
             if opt.seconds == 0 {
                 0
@@ -421,18 +463,34 @@ impl Replay {
         self.push(Shot::capture(f, false)?);
         Ok(())
     }
-    pub fn push(&mut self, shot: Shot) {
+    pub fn push(&mut self, mut shot: Shot) {
         if self
             .frames
             .back()
             .is_some_and(|s| (s.w, s.h) != (shot.w, shot.h))
         {
             self.frames.clear();
+            self.compression = None;
             self.seen_through = None;
             self.pending = None;
         }
         if self.frames.back().is_some_and(|s| s.time >= shot.time) {
             return;
+        }
+        if let Some(prev) = self.frames.back() {
+            if prev.nv12 == shot.nv12
+                && !Arc::ptr_eq(&prev.pixels, &shot.pixels)
+                && prev.pixels == shot.pixels
+            {
+                shot.pixels = Arc::clone(&prev.pixels);
+            }
+            if let (Some(previous), Some(current)) = (&prev.encoded, &shot.encoded)
+                && (previous.width, previous.height) == (current.width, current.height)
+                && !Arc::ptr_eq(previous, current)
+                && previous.h264 == current.h264
+            {
+                shot.encoded = Some(previous.clone());
+            }
         }
         let sec = self.settings.seconds.max(
             self.settings.before
@@ -449,11 +507,23 @@ impl Replay {
             self.frames.pop_front();
         }
         self.frames.push_back(Arc::new(shot));
+        if self.settings.hd
+            && !self.settings.nvenc
+            && self.settings.seconds > 0
+            && self.frames.len() >= 2
+        {
+            self.compression
+                .get_or_insert_with(compression::HistoryCompressor::new)
+                .advance(&mut self.frames);
+        }
     }
     pub fn hold(&mut self, time: Instant) {
         // GPU readback and NVENC can finish after the next live frame arrives.
         // Advance the review clock without inserting a duplicate ahead of those pictures.
         self.seen_through = Some(time);
+        if let Some(compression) = &mut self.compression {
+            compression.advance(&mut self.frames);
+        }
     }
     fn latest(&self) -> Option<Instant> {
         self.frames
@@ -832,6 +902,95 @@ mod tests {
     }
 
     #[test]
+    fn hd_history_preserves_open_snapshots_trim_and_pixels_across_mode_changes() -> Result<()> {
+        let mut ring = Replay::default();
+        let opt = CaptureOptions {
+            seconds: 5,
+            hd: true,
+            effects: true,
+            ..Default::default()
+        };
+        ring.configure(opt);
+        let start = Instant::now();
+        let period = opt.period();
+        let make = |i: u32, mark: u8| {
+            let (w, h) = (128, 72);
+            let pixels = (0..w * h * 3 / 2)
+                .map(|p| {
+                    if p < w * h {
+                        (32 + (p % w) / 8 + p / w / 4) as u8 + mark
+                    } else if p % 2 == 0 {
+                        90 + mark
+                    } else {
+                        160 - mark
+                    }
+                })
+                .collect::<Vec<u8>>()
+                .into();
+            Shot {
+                time: start + period * i,
+                w,
+                h,
+                pixels,
+                nv12: true,
+                encoded: None,
+            }
+        };
+        let originals = [make(0, 0), make(1, 0), make(2, 10), make(3, 20)];
+        ring.push(originals[0].clone());
+        ring.push(originals[1].clone());
+        let open = ring.range(start, start + period * 2)?;
+        ring.push(originals[2].clone());
+        ring.push(originals[3].clone());
+        let raw_size = originals[0].pixels.len();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while ring.frames[2].pixels.len() == raw_size {
+            ensure!(
+                Instant::now() < deadline,
+                "History worker did not compress both moving pictures"
+            );
+            ring.hold(start + period * 3);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(ring.frames[0].pixels.len() < raw_size);
+        assert!(Arc::ptr_eq(&ring.frames[0].pixels, &ring.frames[1].pixels));
+        assert!(Arc::ptr_eq(&open.frames[0].pixels, &originals[0].pixels));
+        assert!(Arc::ptr_eq(&ring.frames[3].pixels, &originals[3].pixels));
+        let trimmed = ring.range(start + period, start + period * 3)?;
+        assert_eq!(
+            (trimmed.start, trimmed.end),
+            (start + period, start + period * 3)
+        );
+        assert_eq!(trimmed.frames.len(), 2);
+        for (stored, original) in ring.frames.iter().zip(&originals) {
+            assert_eq!(stored.time, original.time);
+            assert_eq!(&*stored.nv12_pixels()?, &*original.pixels);
+            assert_eq!(stored.bgrx(), original.bgrx());
+        }
+        // An outstanding result for this timestamp must never replace a new profile's frame.
+        ring.push(make(4, 30));
+        ring.configure(CaptureOptions { nvenc: true, ..opt });
+        let replacement = make(3, 40);
+        ring.push(replacement.clone());
+        ring.hold(start + period * 4);
+        assert!(ring.compression.is_none());
+        assert!(Arc::ptr_eq(&ring.frames[0].pixels, &replacement.pixels));
+        ring.configure(opt);
+        ring.push(make(0, 0));
+        ring.push(make(1, 10));
+        ring.push(Shot {
+            w: 2,
+            h: 2,
+            pixels: vec![128; 6].into(),
+            ..make(2, 0)
+        });
+        assert!(ring.compression.is_none());
+        assert_eq!(ring.frames.len(), 1);
+        assert_eq!(&*ring.frames[0].nv12_pixels()?, &[128; 6]);
+        Ok(())
+    }
+
+    #[test]
     fn live_clock_keeps_delayed_encoder_pictures_and_extends_still_scenes() -> Result<()> {
         let mut ring = Replay::default();
         ring.configure(CaptureOptions {
@@ -898,6 +1057,53 @@ mod tests {
             let image = Shot::capture(&Frame::from_pattern(mode, data, 1), true)?;
             assert_eq!(&image.pixels[..8], &[0, 0, 0, 255, 255, 255, 255, 255]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn clean_replay_preserves_rgb_and_shares_only_exact_repeats() -> Result<()> {
+        let m = Mode::pattern(&Settings {
+            width: 64,
+            height: 36,
+            ..Default::default()
+        });
+        let mut source: Vec<u8> = (0..m.width * m.height)
+            .flat_map(|i| [(i >> 3) as u8, i as u8, (i / 31) as u8, 255])
+            .collect();
+        let frame = Frame::from_pattern(m, source.clone(), 0);
+        let clean = Shot::capture(&frame, false)?;
+        assert_eq!(clean.pixels.len(), (m.width * m.height * 3) as usize);
+        assert_eq!(clean.bgrx(), Shot::capture(&frame, true)?.bgrx());
+        let mut ring = Replay::default();
+        ring.reset(5);
+        ring.push(clean.clone());
+        let same = Frame::from_pattern(m, source.clone(), 1);
+        ring.push(Shot {
+            time: clean.time + PERIOD,
+            ..Shot::capture(&same, false)?
+        });
+        assert!(Arc::ptr_eq(&ring.frames[0].pixels, &ring.frames[1].pixels));
+        source[0] ^= 1;
+        let different = Frame::from_pattern(m, source, 2);
+        ring.push(Shot {
+            time: clean.time + PERIOD * 2,
+            ..Shot::capture(&different, false)?
+        });
+        assert_eq!(ring.frames.len(), 3);
+        assert!(!Arc::ptr_eq(&ring.frames[1].pixels, &ring.frames[2].pixels));
+        for (i, value) in [7, 7, 8].into_iter().enumerate() {
+            let mut shot = clean.clone();
+            shot.time += PERIOD * (i as u32 + 3);
+            shot.encoded = Some(Arc::new(AccessUnit {
+                width: 1920,
+                height: 1080,
+                h264: vec![value; 100],
+            }));
+            ring.push(shot);
+        }
+        let packet = |i: usize| ring.frames[i].encoded.as_ref().unwrap();
+        assert!(Arc::ptr_eq(packet(3), packet(4)));
+        assert!(!Arc::ptr_eq(packet(4), packet(5)));
         Ok(())
     }
     #[test]

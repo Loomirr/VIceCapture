@@ -95,10 +95,6 @@ impl NeuralPicture {
             let after_rtx = native.and_then(|n| n.post_rtx(index));
             if !repeat {
                 // Upload already produced the tone-mapped capture. Reuse it for inference.
-                let input = match (&frames.native, &video.treatment) {
-                    (Some(_), Some(t)) => &t.raw[index],
-                    _ => anchor,
-                };
                 let input = if let Some(n) = native
                     && n.converter.is_some()
                     && !n.neural_sdr
@@ -113,7 +109,7 @@ impl NeuralPicture {
                     );
                     &self.composite
                 } else {
-                    input
+                    anchor
                 };
                 self.history.advance(video, input, frames.mode, reset);
                 self.runtime.process(
@@ -145,9 +141,8 @@ impl NeuralPicture {
                 &[
                     match native {
                         _ if let Some(vsr) = after_rtx => &vsr.anchors[index],
-                        Some(n) if !n.neural_sdr => &n.originals[index],
-                        Some(_) => video.treatment.as_ref().map_or(anchor, |t| &t.raw[index]),
-                        None => anchor,
+                        Some(n) if !n.neural_sdr => n.base(index),
+                        _ => anchor,
                     }
                     .view
                     .clone(),

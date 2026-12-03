@@ -25,7 +25,7 @@ VIce Capture is a low-latency Windows app written in Rust for playing console ga
 - **Record your mic separately.** In **F10 → Capture**, select the card for game audio and your PC microphone under **Mic input**. Clips store separate Game and Microphone AAC tracks. Adjust either recording level independently of your speaker volume. The mic starts off and is never played through your speakers.
 - **Play late.** **Playback → Sound → Night audio** lifts quiet sounds and softens peaks while keeping the original audio in saved clips.
 
-**Sky and fog debanding** in **Picture** softens visible bands in smooth gradients. Drag the strength slider or enter 0–100. Zero turns it off. Choose **Enhanced** replay to include the effect in clips.
+**Sky and fog debanding** in **Picture** softens visible bands in smooth gradients. Drag the strength slider or enter 0–100. Zero turns it off. Debanding, Smart detail and color looks work with native HDR10 and RTX Video HDR. Choose **Enhanced** replay to include the effect in clips.
 
 **Picture → Scaling & HDR → Upscaling filter** shows one sharpness slider for the selected FSR or NIS model and remembers each model’s value. Close saves pending settings to your loaded profile. Press Esc to discard pending edits. **More options** shows additional controls for the selected section.
 
@@ -51,7 +51,7 @@ Press **O** to show the overlay. Here’s how a 30 FPS game can look on a 60 Hz 
 
 Older builds label the estimate **Unique FPS**. HDMI carries the finished picture. In a still scene, the game can keep rendering identical frames, so the estimate is most useful during motion.
 
-To watch the running viewer from PowerShell, run `& '.\tools\Watch Gameplay.ps1' -Seconds 30` in the extracted folder. Add `-CsvPath gameplay.csv` to save the detected game FPS, presented originals, generated frames, total output, skipped slots, receive-to-Present p95, effects and app RAM locally. Use `-ViewerId 1234` to select a particular VIce process. The monitor works with the overlay closed. To inspect the picture as well, run `& '.\tools\VIce Window Snapshot.exe' --output-dir '.\snapshots' --frames 3`. It saves timestamped PNGs of the VIce window on your PC.
+To watch the running viewer from PowerShell, run `& '.\tools\Watch Gameplay.ps1' -Seconds 30` in the extracted folder. Add `-CsvPath gameplay.csv` to save the detected game FPS, presented originals, generated frames, total output, skipped generation slots, replaced game frames, receive-to-Present p95, effects and app RAM locally. A replaced game frame is a distinct picture that was overtaken by newer input before the renderer could take it. Use `-ViewerId 1234` to select a particular VIce process. The monitor works with the overlay closed. To inspect the picture as well, run `& '.\tools\VIce Window Snapshot.exe' --output-dir '.\snapshots' --frames 3`. It saves timestamped PNGs of the VIce window on your PC.
 
 For supported effects, optional DLSS 5 setup and troubleshooting, see the [quick-start guide](distribution/START-HERE.txt).
 

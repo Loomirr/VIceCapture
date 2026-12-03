@@ -247,6 +247,7 @@ impl Generation {
 struct Anchor {
     index: usize,
     input: Input,
+    picture_sequence: Option<u64>,
     picture_pts: i64,
     picture_received: Instant,
 }
@@ -267,6 +268,23 @@ struct Scheduled {
 }
 
 impl Scheduled {
+    fn finish_for_new_input(&mut self, now: Instant, synced_refresh: u32) -> u32 {
+        let skipped = self.slots - self.index;
+        self.index = self.slots;
+        self.missed = true;
+        self.generated_ready = None;
+        self.when = self.last_submission.map_or(now, |last| {
+            let window = pacing::RecoveryWindow::new(
+                self.anchor.picture_received,
+                self.step,
+                self.slots,
+                synced_refresh,
+            );
+            now.max(window.next(self.slots, last, last))
+        });
+        skipped
+    }
+
     fn wake(&self) -> Instant {
         // Once the preceding image was submitted, the existing surface can prepare
         // the next timestep. Present still waits for its own target time.
@@ -275,6 +293,50 @@ impl Scheduled {
         } else {
             self.when
         }
+    }
+}
+
+#[cfg(test)]
+mod capture_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn catch_up_skips_stale_midpoints_once_and_preserves_the_original() {
+        let at = Instant::now();
+        let anchor = Anchor {
+            index: 1,
+            input: Input {
+                arrival: at,
+                sequence: 10,
+                source_pts: 0,
+            },
+            picture_sequence: Some(9),
+            picture_pts: 0,
+            picture_received: at,
+        };
+        let mut pair = Scheduled {
+            previous: anchor,
+            anchor,
+            when: at + Duration::from_millis(25),
+            step: Duration::from_millis(11),
+            slots: 3,
+            index: 2,
+            missed: false,
+            flow_ready: true,
+            generated_ready: Some(Duration::from_millis(1)),
+            last_submission: Some(at),
+            peak_cost: Duration::ZERO,
+            capture_work: Duration::ZERO,
+        };
+        let now = at + Duration::from_millis(1);
+        assert_eq!(pair.finish_for_new_input(now, 120), 1);
+        assert_eq!(pair.index, pair.slots);
+        assert!(pair.generated_ready.is_none() && pair.missed);
+        assert_eq!(pair.wake(), at + Duration::from_secs_f64(1. / 120.));
+        assert_eq!(pair.finish_for_new_input(now, 120), 0);
+        pair.last_submission = None;
+        assert_eq!(pair.finish_for_new_input(now, 0), 0);
+        assert_eq!(pair.wake(), now);
     }
 }
 
@@ -577,6 +639,7 @@ impl Playback {
     }
 
     fn effects_changed(&mut self, before: &Settings, next: &Settings) -> Result<()> {
+        let mut regrade_hdr = None;
         let was_xess = self.owns_presentation();
         if let Some(mode) = self.mode
             && !mode.hdr10
@@ -629,6 +692,15 @@ impl Playback {
             &next.map_sample,
             next.subtitle_region,
         ) {
+            if self.video.hdr_anchors()
+                && let Some(anchor) = self.previous
+            {
+                regrade_hdr = Some((
+                    anchor,
+                    self.neural_input
+                        .or_else(|| self.signature.map(|sig| (sig, anchor.picture_received))),
+                ));
+            }
             self.configure_picture(next);
             if let Some(neural) = &mut self.neural {
                 neural.reset_history();
@@ -715,6 +787,13 @@ impl Playback {
             )
         {
             self.configure_rtx(next);
+        }
+        if let Some((anchor, signal)) = regrade_hdr {
+            self.neural_input = signal;
+            self.previous = Some(anchor);
+            self.last_image = Some(Image::Anchor(anchor.index));
+            self.last_enhanced = false;
+            self.rebuild_capture_effects(anchor, next);
         }
         Ok(())
     }
@@ -1014,41 +1093,13 @@ impl Playback {
         if (change_anchors || self.video.hdr_anchors())
             && let Some(anchor) = self.previous
         {
-            self.video.restore_capture();
             if self.video.converted_anchors()
                 && !settings.compare_rtx
                 && let Some(model) = &mut self.neural
             {
                 model.reset_history();
             }
-            if self.rtx_before_neural(settings) {
-                self.prepared_rtx = self.run_rtx(Image::Anchor(anchor.index), Some(anchor));
-            }
-            if (!held || settings.compare_neural)
-                && let Some((sig, time)) = self.neural_input
-                && let Some(picture) = &mut self.neural
-                && let Err(error) = picture.apply(
-                    &self.video,
-                    anchor.index,
-                    settings.neural_strength,
-                    sig,
-                    time,
-                )
-            {
-                self.neural = None;
-                self.neural_status = format!("DLSS 5 interrupted · {error:#}");
-            }
-        }
-        if self.video.hdr_anchors()
-            && let Some(anchor) = self.previous
-        {
-            if !self.rtx_before_neural(settings)
-                && self.rtx_visible(settings)
-                && !self.trial.bypass()
-            {
-                self.prepared_rtx = self.run_rtx(Image::Anchor(anchor.index), Some(anchor));
-            }
-            self.video.sync_hdr_engine(anchor.index);
+            self.rebuild_capture_effects(anchor, settings);
         }
         if self.owns_presentation()
             && self.prepared_rtx.is_none()
@@ -1062,6 +1113,34 @@ impl Playback {
             self.video.end_comparison();
         }
         Ok(())
+    }
+
+    fn rebuild_capture_effects(&mut self, anchor: Anchor, settings: &Settings) {
+        self.video.restore_capture();
+        let rtx_first = self.rtx_before_neural(settings);
+        if rtx_first {
+            self.prepared_rtx = self.run_rtx(Image::Anchor(anchor.index), Some(anchor));
+        }
+        if (!self.compare || settings.compare_neural)
+            && let Some((sig, time)) = self.neural_input
+            && let Some(picture) = &mut self.neural
+            && let Err(error) = picture.apply(
+                &self.video,
+                anchor.index,
+                settings.neural_strength,
+                sig,
+                time,
+            )
+        {
+            self.neural = None;
+            self.neural_status = format!("DLSS 5 interrupted · {error:#}");
+        }
+        if self.video.hdr_anchors() {
+            if !rtx_first && self.rtx_visible(settings) && !self.trial.bypass() {
+                self.prepared_rtx = self.run_rtx(Image::Anchor(anchor.index), Some(anchor));
+            }
+            self.video.sync_hdr_engine(anchor.index);
+        }
     }
 
     fn rtx_before_neural(&self, s: &Settings) -> bool {
@@ -1476,6 +1555,10 @@ impl Playback {
         let mut sampled = frame.signature;
         let interpolate = self.interpolating(settings);
         let temporal = self.preview_filter(settings) == Scale::Fsr31 && !self.owns_presentation();
+        let known_gap = frame
+            .change
+            .zip(self.previous.and_then(|p| p.picture_sequence))
+            .map(|(new, last)| new.lost_picture_since(last));
         if temporal || (interpolate && (dedup || settings.fg_scene_detection)) {
             let signature = match sampled {
                 Some(s) => s,
@@ -1485,7 +1568,12 @@ impl Playback {
             if interpolate
                 && dedup
                 && self.signature.is_some_and(|previous| {
-                    signature.repeats(previous, settings.duplicate_threshold)
+                    frame.repeats_picture(
+                        self.previous.and_then(|a| a.picture_sequence),
+                        signature,
+                        previous,
+                        settings.duplicate_threshold,
+                    )
                 })
             {
                 metrics.duplicates += 1;
@@ -1495,7 +1583,7 @@ impl Playback {
                 .signature
                 .as_ref()
                 .is_some_and(|prev| signature.scene_cut(prev));
-            if temporal && (scene_change || gap > 1) {
+            if temporal && (scene_change || known_gap.unwrap_or(gap > 1)) {
                 self.video.reset_temporal_history();
             }
             cut = settings.fg_scene_detection && scene_change;
@@ -1505,6 +1593,7 @@ impl Playback {
         let change = frame.change.filter(|_| dedup);
         let anchor = Anchor {
             index: previous.map_or(0, |previous| 1 - previous.index),
+            picture_sequence: change.map(|c| c.sequence),
             picture_pts: change.map_or(frame.timestamp, |c| c.timestamp),
             picture_received: change.map_or(frame.received, |c| c.received),
             input: Input {
@@ -1556,6 +1645,12 @@ impl Playback {
         }
         if finish_hdr_anchor {
             self.video.sync_hdr_engine(anchor.index);
+        }
+        if dedup && known_gap == Some(true) {
+            // The source saw a distinct intervening picture. Interpolation history must
+            // restart even if driver PTS is duplicated or happens to resemble a normal pair.
+            previous = None;
+            self.pacing = Default::default();
         }
         if was_prepared != self.prepared_rtx.is_some() {
             // Only interpolate matching treatments, including at a trial or compare transition.
@@ -1846,7 +1941,6 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
     let mut muted = false;
     let mut reported_fault = None;
     let mut signal = String::from("Opening capture…");
-    let mut next_refresh = Instant::now();
     let mut next_overlay = Instant::now();
     let mut fullscreen = settings.fullscreen;
     let mut last_waiting = true;
@@ -2490,7 +2584,8 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 end = Some(Instant::now() + duration);
             }
         }
-        if Instant::now() >= next_refresh {
+        if ui.display_changed() {
+            playback.video.display_changed();
             playback.refresh = ui.refresh_hz();
             let height = ui.monitor_height();
             if height != playback.display_height {
@@ -2500,7 +2595,6 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     playback.configure_rtx(&settings);
                 }
             }
-            next_refresh = Instant::now() + Duration::from_secs(1);
         }
         let showable = playback.video.drawable() && ui.drawable();
         if playback.owns_presentation() {
@@ -2515,6 +2609,17 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
         }
         let mut used = false;
         if showable && permit {
+            if let Some(pair) = &mut playback.scheduled
+                && pair
+                    .anchor
+                    .picture_sequence
+                    .is_some_and(|id| inbox.lost_picture_since(id))
+            {
+                // The next distinct input has already been replaced. Finish with the real
+                // anchor and release its textures for the freshest capture on the next slot.
+                let refresh = if settings.vsync { playback.refresh } else { 0 };
+                metrics.skip(pair.finish_for_new_input(Instant::now(), refresh));
+            }
             if playback
                 .scheduled
                 .as_ref()
