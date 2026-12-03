@@ -179,6 +179,8 @@ pub fn subtitle_band(m: Mode, p: &Plane<'_>, region: [f32; 4]) -> [f32; 4] {
     let h = m.height as usize;
     let dx = (w / 960).max(1);
     let dy = (h / 540).max(1);
+    // PQ puts 100-nit white near the middle of the luma range.
+    let bright_stroke = if m.hdr10 { 126 } else { 197 };
     let mut minx = w;
     let mut maxx = 0;
     let mut miny = h;
@@ -189,7 +191,7 @@ pub fn subtitle_band(m: Mode, p: &Plane<'_>, region: [f32; 4]) -> [f32; 4] {
         let mut strokes = 0;
         for x in ((w as f32 * region[0]) as usize..(w as f32 * region[2]) as usize).step_by(dx * 2)
         {
-            if luma(m, p, x, y) > 197
+            if luma(m, p, x, y) > bright_stroke
                 && (luma(m, p, x.saturating_sub(dx * 2), y) < 80 || luma(m, p, x + dx * 2, y) < 80)
             {
                 if x - last > dx * 36 {

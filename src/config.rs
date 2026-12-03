@@ -40,6 +40,16 @@ impl OriginalSide {
 }
 
 impl Scale {
+    pub fn sharpness(self, settings: &Settings) -> Option<u32> {
+        match self {
+            Self::Sharp => Some(settings.sharp_strength),
+            Self::Fsr1 => Some(settings.fsr_sharpness),
+            Self::Nis => Some(settings.nis_sharpness),
+            Self::Fsr31 => Some(settings.fsr31_sharpness),
+            Self::Nearest | Self::Linear => None,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Nearest => "Nearest",
@@ -665,7 +675,7 @@ pub struct Args {
     /// Percentage of each interpolation slot available for inference.
     #[arg(long, value_parser = clap::value_parser!(u32).range(25..=100))]
     pub fg_budget_percent: Option<u32>,
-    /// Disable scene-cut detection for Maxine and experimental frame generation.
+    /// Allow frame generation across abrupt changes of scene.
     #[arg(long)]
     pub no_fg_scene_detection: bool,
     #[arg(long)]

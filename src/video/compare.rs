@@ -459,6 +459,179 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an explicitly selected hardware adapter"]
+    fn generated_frames_reject_color_ghosts_and_hard_cuts() -> Result<()> {
+        hidden_video(|v| {
+            let settings = Settings {
+                width: 640,
+                height: 360,
+                fps: 30.,
+                vsync: false,
+                framegen: true,
+                engine: Engine::OpticalFlow,
+                fg_multiplier: 3,
+                ..Settings::default()
+            };
+            let mode = Mode::pattern(&settings);
+            let mut p = Playback::new(v);
+            p.set_mode(mode, &settings)?;
+            let red = [0, 0, 255, 255];
+            let green = [0, 75, 0, 255]; // Same Rec.709 luma as red to within one code.
+            let background = [32, 32, 32, 255];
+            let patch = |color: [u8; 4]| {
+                let mut pixels = background.repeat((mode.width * mode.height) as usize);
+                for y in 125..235 {
+                    for x in 240..400 {
+                        let i = (y * mode.width + x) as usize * 4;
+                        pixels[i..i + 4].copy_from_slice(&color);
+                    }
+                }
+                pixels
+            };
+            p.video
+                .upload(&Frame::from_pattern(mode, patch(red), 0), 0)?;
+            p.video
+                .upload(&Frame::from_pattern(mode, patch(green), 1), 1)?;
+            for (index, expected) in [(1, [255, 0, 0]), (2, [0, 75, 0])] {
+                p.video
+                    .optical_flow(0, 1, settings.quality, index, 3, index == 1)?;
+                let generated = readback(&p.video, p.video.textures().unwrap()[2])?;
+                let center = ((mode.height / 2 * mode.width + mode.width / 2) * 4) as usize;
+                assert_eq!(
+                    &generated[center..center + 3],
+                    &expected,
+                    "3× frame {index} blended unrelated colors"
+                );
+                assert_eq!(&generated[..3], &background[..3]);
+            }
+            // The live scheduler must display the new anchor immediately when the whole scene cuts.
+            let mut metrics = Stats::new(false);
+            for (index, color) in [red, green].into_iter().enumerate() {
+                let mut frame = Frame::from_pattern(
+                    mode,
+                    color.repeat((mode.width * mode.height) as usize),
+                    index as u64 + 1,
+                );
+                frame.timestamp = index as i64 * 333333;
+                frame.received = Instant::now() + Duration::from_millis(300);
+                p.accept(&frame, &settings, &mut metrics)?;
+            }
+            assert_eq!(metrics.duplicates, 0);
+            assert_eq!(metrics.generated, 0);
+            assert_eq!(metrics.originals, 2);
+            assert!(p.scheduled.is_none());
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires an HDR display and NVIDIA RTX Video HDR"]
+    fn generated_hdr_frames_restore_original_map_and_subtitle_pixels() -> Result<()> {
+        use crate::{capture::Pattern, config::Hdr, looks::MapSample};
+        hidden_video(|mut v| {
+            let (w, h) = (1280usize, 720usize);
+            for hdr in [Hdr::Native, Hdr::Rtx] {
+                let mut s = Settings {
+                    width: w as u32,
+                    height: h as u32,
+                    hdr,
+                    protect_subtitles: true,
+                    protect_map: true,
+                    ..Settings::default()
+                };
+                let mode = if hdr == Hdr::Native {
+                    Pattern::Hdr(1).mode(&s)
+                } else {
+                    Mode::pattern(&s)
+                };
+                let scene = |tick| {
+                    let mut pixels = [40, 40, 40, 255].repeat(w * h);
+                    crate::capture::game_hud(&mut pixels, w, h, tick);
+                    if mode.hdr10 {
+                        // Controlled neutral P010 capture. White glyphs are ~150 nits,
+                        // a normal caption luminance well below the old SDR code cutoff.
+                        let mut pq = Vec::with_capacity(w * h * 3);
+                        for pixel in pixels.chunks_exact(4) {
+                            pq.extend_from_slice(
+                                &((64 + 2 * u16::from(pixel[0])) << 6).to_le_bytes(),
+                            );
+                        }
+                        pq.extend((512u16 << 6).to_le_bytes().repeat(w * h / 2));
+                        pixels = pq;
+                    }
+                    Frame::from_pattern(mode, pixels, tick)
+                };
+                let hud = scene(0);
+                s.map_sample = Some(hud.with_plane(|p| {
+                    MapSample::learn([1. / 16., 0.75, 0.25, 15. / 16.], mode, &p)
+                })?);
+                v.set_mode(mode)?;
+                v.configure_hdr(&s, hdr == Hdr::Rtx)?;
+                v.configure_hdr_generation(true, None)?;
+                v.configure_treatment(&s)?;
+                v.upload(&hud, 0)?;
+                v.upload(&hud, 1)?;
+                let frames = v.frames.as_ref().unwrap();
+                let original = readback(
+                    &v,
+                    &frames
+                        .native
+                        .as_ref()
+                        .context("missing PQ anchors")?
+                        .originals[0]
+                        .raw,
+                )?;
+                // Inject a visible interpolation error. Exact original PQ codes should be
+                // recovered under the detected HUD while the surrounding generated frame survives.
+                unsafe {
+                    v.context.ClearRenderTargetView(
+                        frames.fg_output().target.as_ref().unwrap(),
+                        &[0.85, 0., 0.3, 1.],
+                    );
+                }
+                let render = |v: &mut Video| -> Result<Vec<u8>> {
+                    v.render(
+                        Some(Image::Generated),
+                        Picture::Capture,
+                        Scale::Linear,
+                        0,
+                        None,
+                    )?;
+                    assert!(v.native_hdr_active(), "{:?}", v.hdr_status());
+                    readback(v, &unsafe { v.swap_chain.GetBuffer::<ID3D11Texture2D>(0)? })
+                };
+                let out = render(&mut v)?;
+                let pixel = |data: &[u8], x: usize, y: usize| {
+                    let i = (w * y + x) * 4;
+                    u32::from_le_bytes(data[i..i + 4].try_into().unwrap())
+                };
+                let tint = pixel(&out, 30, 30);
+                for (x, y) in [(120, 600), (484, 637)] {
+                    assert_ne!(pixel(&original, x, y), tint);
+                    assert_eq!(
+                        pixel(&out, x, y),
+                        pixel(&original, x, y),
+                        "{hdr:?} failed to preserve HUD at {x},{y}"
+                    );
+                }
+                v.upload(&scene(100), 1)?;
+                let menu = render(&mut v)?;
+                assert_eq!(
+                    pixel(&menu, 120, 600),
+                    tint,
+                    "stale map after menu transition"
+                );
+                assert_eq!(
+                    pixel(&menu, 484, 637),
+                    tint,
+                    "stale caption after menu transition"
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     #[ignore = "requires local NVIDIA VFG and NvOFFRUC runtimes"]
     fn optical_flow_midpoints_against_a_known_moving_picture() -> Result<()> {
         let sdk = crate::nvidia::find_sdk(None, None)?;
@@ -944,6 +1117,147 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires NVIDIA VSR, neural rendering and an HDR display"]
+    fn hdr_vsr_keeps_moving_highlights_in_the_submitted_capture() -> Result<()> {
+        use crate::capture::{Pattern, pq_pattern_background, pq_pattern_motion};
+        use crate::config::EffectColor::{MatchInput, Sdr};
+        hidden_video(|video| {
+            let mut s = Settings {
+                width: 1280,
+                height: 720,
+                fps: 60.,
+                hdr: crate::config::Hdr::Native,
+                rtx_height: 720,
+                rtx_strength: 100,
+                rtx: true,
+                neural_strength: 100,
+                framegen: false,
+                ..Default::default()
+            };
+            let mut playback = Playback::new(video);
+            for (converted, neural, color) in [
+                (false, true, Sdr),
+                (false, false, MatchInput),
+                (true, true, Sdr),
+            ] {
+                s.neural = neural;
+                s.rtx_color = color;
+                s.hdr = if converted {
+                    crate::config::Hdr::Rtx
+                } else {
+                    crate::config::Hdr::Native
+                };
+                let mode = if converted {
+                    Mode::pattern(&s)
+                } else {
+                    Pattern::Hdr(2).mode(&s)
+                };
+                playback.set_mode(mode, &s)?;
+                assert_eq!(playback.video.converted_anchors(), converted);
+                let deadline = Instant::now() + Duration::from_secs(25);
+                while playback.rtx_loading.is_some() && Instant::now() < deadline {
+                    playback.finish_rtx_load();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(playback.rtx.is_some(), "{}", playback.rtx_status);
+                assert_eq!(
+                    playback.neural.is_some(),
+                    neural,
+                    "{}",
+                    playback.neural_status
+                );
+                for seq in 0..24 {
+                    let right = seq % 2 != 0;
+                    let buf = if converted {
+                        let mut pixels = [16, 16, 16, 255].repeat(1280 * 720);
+                        let x = if right { 700 } else { 200 };
+                        for y in 160..390 {
+                            for p in pixels[(y * 1280 + x) * 4..(y * 1280 + x + 240) * 4]
+                                .chunks_exact_mut(4)
+                            {
+                                p[..3].fill(245);
+                            }
+                        }
+                        pixels
+                    } else {
+                        let mut pixels = pq_pattern_background(1280, 720);
+                        pq_pattern_motion(&mut pixels, 1280, 720, if right { 30 } else { 3 });
+                        pixels
+                    };
+                    playback.accept(
+                        &Frame::from_pattern(mode, buf, seq),
+                        &s,
+                        &mut Stats::new(false),
+                    )?;
+                    let i = playback.previous.unwrap().index;
+                    let v = &mut playback.video;
+                    let n = v.frames.as_ref().unwrap().native.as_ref().unwrap();
+                    let measure = |tex: &ID3D11Texture2D, packed: bool| -> Result<[u32; 2]> {
+                        let data = readback(v, tex)?;
+                        Ok([270, 770].map(|x| {
+                            let j = (1280 * 255 + x) * 4;
+                            if packed {
+                                u32::from_le_bytes(data[j..j + 4].try_into().unwrap()) & 1023
+                            } else {
+                                u32::from(data[j])
+                            }
+                        }))
+                    };
+                    let is_hdr = color == MatchInput;
+                    if converted {
+                        let [a, b] = measure(&n.originals[i].raw, true)?;
+                        assert!(
+                            if right { b > a + 100 } else { a > b + 100 },
+                            "Stale TrueHDR capture {seq}: {a}, {b}"
+                        );
+                        let [a, b] = measure(&v.enhanced.as_ref().unwrap().0.raw, false)?;
+                        assert!(
+                            if right { b > a + 100 } else { a > b + 100 },
+                            "Stale SDR VSR during TrueHDR conversion {seq}: {a}, {b}"
+                        );
+                    }
+                    let anchor = measure(&n.picture(i, mode).0.raw, true)?;
+                    let (dark, bright) = if right {
+                        (anchor[0], anchor[1])
+                    } else {
+                        (anchor[1], anchor[0])
+                    };
+                    if !(bright > if is_hdr { 650 } else { 420 }
+                        && dark + 100 < bright
+                        && (!is_hdr || dark < 350))
+                    {
+                        anyhow::bail!(
+                            "Stale {color:?} capture {seq}, slot {i}: original {:?}, before RTX {:?}, SDK input {:?}, SDK output {:?}, anchor {anchor:?}",
+                            measure(&n.originals[i].raw, true)?,
+                            measure(&n.before_rtx(i).raw, true)?,
+                            measure(&v.enhancement_input.as_ref().unwrap().raw, is_hdr)?,
+                            measure(&v.enhanced.as_ref().unwrap().0.raw, is_hdr)?
+                        );
+                    }
+                    v.render(
+                        Some(Image::Anchor(i)),
+                        Picture::Enhanced,
+                        Scale::Linear,
+                        0,
+                        None,
+                    )?;
+                    let back: ID3D11Texture2D = unsafe { v.swap_chain.GetBuffer(0)? };
+                    let data = readback(v, &back)?;
+                    let [a, b] = [270, 770].map(|x| {
+                        let j = (1280 * 255 + x) * 4;
+                        u32::from_le_bytes(data[j..j + 4].try_into().unwrap()) & 1023
+                    });
+                    assert!(
+                        if right { b > a + 100 } else { a > b + 100 },
+                        "Stale preview {color:?} frame {seq}: {a}, {b}"
+                    );
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     #[ignore = "requires NVIDIA VFG and an HDR-enabled display"]
     fn native_hdr_generates_two_distinct_pq_frames_and_upscales_to_1440p() -> Result<()> {
         use crate::capture::{Pattern, pq_pattern_background, pq_pattern_motion};
@@ -1042,6 +1356,33 @@ mod tests {
             }
             positions.push(next);
             assert!(positions.windows(2).all(|t| t[1] > t[0] + 2.));
+            // Rate priority may resize only the PQ surfaces used for interpolation.
+            // Full-resolution originals and the output color space must survive the switch.
+            p.configure_generation_at(&s, Some(720));
+            let work = p
+                .video
+                .hdr_generation_mode()
+                .context("Missing reduced HDR VFG surfaces")?;
+            assert_eq!((work.width, work.height), (1280, 720));
+            for (i, expected) in originals.iter().enumerate() {
+                p.video.sync_hdr_engine(i);
+                assert!(display(&mut p.video, Image::Anchor(i))? == *expected);
+            }
+            let crate::Generation::Nvidia(engine) = &mut p.generation else {
+                anyhow::bail!(
+                    "{}: missing adaptive VFG engine",
+                    p.fg_error.as_deref().unwrap_or("")
+                );
+            };
+            assert_eq!(engine.height, 720);
+            engine.generate(&p.video, (0, 1), (1, 2), 1, 3, false)?;
+            let reduced = display(&mut p.video, Image::Generated)?;
+            assert!((position(&reduced) - (prev + (next - prev) / 3.)).abs() < 5.);
+            for bit in [0, 10, 20] {
+                let a = (read(&originals[0], 1850, 1200) >> bit) & 1023u32;
+                let b = (read(&reduced, 1850, 1200) >> bit) & 1023u32;
+                assert!(a.abs_diff(b) <= 8, "Reduced midpoint changed HDR color");
+            }
             let status = p.video.hdr_status().unwrap();
             assert!(status.contains("1920×1080 → 2560×1440") && status.contains("FSR 1"));
             eprintln!("{status}, moving edge centers {positions:.1?}");
@@ -1053,7 +1394,118 @@ mod tests {
 
     #[test]
     #[ignore = "requires HDR output on the selected adapter"]
-    fn nis_sharpens_ten_bit_hdr_at_native_smaller_and_larger_sizes() -> Result<()> {
+    fn final_sharpening_keeps_hdr_precision_color_and_flat_highlights() -> Result<()> {
+        use crate::capture::{Pattern, pq_pattern_background};
+        use crate::config::{Hdr, Sharpen};
+        hidden_video(|mut v| {
+            let mut s = Settings {
+                width: 640,
+                height: 360,
+                sharpen: Sharpen::Cas,
+                sharpen_strength: 90,
+                sharpen_threshold: 0,
+                ..Default::default()
+            };
+            let (w, h) = (s.width as usize, s.height as usize);
+            let mode = Pattern::Hdr(1).mode(&s);
+            let mut pattern = pq_pattern_background(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let code = if y < h / 2 {
+                        680 + (x / 24 % 16) as u16
+                    } else {
+                        [405, 426, 456, 495, 525, 541, 538, 517, 472, 431][x % 10]
+                    };
+                    let i = (y * w + x) * 2;
+                    pattern[i..i + 2].copy_from_slice(&(code << 6).to_le_bytes());
+                }
+            }
+            // Give the soft detail a hue so that independent channel clipping is detectable.
+            for uv in pattern[(w * h * 2)..].chunks_exact_mut(4) {
+                uv[..2].copy_from_slice(&(480u16 << 6).to_le_bytes());
+                uv[2..].copy_from_slice(&(560u16 << 6).to_le_bytes());
+            }
+            let frame = Frame::from_pattern(mode, pattern, 0);
+            v.set_mode(mode)?;
+            let draw = |v: &mut Video| -> Result<Vec<u8>> {
+                v.render(
+                    Some(Image::Anchor(0)),
+                    Picture::Capture,
+                    Scale::Linear,
+                    0,
+                    None,
+                )?;
+                let back: ID3D11Texture2D = unsafe { v.swap_chain.GetBuffer(0)? };
+                readback(v, &back)
+            };
+            let chroma = |pixel: &[u8]| {
+                let packed = u32::from_le_bytes(pixel.try_into().unwrap());
+                let rgb = [0, 10, 20].map(|shift| {
+                    let code = f64::from((packed >> shift) & 1023u32) / 1023.;
+                    let p = code.powf(32. / 2523.);
+                    ((p - 3424. / 4096.).max(0.) / (2413. / 128. - 2392. / 128. * p))
+                        .powf(16384. / 2610.)
+                });
+                rgb.map(|v| v / rgb.iter().sum::<f64>())
+            };
+            for (output, kind) in [
+                (Hdr::Off, Sharpen::Cas),
+                (Hdr::Native, Sharpen::Cas),
+                (Hdr::Native, Sharpen::Luma),
+                (Hdr::Off, Sharpen::Luma),
+            ] {
+                s.hdr = output;
+                s.sharpen = kind;
+                v.configure_hdr(&s, false)?;
+                v.configure_treatment(&s)?;
+                v.upload(&frame, 0)?;
+                v.bypass_sharpen = true;
+                let baseline = draw(&mut v)?;
+                v.bypass_sharpen = false;
+                let filtered = draw(&mut v)?;
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                unsafe {
+                    v.sharpen_target.as_ref().unwrap().0.raw.GetDesc(&mut desc);
+                }
+                if output == Hdr::Off {
+                    assert_eq!(desc.Format, COLOR);
+                    continue;
+                }
+                assert!(v.native_hdr_active());
+                assert_eq!(desc.Format, DXGI_FORMAT_R10G10B10A2_UNORM);
+                let stride = desc.Width as usize;
+                for x in (12..w - 12).step_by(24) {
+                    let i = 4 * (10 * stride + x * stride / w);
+                    assert_eq!(
+                        &baseline[i..i + 4],
+                        &filtered[i..i + 4],
+                        "Flat HDR highlight changed"
+                    );
+                }
+                let changes = baseline
+                    .chunks_exact(4)
+                    .zip(filtered.chunks_exact(4))
+                    .skip(stride * desc.Height as usize / 2)
+                    .step_by(19)
+                    .filter(|(a, b)| a != b);
+                let mut count = 0;
+                for (a, b) in changes {
+                    let (before, after) = (chroma(a), chroma(b));
+                    assert!(
+                        (0..3).all(|i| (before[i] - after[i]).abs() < 0.012),
+                        "{kind:?} shifted HDR chromaticity: {before:?} -> {after:?}"
+                    );
+                    count += 1;
+                }
+                assert!(count > 100, "{kind:?} did not sharpen the HDR detail");
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires HDR output on the selected adapter"]
+    fn spatial_filters_sharpen_ten_bit_hdr_at_native_smaller_and_larger_sizes() -> Result<()> {
         use crate::capture::Pattern;
         use crate::config::Hdr;
         hidden_video(|video| {
@@ -1098,61 +1550,72 @@ mod tests {
                         SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
                     )?;
                 }
-                let mut pixels = |scale, strength| -> Result<Vec<u16>> {
-                    p.video.render(
+                let pixels = |v: &mut Video, scale, strength| -> Result<Vec<u16>> {
+                    v.render(
                         Some(Image::Anchor(0)),
                         Picture::Capture,
                         scale,
                         strength,
                         None,
                     )?;
-                    let back = unsafe { p.video.swap_chain.GetBuffer::<ID3D11Texture2D>(0)? };
-                    Ok(readback(&p.video, &back)?
+                    let back = unsafe { v.swap_chain.GetBuffer::<ID3D11Texture2D>(0)? };
+                    Ok(readback(v, &back)?
                         .chunks_exact(4)
                         .map(|p| (u32::from_le_bytes(p.try_into().unwrap()) & 1023) as u16)
                         .collect())
                 };
-                let linear = pixels(Scale::Linear, 0)?;
-                let low = pixels(Scale::Nis, 0)?;
-                let high = pixels(Scale::Nis, 100)?;
-                assert!(p.video.native_hdr_active());
-                assert_eq!(p.video.output_filter(Scale::Nis), Scale::Nis);
-                assert!(p.video.hdr_status().unwrap().contains("NIS"));
-                assert!(
-                    low.iter()
-                        .zip(&high)
-                        .filter(|(a, b)| a.abs_diff(**b) >= 2)
-                        .count()
-                        > 100
-                );
-                // Uniform HDR patches retain their ten-bit code values through every pass.
-                let stride = width as usize;
-                let mut checked = 0;
-                for y in (10..height as usize - 10).step_by(11) {
-                    for x in (10..stride - 10).step_by(11) {
-                        let i = y * stride + x;
-                        let code = linear[i];
-                        if code > 515
-                            && (code % 4 == 1 || code % 4 == 2)
-                            && (y - 5..=y + 5).all(|row| {
-                                linear[row * stride + x - 5..=row * stride + x + 5]
-                                    .iter()
-                                    .all(|v| *v == code)
-                            })
-                        {
-                            assert!(
-                                high[i].abs_diff(code) <= 1,
-                                "PQ patch {code} became {}",
-                                high[i]
-                            );
-                            checked += 1;
+                let linear = pixels(&mut p.video, Scale::Linear, 0)?;
+                for scale in [Scale::Nis, Scale::Fsr1] {
+                    let low = pixels(&mut p.video, scale, 0)?;
+                    if scale == Scale::Fsr1 && width <= w as i32 {
+                        assert!(
+                            low == linear,
+                            "FSR 1 at zero sharpness changed un-enlarged pixels"
+                        );
+                    }
+                    let high = pixels(&mut p.video, scale, 100)?;
+                    if scale == Scale::Fsr1 {
+                        assert_eq!(p.video.fsr_target.is_none(), width == w as i32);
+                    }
+                    assert!(p.video.native_hdr_active());
+                    assert_eq!(p.video.output_filter(scale), scale);
+                    assert!(p.video.hdr_status().unwrap().contains(scale.label()));
+                    assert!(
+                        low.iter()
+                            .zip(&high)
+                            .filter(|(a, b)| a.abs_diff(**b) >= 2)
+                            .count()
+                            > 100
+                    );
+                    // Uniform HDR patches retain their ten-bit code values through every pass.
+                    let stride = width as usize;
+                    let mut checked = 0;
+                    for y in (10..height as usize - 10).step_by(11) {
+                        for x in (10..stride - 10).step_by(11) {
+                            let i = y * stride + x;
+                            let code = linear[i];
+                            if code > 515
+                                && (code % 4 == 1 || code % 4 == 2)
+                                && (y - 5..=y + 5).all(|row| {
+                                    linear[row * stride + x - 5..=row * stride + x + 5]
+                                        .iter()
+                                        .all(|v| *v == code)
+                                })
+                            {
+                                assert!(
+                                    high[i].abs_diff(code) <= 1,
+                                    "PQ patch {code} became {}",
+                                    high[i]
+                                );
+                                checked += 1;
+                            }
                         }
                     }
+                    assert!(
+                        checked > 5,
+                        "missing bright ten-bit reference patches at {width}×{height}"
+                    );
                 }
-                assert!(
-                    checked > 5,
-                    "missing bright ten-bit reference patches at {width}×{height}"
-                );
             }
             Ok(())
         })
@@ -1883,6 +2346,44 @@ mod tests {
         })
     }
 
+    fn present_split_midpoint(p: &mut Playback, s: &Settings, stats: &mut Stats) -> Result<()> {
+        let mode = Mode::pattern(s);
+        let before = stats.generated;
+        for tick in 0..8u32 {
+            let mut pixels = Vec::with_capacity((mode.width * mode.height * 4) as usize);
+            for y in 0..mode.height {
+                for x in 0..mode.width {
+                    let stripe = ((x + tick * 4 + y / 3) / 24) % 2;
+                    let detail = 42 + 96 * stripe as u8;
+                    pixels.extend_from_slice(&[(x / 8) as u8, detail, (y / 4) as u8, 255]);
+                }
+            }
+            let mut frame = Frame::from_pattern(mode, pixels, u64::from(tick) + 1);
+            frame.timestamp = i64::from(tick) * 333333;
+            p.accept(&frame, s, stats)?;
+            if tick == 0 {
+                p.set_compare(true, s)?;
+            }
+            while stats.generated == before {
+                let Some(slot) = p.scheduled.take() else {
+                    break;
+                };
+                std::thread::sleep(slot.wake().saturating_duration_since(Instant::now()));
+                p.emit(slot, s, stats)?;
+            }
+            if stats.generated > before {
+                assert!(p.compare && matches!(p.last_image, Some(Image::Generated)));
+                return Ok(());
+            }
+        }
+        anyhow::bail!(
+            "{:?} did not present a generated split frame after {} skipped slots: {:?}",
+            s.engine,
+            stats.skipped,
+            p.fg_error
+        )
+    }
+
     #[test]
     #[ignore = "requires the local NVIDIA VFG, RTX Video and DLSS 5 runtimes"]
     fn hidden_split_nvidia_stack_and_effect_switches() -> Result<()> {
@@ -1915,18 +2416,7 @@ mod tests {
             }
             assert!(playback.rtx.is_some(), "{}", playback.rtx_status);
             let mut metrics = Stats::new(false);
-            let f = pattern(mode, 45);
-            playback.accept(&f, &settings, &mut metrics)?;
-            playback.set_compare(true, &settings)?;
-            let mut f = pattern(mode, 90);
-            f.timestamp = 333333;
-            // Give synthetic inference a generous deadline, independent of desktop load.
-            f.received = Instant::now() + Duration::from_millis(300);
-            playback.accept(&f, &settings, &mut metrics)?;
-            assert!(
-                metrics.generated > 0,
-                "NVIDIA VFG did not submit a generated comparison frame"
-            );
+            present_split_midpoint(&mut playback, &settings, &mut metrics)?;
             assert!(
                 playback.rtx_status.starts_with("RTX 1080p"),
                 "{}",
@@ -2070,17 +2560,83 @@ mod tests {
                 playback.set_mode(mode, &settings)?;
                 assert!(playback.fg_error.is_none(), "{:?}", playback.fg_error);
                 let mut metrics = Stats::new(false);
-                playback.accept(&pattern(mode, 25), &settings, &mut metrics)?;
-                playback.set_compare(true, &settings)?;
-                let mut f = pattern(mode, 75);
-                f.timestamp = 333333;
-                f.received = Instant::now() + Duration::from_millis(400);
-                playback.accept(&f, &settings, &mut metrics)?;
-                assert!(metrics.generated > 0, "{engine:?}: {:?}", playback.fg_error);
+                present_split_midpoint(&mut playback, &settings, &mut metrics)?;
                 playback.set_compare(false, &settings)
             })?;
         }
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the local XeSS-FG and NVIDIA VSR runtimes"]
+    fn xess_presents_rtx_enhanced_sdr_anchors_and_real_midpoints() -> Result<()> {
+        hidden_video(|video| {
+            let mut p = Playback::new(video);
+            let mut s = Settings {
+                width: 1280,
+                height: 720,
+                fps: 30.,
+                engine: Engine::Xess,
+                framegen: true,
+                rtx: true,
+                rtx_height: 720,
+                rtx_strength: 100,
+                vsync: false,
+                ..Settings::default()
+            };
+            let mode = Mode::pattern(&s);
+            p.set_mode(mode, &s)?;
+            assert!(p.owns_presentation(), "{:?}", p.fg_error);
+            let deadline = Instant::now() + Duration::from_secs(25);
+            while p.rtx_loading.is_some() && Instant::now() < deadline {
+                p.finish_rtx_load();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(p.rtx.is_some(), "{}", p.rtx_status);
+            let mut metrics = Stats::new(false);
+            let start = Instant::now();
+            let mut changed = false;
+            for seq in 1..=7 {
+                let mut f = pattern(mode, seq * 20);
+                f.timestamp = i64::from(seq) * 333333;
+                f.received = start + Duration::from_millis(33 * u64::from(seq));
+                p.accept(&f, &s, &mut metrics)?;
+                assert!(p.owns_presentation() && p.prepared_rtx.is_some());
+                let i = p.previous.unwrap().index;
+                let input = p.video.sdk_color(i, true, &mut None)?;
+                let raw = p.video.sdk_color(i, false, &mut None)?;
+                let a = readback(&p.video, &input)?;
+                let b = readback(&p.video, &raw)?;
+                changed |= a
+                    .chunks_exact(4)
+                    .zip(b.chunks_exact(4))
+                    .filter(|(a, b)| a[0].abs_diff(b[0]) > 1)
+                    .count()
+                    > 100;
+                if seq == 3 {
+                    s.compare_rtx = true;
+                    p.set_compare(true, &s)?;
+                }
+                if seq == 5 {
+                    p.set_compare(false, &s)?;
+                }
+            }
+            assert!(changed, "Enhanced XeSS input did not change image detail");
+            assert!(metrics.originals >= 6 && metrics.generated >= 3);
+            s.compare_rtx = false;
+            p.set_compare(true, &s)?;
+            assert!(p.prepared_rtx.is_none());
+            p.set_compare(false, &s)?;
+            assert!(
+                p.prepared_rtx.is_some(),
+                "VSR did not resume on the paused anchor"
+            );
+            let before = s.clone();
+            s.rtx_height = 1080;
+            p.effects_changed(&before, &s)?;
+            assert!(p.owns_presentation() && p.rtx.is_none() && p.rtx_status.contains("720p"));
+            Ok(())
+        })
     }
 
     #[test]

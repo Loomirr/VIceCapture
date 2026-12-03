@@ -13,6 +13,13 @@ struct Params {
     high: [f32; 4],
     deband: [f32; 4],
 }
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub(super) enum HudOutput {
+    Sdr,
+    OriginalPq,
+    SdrInHdr,
+}
 pub(super) struct Treatment {
     pub(super) raw: [Texture; 2],
     grade: ID3D11PixelShader,
@@ -205,6 +212,7 @@ impl Video {
         index: usize,
         target: &Option<ID3D11RenderTargetView>,
         viewport: D3D11_VIEWPORT,
+        output: HudOutput,
     ) -> bool {
         let Some(t) = &self.treatment else {
             return false;
@@ -225,17 +233,32 @@ impl Video {
             return false;
         }
         t.bind(self, &p);
+        let frames = self.frames.as_ref().unwrap();
+        let pq = match output {
+            HudOutput::OriginalPq => frames
+                .native
+                .as_ref()
+                .and_then(|n| n.originals[index].view.clone()),
+            _ => None,
+        };
         unsafe {
-            self.set_constants(self.frames.as_ref().unwrap().mode, 0, 0);
-            self.draw(
-                &t.hud,
-                target,
-                std::slice::from_ref(&t.raw[index].view),
-                viewport,
-            );
+            self.set_constants(frames.mode, output as u32, 0);
+            self.draw(&t.hud, target, &[t.raw[index].view.clone(), pq], viewport);
         }
         true
     }
+    pub fn detected_hud(&self) -> (bool, bool) {
+        if self.protection_paused {
+            return (false, false);
+        }
+        self.treatment
+            .as_ref()
+            .zip(self.last_upload)
+            .map_or((false, false), |(t, (i, _, _))| {
+                (t.params[i].map[2] != 0., t.params[i].text[2] != 0.)
+            })
+    }
+
     pub fn presentation_mask(
         &mut self,
         split: Option<Comparison>,
@@ -258,7 +281,12 @@ impl Video {
             self.context
                 .ClearRenderTargetView(target.target.as_ref().unwrap(), &[0.; 4]);
         }
-        self.retain_hud(index, &target.target, full_view(m.width, m.height));
+        self.retain_hud(
+            index,
+            &target.target,
+            full_view(m.width, m.height),
+            HudOutput::Sdr,
+        );
         if let Some(s) = split {
             self.draw_reference(s, index, &target.target, full_view(m.width, m.height));
         }

@@ -185,9 +185,9 @@ float matchCost(float2 center, float2 shift) {
     [unroll] for (int y = -6; y <= 6; y += 4) {
         [unroll] for (int x = -6; x <= 6; x += 4) {
             float2 p = center + float2(x, y);
-            float a = lumaAt(image0.SampleLevel(pointSampler, (p - shift) / size, 0).rgb);
-            float b = lumaAt(image1.SampleLevel(pointSampler, (p + shift) / size, 0).rgb);
-            cost += abs(a - b);
+            float3 a = image0.SampleLevel(pointSampler, (p - shift) / size, 0).rgb;
+            float3 b = image1.SampleLevel(pointSampler, (p + shift) / size, 0).rgb;
+            cost += lumaAt(abs(a - b));
         }
     }
     return cost * (1.0 / 16) + dot(abs(shift), float2(0.0008, 0.0008));
@@ -230,10 +230,13 @@ float4 synthesize(Vertex vertex) : SV_Target {
     float t = asfloat(inputFormat);
     float3 previous = image0.SampleLevel(smoothSampler, vertex.uv - shift * (2 * t), 0).rgb;
     float3 current = image1.SampleLevel(smoothSampler, vertex.uv + shift * (2 * (1 - t)), 0).rgb;
-    float disagreement = abs(lumaAt(previous) - lumaAt(current));
+    // Equal-brightness colors can belong to different objects. Take the
+    // absolute channel errors before weighting so red and green cannot cancel.
+    float disagreement = lumaAt(abs(previous - current));
     float confidence = 1 - smoothstep(0.07, 0.21, max(disagreement, flow.z));
-    float3 forward = image1.SampleLevel(smoothSampler, vertex.uv, 0).rgb;
-    return float4(lerp(forward, lerp(previous, current, t), confidence), 1);
+    float3 anchor = t < 0.5 ? image0.SampleLevel(smoothSampler, vertex.uv, 0).rgb
+                            : image1.SampleLevel(smoothSampler, vertex.uv, 0).rgb;
+    return float4(lerp(anchor, lerp(previous, current, t), confidence), 1);
 }
 
 float2 exportMotion(Vertex vertex) : SV_Target {

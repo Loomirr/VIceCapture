@@ -79,5 +79,9 @@ float4 retainHud(Vertex v) : SV_Target {
         float4 near=float4(lumaAt(image0.SampleLevel(smoothSampler,v.uv-dx,0).rgb),lumaAt(image0.SampleLevel(smoothSampler,v.uv+dx,0).rgb),lumaAt(image0.SampleLevel(smoothSampler,v.uv-dy,0).rgb),lumaAt(image0.SampleLevel(smoothSampler,v.uv+dy,0).rgb));
         if(!(val>.68 && max(c.r,max(c.g,c.b))-min(c.r,min(c.g,c.b))<.20 && any(near<.42)) && !(val<.39 && any(near>.74))) discard;
     }
+    // Classify strokes on the SDR reference, then restore in the destination's
+    // encoding. Native and capture-converted HDR retain the original PQ codes.
+    if (inputFormat == 1) return float4(image1.SampleLevel(smoothSampler, v.uv, 0).rgb, 1);
+    if (inputFormat == 2) return float4(sdrToPq(c), 1);
     return float4(c,1);
 }

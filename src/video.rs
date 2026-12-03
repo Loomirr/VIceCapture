@@ -1,6 +1,7 @@
 use std::{
     ffi::c_void,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    time::Instant,
 };
 
 use anyhow::{Context, Result, bail};
@@ -30,9 +31,11 @@ mod compare;
 mod hdr;
 mod nis;
 mod replay;
+mod scene;
 mod temporal;
 mod treatment;
 pub use compare::Comparison;
+pub use scene::Signature;
 pub mod neural;
 
 const SHADER: &str = include_str!("video.hlsl");
@@ -40,6 +43,9 @@ const FSR_SHADER: &str = concat!(
     include_str!("video.hlsl"),
     "\n#define A_GPU 1\n#define A_HLSL 1\n",
     include_str!("../third_party/fsr1/ffx_a.h"),
+    // RCAS normalizes its five taps with this reciprocal. The upstream bit
+    // approximation shifts a flat 10-bit patch by multiple PQ code values.
+    "\n#define APrxMedRcpF1(x) rcp(x)\n",
     "\n#define FSR_EASU_F 1\n#define FSR_RCAS_F 1\n",
     include_str!("../third_party/fsr1/ffx_fsr1.h"),
     "\n",
@@ -171,14 +177,14 @@ impl Frames {
         self.native
             .as_ref()
             .and_then(|n| n.engine.as_ref())
-            .map_or(&self.anchors[index], |textures| &textures[index])
+            .map_or(&self.anchors[index], |engine| &engine.surfaces[index])
     }
 
     fn fg_output(&self) -> &Texture {
         self.native
             .as_ref()
             .and_then(|n| n.engine.as_ref())
-            .map_or(&self.generated, |textures| &textures[2])
+            .map_or(&self.generated, |engine| &engine.surfaces[2])
     }
 }
 
@@ -248,23 +254,6 @@ struct Constants {
     size: [f32; 2],
     format: u32,
     options: u32,
-}
-
-#[derive(Clone, Copy)]
-pub struct Signature([u8; 384]);
-
-impl Signature {
-    pub fn repeats(self, previous: Self, threshold: f32) -> bool {
-        self.difference(previous) <= threshold
-    }
-    fn difference(self, previous: Self) -> f32 {
-        self.0
-            .iter()
-            .zip(previous.0)
-            .map(|(a, b)| u32::from(a.abs_diff(b)))
-            .sum::<u32>() as f32
-            / self.0.len() as f32
-    }
 }
 
 /// Select by metadata before creating a device. A pinned adapter must match exactly.
@@ -526,34 +515,6 @@ impl Video {
         Ok(())
     }
 
-    pub fn signature(frame: &Frame) -> Result<Signature> {
-        frame.with_plane(|plane| {
-            let mut values = [0; 384];
-            let width = frame.mode.width as usize;
-            let height = frame.mode.height as usize;
-            for (i, value) in values.iter_mut().enumerate() {
-                let x = ((i % 24) * 2 + 1) * width / 48;
-                let y = ((i / 24) * 2 + 1) * height / 32;
-                let p = plane.offset + y * plane.stride;
-                *value = match frame.mode.format {
-                    Format::P010 => plane.data[p + 2 * x + 1],
-                    Format::Nv12 => plane.data[p + x],
-                    Format::Yuy2 => plane.data[p + x * 2],
-                    Format::Uyvy => plane.data[p + x * 2 + 1],
-                    Format::Bgrx => {
-                        let rgb = &plane.data[p + x * 4..][..3];
-                        ((u16::from(rgb[2]) * 54
-                            + u16::from(rgb[1]) * 183
-                            + u16::from(rgb[0]) * 19)
-                            >> 8) as u8
-                    }
-                    Format::Mjpeg => unreachable!(),
-                };
-            }
-            Ok(Signature(values))
-        })
-    }
-
     pub fn upload(&mut self, frame: &Frame, index: usize) -> Result<()> {
         let (format, options) = frame.with_plane(|plane| unsafe {
             let frames = self
@@ -777,10 +738,23 @@ impl Video {
     pub(crate) fn sdk_color(
         &self,
         index: usize,
+        enhanced: bool,
         scratch: &mut Option<Texture>,
     ) -> Result<ID3D11Texture2D> {
         let frames = self.frames.as_ref().context("Missing SDK anchor")?;
-        let anchor = &frames.anchors[index];
+        let anchor = if enhanced {
+            let (source, size) = self
+                .enhanced
+                .as_ref()
+                .context("Missing enhanced XeSS input")?;
+            anyhow::ensure!(
+                *size == (frames.mode.width, frames.mode.height),
+                "XeSS color and its capture-sized motion field must match"
+            );
+            source
+        } else {
+            &frames.anchors[index]
+        };
         let Some((post, strength, options)) =
             self.sharpening.as_ref().filter(|_| !self.bypass_sharpen)
         else {
@@ -988,31 +962,24 @@ impl Video {
         }
     }
 
-    pub fn present(
-        &mut self,
-        image: Option<Image>,
-        picture: Picture<'_>,
-        scale: Scale,
-        sharpness: u32,
-        vsync: bool,
-        compare: Option<Comparison>,
-    ) -> Result<bool> {
-        if !self.render(image, picture, scale, sharpness, compare)? {
-            return Ok(false);
-        }
+    pub fn submit(&self, vsync: bool, deadline: Option<Instant>) -> Result<Option<Instant>> {
         unsafe {
             let flags = if !vsync && self.tearing {
                 DXGI_PRESENT_ALLOW_TEARING
             } else {
                 DXGI_PRESENT(0)
             };
+            let submitted = Instant::now();
+            if deadline.is_some_and(|limit| submitted >= limit) {
+                return Ok(None);
+            }
             let result = self.swap_chain.Present(u32::from(vsync), flags);
             result.ok()?;
-            Ok(result == windows::core::HRESULT(0))
+            Ok((result == windows::core::HRESULT(0)).then_some(submitted))
         }
     }
 
-    fn render(
+    pub(super) fn render(
         &mut self,
         image: Option<Image>,
         picture: Picture<'_>,
@@ -1080,13 +1047,16 @@ impl Video {
                             &frames.anchors[i]
                         }
                     }
-                    (_, Image::Generated) if native => frames.fg_output(),
+                    (_, Image::Generated) if native => {
+                        texture_size = self.hdr_generation_mode().unwrap_or(frames.mode);
+                        frames.fg_output()
+                    }
                     (_, Image::Generated) if frames.native.is_some() => {
                         // Windows HDR can change while the engine is still processing PQ inputs.
                         self.pq_to_sdr(
                             &frames.fg_output().view,
                             &frames.generated.target,
-                            frames.mode,
+                            self.hdr_generation_mode().unwrap_or(frames.mode),
                             (frames.mode.width, frames.mode.height),
                             sdr_picture,
                         );
@@ -1130,46 +1100,52 @@ impl Video {
                     let texture = texture.clone();
                     let source = self.nis_image(&texture, texture_size, output, sharpness)?;
                     (&self.blit, source)
-                } else if upscale {
+                } else if scale == Scale::Fsr1 && (upscale || sharpness > 0) {
                     if self.fsr.is_none() {
                         self.fsr = Some((
                             pixel_from(&self.device, FSR_SHADER, s!("upscaleFsr"))?,
                             pixel_from(&self.device, FSR_SHADER, s!("sharpenFsr"))?,
                         ));
                     }
-                    if self
-                        .fsr_target
-                        .as_ref()
-                        .is_none_or(|(_, size)| *size != output)
-                    {
-                        self.fsr_target = Some((
-                            Texture::create(
-                                &self.device,
-                                output.0,
-                                output.1,
-                                if native {
-                                    DXGI_FORMAT_R10G10B10A2_UNORM
-                                } else {
-                                    COLOR
-                                },
-                                true,
-                            )?,
-                            output,
-                        ));
-                    }
                     let (easu, rcas) = self.fsr.as_ref().unwrap();
-                    let scratch = &self.fsr_target.as_ref().unwrap().0;
-                    self.set_constants(texture_size, output.0, output.1);
-                    self.draw(
-                        easu,
-                        &scratch.target,
-                        std::slice::from_ref(&texture.view),
-                        full_view(output.0, output.1),
-                    );
-                    texture_size.width = output.0;
-                    texture_size.height = output.1;
+                    let source = if (texture_size.width, texture_size.height) == output {
+                        self.fsr_target = None;
+                        texture.view.clone()
+                    } else {
+                        if self
+                            .fsr_target
+                            .as_ref()
+                            .is_none_or(|(_, size)| *size != output)
+                        {
+                            let format = if native {
+                                DXGI_FORMAT_R10G10B10A2_UNORM
+                            } else {
+                                COLOR
+                            };
+                            self.fsr_target = Some((
+                                Texture::create(&self.device, output.0, output.1, format, true)?,
+                                output,
+                            ));
+                        }
+                        let scratch = &self.fsr_target.as_ref().unwrap().0;
+                        let resize = if upscale {
+                            self.set_constants(texture_size, output.0, output.1);
+                            easu
+                        } else {
+                            self.set_constants(texture_size, 0, 1);
+                            &self.blit
+                        };
+                        self.draw(
+                            resize,
+                            &scratch.target,
+                            std::slice::from_ref(&texture.view),
+                            full_view(output.0, output.1),
+                        );
+                        (texture_size.width, texture_size.height) = output;
+                        scratch.view.clone()
+                    };
                     let filter = if sharpness == 0 { &self.blit } else { rcas };
-                    (filter, scratch.view.clone())
+                    (filter, source)
                 } else {
                     self.fsr_target = None;
                     (&self.blit, texture.view.clone())
@@ -1193,10 +1169,8 @@ impl Video {
                     MinDepth: 0.0,
                     MaxDepth: 1.0,
                 };
-                if let Some((post, strength, options)) = self
-                    .sharpening
-                    .as_ref()
-                    .filter(|_| !native && !self.bypass_sharpen)
+                if let Some((post, strength, options)) =
+                    self.sharpening.as_ref().filter(|_| !self.bypass_sharpen)
                 {
                     if self
                         .sharpen_target
@@ -1204,7 +1178,17 @@ impl Video {
                         .is_none_or(|(_, size)| *size != output)
                     {
                         self.sharpen_target = Some((
-                            Texture::create(&self.device, output.0, output.1, COLOR, true)?,
+                            Texture::create(
+                                &self.device,
+                                output.0,
+                                output.1,
+                                if native {
+                                    DXGI_FORMAT_R10G10B10A2_UNORM
+                                } else {
+                                    COLOR
+                                },
+                                true,
+                            )?,
                             output,
                         ));
                     }
@@ -1222,7 +1206,7 @@ impl Video {
                             ..texture_size
                         },
                         *strength,
-                        *options,
+                        *options | (u32::from(native) << 16),
                     );
                     self.draw(
                         post,
@@ -1233,12 +1217,19 @@ impl Video {
                 } else {
                     self.draw(shader, &surface, std::slice::from_ref(&source), viewport);
                 }
-                if !native && let Some((latest, _, _)) = self.last_upload {
+                if let Some((latest, _, _)) = self.last_upload {
                     let i = match image {
                         Image::Anchor(i) => i,
                         Image::Generated => 1 - latest,
                     };
-                    self.retain_hud(i, &self.back_buffer, viewport);
+                    let encoding = if !native {
+                        treatment::HudOutput::Sdr
+                    } else if sdr_picture {
+                        treatment::HudOutput::SdrInHdr
+                    } else {
+                        treatment::HudOutput::OriginalPq
+                    };
+                    self.retain_hud(i, &surface, viewport, encoding);
                 }
                 if native {
                     self.stage_native_replay(sdr_picture);
@@ -1289,6 +1280,7 @@ impl Video {
             self.hdr.read_view = None;
             self.hdr.last_scale = None;
             self.fsr_target = None;
+            self.sharpen_target = None;
             self.replay_view = None;
             self.context.Flush();
             self.swap_chain.ResizeBuffers(

@@ -124,7 +124,7 @@ impl Processor {
                 target,
                 size,
             } => {
-                effect.borrow_mut().process(None, true)?;
+                effect.borrow_mut().process(None)?;
                 unsafe {
                     video.draw(
                         unpack,
@@ -160,12 +160,17 @@ pub(super) struct NativeFrames {
     // Preserve original PQ values independently of the 8-bit RGB interface to VFG.
     pub originals: [Texture; 2],
     pub converter: Option<CaptureConverter>,
-    pub engine: Option<[Texture; 3]>,
+    pub engine: Option<HdrGeneration>,
     pub neural: Option<[Texture; 2]>,
     pub neural_sdr: bool,
     pub upscaled: Option<HdrVsr>,
     pub(super) neural_valid: [std::cell::Cell<bool>; 2],
     rtx_valid: [std::cell::Cell<bool>; 2],
+}
+
+pub(super) struct HdrGeneration {
+    pub mode: Mode,
+    pub surfaces: [Texture; 3],
 }
 
 impl NativeFrames {
@@ -247,7 +252,6 @@ impl Default for Output {
 }
 impl Video {
     pub fn update_hdr_controls(&mut self, controls: HdrControls) -> Result<()> {
-        self.hdr.controls = controls;
         if let Some(c) = self
             .frames
             .as_ref()
@@ -262,6 +266,7 @@ impl Video {
             self.hdr.checked = None;
             self.hdr.display = None;
         }
+        self.hdr.controls = controls;
         Ok(())
     }
 
@@ -420,7 +425,12 @@ impl Video {
             && let Some(engine) = &n.engine
         {
             let (src, mode) = n.picture(index, f.mode);
-            self.scale_texture(src, mode, &engine[index], (f.mode.width, f.mode.height));
+            self.scale_texture(
+                src,
+                mode,
+                &engine.surfaces[index],
+                (engine.mode.width, engine.mode.height),
+            );
         }
     }
 
@@ -462,15 +472,28 @@ impl Video {
         Ok(())
     }
 
-    pub fn configure_hdr_generation(&mut self, enabled: bool) -> Result<()> {
+    pub fn hdr_generation_mode(&self) -> Option<Mode> {
+        Some(self.frames.as_ref()?.native.as_ref()?.engine.as_ref()?.mode)
+    }
+
+    pub fn configure_hdr_generation(&mut self, enabled: bool, height: Option<u32>) -> Result<()> {
         if let Some(f) = &mut self.frames
             && let Some(n) = &mut f.native
         {
-            if enabled && n.engine.is_none() {
-                let tex = || unsafe {
-                    Texture::create(&self.device, f.mode.width, f.mode.height, COLOR, true)
-                };
-                n.engine = Some([tex()?, tex()?, tex()?]);
+            let height = height.unwrap_or(f.mode.height).min(f.mode.height);
+            if enabled && n.engine.as_ref().is_none_or(|e| e.mode.height != height) {
+                let width = ((u64::from(f.mode.width) * u64::from(height))
+                    .div_ceil(u64::from(f.mode.height)) as u32)
+                    .next_multiple_of(2);
+                let tex = || unsafe { Texture::create(&self.device, width, height, COLOR, true) };
+                n.engine = Some(HdrGeneration {
+                    mode: Mode {
+                        width,
+                        height,
+                        ..f.mode
+                    },
+                    surfaces: [tex()?, tex()?, tex()?],
+                });
             } else if !enabled {
                 n.engine = None;
             }
@@ -549,6 +572,13 @@ impl Video {
     }
     pub fn native_hdr_active(&self) -> bool {
         self.hdr.active == Hdr::Native
+    }
+    pub fn output_hdr(&self) -> Hdr {
+        if self.native_hdr_active() && self.converted_anchors() {
+            Hdr::Rtx
+        } else {
+            self.hdr.active
+        }
     }
     pub fn hdr_status(&self) -> Option<&str> {
         self.hdr.status.as_deref()

@@ -279,7 +279,7 @@ pub const PAGES: [&[Field]; 8] = [
             fg_scene_detection
         ).when(|s| s.framegen).advanced(),
         choices!(
-            "Prioritize", "Frame rate lets VIce lower quality to keep up.", vfg_rate_priority,
+            "Prioritize", "Frame rate can lower VFG quality and HDR midpoint resolution.", vfg_rate_priority,
             ["Frame rate" => true, "Keep quality" => false]
         ).when(|s| s.framegen && matches!(s.engine, Engine::Auto | Engine::Nvidia)).advanced(),
     ],
@@ -291,7 +291,7 @@ pub const PAGES: [&[Field]; 8] = [
         )).quick(super::Quick::Filter),
         slider!(
             "Filter sharpness",
-            "Sharpen the upscaled image · 0 turns sharpening off.",
+            "Sharpen at any output size · 0 turns sharpening off.",
             fsr_sharpness,
             0,
             100

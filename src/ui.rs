@@ -75,6 +75,7 @@ pub enum Command {
     ChangeVolume(i32),
     Scale,
     Controls,
+    Setup,
     Stats,
     BookmarkHitch,
     HudPeek(bool),
@@ -91,6 +92,8 @@ pub enum Command {
 }
 
 const BAR_WIDTH: i32 = 806;
+const BAR_HEIGHT: i32 = 80;
+const SETUP_ROW: i32 = 19;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quick {
     Volume,
@@ -121,6 +124,8 @@ const HUD_WIDTH: i32 = 320;
 const HUD_HEADER: i32 = 70;
 
 pub struct View {
+    pub setup: crate::setup::Summary,
+    setup_open: bool,
     pub source: String,
     pub signal: String,
     pub warning: bool,
@@ -156,6 +161,14 @@ impl View {
     pub fn set_profile(&mut self, s: &Settings) {
         self.profile = Self::profile_name(s).to_string();
     }
+    fn bar_height(&self) -> i32 {
+        BAR_HEIGHT
+            + if self.setup_open {
+                SETUP_ROW * self.setup.lines.len() as i32
+            } else {
+                0
+            }
+    }
     fn hud_height(&self) -> i32 {
         if self.compact_hud && !self.hud_peek {
             return 34;
@@ -170,6 +183,8 @@ impl View {
     }
     pub fn new(settings: &Settings) -> Self {
         Self {
+            setup: Default::default(),
+            setup_open: false,
             source: settings.device.clone(),
             signal: "Opening capture…".into(),
             warning: false,
@@ -433,6 +448,9 @@ impl Ui {
         }
     }
 
+    pub fn current_view(&self) -> std::cell::Ref<'_, View> {
+        self.shared.view.borrow()
+    }
     pub fn view(&self, update: impl FnOnce(&mut View)) {
         update(&mut self.shared.view.borrow_mut());
         unsafe {
@@ -448,6 +466,23 @@ impl Ui {
         }
     }
 
+    pub fn set_setup(&self, setup: crate::setup::Summary) {
+        if self.shared.view.borrow().setup == setup {
+            return;
+        }
+        let caption = wide(&setup.accessible_text());
+        unsafe {
+            for bar in [self.dock, self.toolbar] {
+                let _ = SetWindowTextW(bar, PCWSTR(caption.as_ptr()));
+            }
+        }
+        self.view(|view| view.setup = setup);
+    }
+    pub fn toggle_setup(&mut self) {
+        self.view(|v| v.setup_open = !v.setup_open);
+        self.shared.layout_changed.set(true);
+        self.reveal();
+    }
     pub fn set_stats(
         &self,
         rows: Vec<String>,
@@ -764,7 +799,8 @@ impl Ui {
             let dpi = GetDpiForWindow(self.window).max(96) as i32;
             let margin = 18 * dpi / 96;
             let width = (BAR_WIDTH * dpi / 96).min(bounds.right - margin * 2);
-            let height = 58 * dpi / 96;
+            let bar_height = self.shared.view.borrow().bar_height();
+            let height = bar_height * dpi / 96;
             let fullscreen = self.placement.is_some();
             let docked = settings.hud_docked && settings.stats && !fullscreen;
             let footer = footer::Layout::new(
@@ -773,6 +809,7 @@ impl Ui {
                 settings,
                 docked,
                 self.shared.view.borrow().hud_peek,
+                bar_height,
             );
             if self.shared.footer.replace(footer) != footer {
                 let _ = InvalidateRect(Some(self.footer), None, false);
@@ -924,18 +961,19 @@ impl Ui {
                 && available
                 && owner_active
                 && self.panel.as_ref().is_none_or(|panel| !panel.overlaps(bar))
-                && match settings.overlay {
-                    Overlay::Always => true,
-                    Overlay::Auto => {
-                        waiting
-                            || self.shared.view.borrow().comparing
-                            || over_controls
-                            || self.shared.dragging.get()
-                            || self.shared.volume_edit.get().is_some()
-                            || Instant::now() < self.show_until
-                    }
-                    Overlay::Hidden => false,
-                };
+                && (self.shared.view.borrow().setup_open
+                    || match settings.overlay {
+                        Overlay::Always => true,
+                        Overlay::Auto => {
+                            waiting
+                                || self.shared.view.borrow().comparing
+                                || over_controls
+                                || self.shared.dragging.get()
+                                || self.shared.volume_edit.get().is_some()
+                                || Instant::now() < self.show_until
+                        }
+                        Overlay::Hidden => false,
+                    });
             position(
                 self.toolbar,
                 HWND_TOP,
@@ -1198,6 +1236,7 @@ unsafe extern "system" fn main_proc(
                         (0x7A | 0x0D, false) => Some(Command::Fullscreen),
                         (0x1B, false) => Some(Command::Escape),
                         (0x47, false) => Some(Command::FrameGen),
+                        (0x49, false) => Some(Command::Setup),
                         (0x52, false) => Some(Command::Rtx),
                         (0x43, false) => Some(Command::Compare(true)),
                         (0x50, false) => Some(Command::Profiles),
@@ -1423,9 +1462,9 @@ fn edit_volume(bar: HWND, shared: &Shared) -> Result<()> {
             edit,
             Some(HWND_TOP),
             x,
-            15 * r.bottom / 58,
+            15 * r.bottom / shared.view.borrow().bar_height(),
             304 * r.right / BAR_WIDTH - x,
-            28 * r.bottom / 58,
+            28 * r.bottom / shared.view.borrow().bar_height(),
             SWP_SHOWWINDOW | SWP_NOACTIVATE,
         )?;
         SendMessageW(
@@ -1490,6 +1529,11 @@ unsafe extern "system" fn toolbar_proc(
                     let mut rect = RECT::default();
                     let _ = GetClientRect(window, &mut rect);
                     let x = (lparam.0 as i16) as i32 * BAR_WIDTH / rect.right.max(1);
+                    let y = (lparam.0 >> 16) as i16 as i32 * shared.view.borrow().bar_height()
+                        / rect.bottom.max(1);
+                    if y >= 54 {
+                        return LRESULT(0);
+                    }
                     if let Some(kind) = match x {
                         148..=304 => Some(Quick::Volume),
                         308..=363 => Some(Quick::Rtx),
@@ -1509,6 +1553,14 @@ unsafe extern "system" fn toolbar_proc(
                     let drag = shared.dragging.get();
                     if message == WM_LBUTTONDOWN && shared.volume_edit.get().is_some() {
                         finish_volume(shared, true);
+                    }
+                    let y = (lparam.0 >> 16) as i16 as i32 * shared.view.borrow().bar_height()
+                        / rect.bottom.max(1);
+                    if y >= 54 && !drag {
+                        if message == WM_LBUTTONUP {
+                            shared.commands.borrow_mut().push(Command::Setup);
+                        }
+                        return LRESULT(0);
                     }
                     if message == WM_LBUTTONDOWN && (190..=277).contains(&x) {
                         shared.dragging.set(true);
@@ -1652,13 +1704,71 @@ impl Canvas {
     }
 }
 
-fn draw_toolbar(canvas: &Canvas, view: &View) {
-    chrome::fill(canvas.surface, canvas.rect(0, 0, BAR_WIDTH, 58), STROKE);
+fn draw_toolbar(surface: &Canvas, view: &View) {
+    let canvas = &Canvas {
+        base_height: view.bar_height(),
+        ..*surface
+    };
     chrome::fill(
         canvas.surface,
-        chrome::inset(canvas.rect(0, 0, BAR_WIDTH, 58), 1),
+        canvas.rect(0, 0, BAR_WIDTH, canvas.base_height),
+        STROKE,
+    );
+    chrome::fill(
+        canvas.surface,
+        chrome::inset(canvas.rect(0, 0, BAR_WIDTH, canvas.base_height), 1),
         BLACK,
     );
+    chrome::fill(
+        canvas.surface,
+        canvas.rect(12, 53, BAR_WIDTH - 12, 54),
+        STROKE,
+    );
+    canvas.text(
+        canvas.rect(12, 54, BAR_WIDTH - 78, BAR_HEIGHT - 2),
+        &view.setup.headline,
+        WHITE,
+        13,
+        600,
+        false,
+    );
+    canvas.text(
+        canvas.rect(BAR_WIDTH - 75, 54, BAR_WIDTH - 8, BAR_HEIGHT - 2),
+        if view.setup_open {
+            "Less  ▴"
+        } else {
+            "Setup  ▾"
+        },
+        BLUE,
+        12,
+        650,
+        true,
+    );
+    if view.setup_open {
+        for (i, (name, value)) in crate::setup::LABELS
+            .iter()
+            .zip(&view.setup.lines)
+            .enumerate()
+        {
+            let y = BAR_HEIGHT - 2 + i as i32 * SETUP_ROW;
+            canvas.text(
+                canvas.rect(12, y, 85, y + SETUP_ROW),
+                name,
+                BLUE,
+                12,
+                650,
+                false,
+            );
+            canvas.text(
+                canvas.rect(88, y, BAR_WIDTH - 12, y + SETUP_ROW),
+                value,
+                MUTED,
+                12,
+                500,
+                false,
+            );
+        }
+    }
     let signal = if view.warning { PINK } else { BLUE };
     canvas.round(canvas.rect(12, 16, 15, 43), 3, signal, signal);
     canvas.text(
@@ -1954,6 +2064,41 @@ mod framing_tests {
         let saved = ui.closed_window_placement().unwrap();
         assert!(saved.maximized);
         assert_eq!(saved.bounds, [12, 35, 952, 600]);
+        Ok(())
+    }
+
+    #[test]
+    fn live_setup_is_readable_and_opens_from_both_bars() -> Result<()> {
+        let settings = Settings::default();
+        let mut ui = Ui::create(&settings, None)?;
+        let setup = crate::setup::Summary {
+            headline: "1440p60 SDR → RTX Video HDR  ·  DLSS 5  ·  3× FG".into(),
+            lines: std::array::from_fn(|i| format!("Value {i}")),
+        };
+        let accessible = setup.accessible_text();
+        ui.set_setup(setup);
+        for bar in [ui.dock, ui.toolbar] {
+            assert_eq!(panel::caption(bar), accessible);
+            unsafe {
+                SetWindowPos(
+                    bar,
+                    None,
+                    0,
+                    0,
+                    BAR_WIDTH,
+                    BAR_HEIGHT,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )?;
+                SendMessageW(bar, WM_LBUTTONUP, None, Some(LPARAM((65 << 16) | 330)));
+            }
+            let actions = ui.commands();
+            assert!(actions.iter().any(|a| matches!(a, Command::Setup)));
+            assert!(!actions.iter().any(|a| matches!(a, Command::Rtx)));
+            ui.toggle_setup();
+            assert!(ui.current_view().bar_height() > BAR_HEIGHT);
+            ui.toggle_setup();
+            assert_eq!(ui.current_view().bar_height(), BAR_HEIGHT);
+        }
         Ok(())
     }
 

@@ -548,7 +548,7 @@ impl Source {
         *sequence += 1;
         Ok(Some(Frame {
             signature: None,
-            unique_period: None,
+            change: None,
             data: Data::Media(buffer),
             mode,
             sequence: *sequence,
@@ -571,13 +571,20 @@ enum Data {
 
 struct CaptureChange {
     signature: crate::video::Signature,
-    timestamp: i64,
-    interval: Option<Duration>,
+    timing: ChangeTiming,
+}
+
+#[derive(Clone, Copy)]
+pub struct ChangeTiming {
+    /// Source PTS of the first capture that showed this picture, including on later copies.
+    pub timestamp: i64,
+    pub received: Instant,
+    pub period: Option<Duration>,
 }
 
 pub struct Frame {
     pub signature: Option<crate::video::Signature>,
-    pub unique_period: Option<Duration>,
+    pub change: Option<ChangeTiming>,
     data: Data,
     pub mode: Mode,
     pub sequence: u64,
@@ -622,7 +629,7 @@ impl Frame {
             timestamp: 0,
             received: Instant::now(),
             signature: None,
-            unique_period: None,
+            change: None,
         }
     }
 
@@ -874,7 +881,9 @@ impl Inbox {
 
     pub fn track(&self, settings: &Settings) {
         let t = if (settings.stats && settings.hud_timing)
-            || (settings.framegen && settings.target_fps.fps().is_some())
+            || (settings.framegen
+                && (settings.target_fps.fps().is_some()
+                    || settings.cadence == crate::config::Cadence::Deduplicate))
         {
             settings.duplicate_threshold
         } else {
@@ -904,17 +913,20 @@ impl Inbox {
                 .is_none_or(|p| !signature.repeats(p.signature, threshold))
             {
                 let interval = previous.as_ref().and_then(|p| {
-                    let ticks = frame.timestamp.checked_sub(p.timestamp)?;
+                    let ticks = frame.timestamp.checked_sub(p.timing.timestamp)?;
                     (ticks > 0).then(|| Duration::from_secs_f64(ticks as f64 / 10_000_000.0))
                 });
                 changed = true;
                 *previous = Some(CaptureChange {
                     signature,
-                    timestamp: frame.timestamp,
-                    interval,
+                    timing: ChangeTiming {
+                        timestamp: frame.timestamp,
+                        received: frame.received,
+                        period: interval,
+                    },
                 });
             }
-            frame.unique_period = previous.as_ref().and_then(|p| p.interval);
+            frame.change = previous.as_ref().map(|p| p.timing);
             frame.signature = Some(signature);
         } else {
             *previous = None;
@@ -1071,7 +1083,7 @@ impl Inbox {
             self.deliver(
                 Frame {
                     signature: None,
-                    unique_period: None,
+                    change: None,
                     data: Data::Pattern(bytes),
                     mode,
                     sequence: sequence + 1,
@@ -1271,16 +1283,18 @@ mod tests {
         inbox.track(&settings);
         let mode = Mode::pattern(&settings);
         let mut previous = None;
+        let start = Instant::now();
+        let tick = mode.period();
         for i in 0..60 {
             inbox.deliver(
                 Frame {
                     signature: None,
-                    unique_period: None,
+                    change: None,
                     data: Data::Pattern(vec![(i / 2 * 4) as u8; 48 * 32 * 4]),
                     mode,
                     sequence: i + 1,
                     timestamp: (i * 10_000_000 / 60) as i64,
-                    received: Instant::now(),
+                    received: start + tick * i as u32,
                 },
                 &mut previous,
             );
@@ -1295,9 +1309,14 @@ mod tests {
         );
         let newest = inbox.take().unwrap();
         assert_eq!(newest.sequence, 60);
+        let change = newest.change.unwrap();
+        assert_eq!(change.timestamp, 58 * 10_000_000 / 60);
+        assert!(change.timestamp < newest.timestamp);
+        assert_eq!(change.received, start + tick * 58);
+        assert_eq!(newest.received - change.received, tick);
         assert!(
-            newest
-                .unique_period
+            change
+                .period
                 .unwrap()
                 .abs_diff(Duration::from_secs_f64(1.0 / 30.0))
                 < Duration::from_micros(1)

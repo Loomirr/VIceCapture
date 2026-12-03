@@ -618,7 +618,9 @@ impl VideoEffect {
             let mut version = 0;
             check((api.version)(&mut version), "Reading NVIDIA SDK version")?;
             check(
-                (instance.cuda.create_stream)(&mut instance.stream, 1),
+                // Order our transfers with the SDK's default-stream work. A nonblocking
+                // stream can copy out the preceding picture even after its own fence.
+                (instance.cuda.create_stream)(&mut instance.stream, 0),
                 "Creating RTX CUDA stream",
             )?;
             check(
@@ -718,21 +720,8 @@ impl VideoEffect {
         Ok(())
     }
 
-    pub fn process(
-        &mut self,
-        anchor: Option<(&mut Vfg, usize, u64)>,
-        current_capture: bool,
-    ) -> Result<()> {
+    pub fn process(&mut self, mut anchor: Option<(&mut Vfg, usize, u64)>) -> Result<()> {
         let _context = self.cuda.enter()?;
-        if current_capture {
-            // TrueHDR and HDR-path VSR can return the preceding Direct3D submission.
-            // Complete one interop transfer first so this output matches its source frame.
-            self.dispatch(None)?;
-        }
-        self.dispatch(anchor)
-    }
-
-    fn dispatch(&mut self, mut anchor: Option<(&mut Vfg, usize, u64)>) -> Result<()> {
         self.api.copy_texture(
             &mut self.buffers[0],
             &mut self.mapped[0],

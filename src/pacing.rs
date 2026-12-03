@@ -7,31 +7,67 @@ pub struct TargetPacing {
     remainder: f64,
 }
 
-impl TargetPacing {
-    /// Fit a fixed multiplier to the display without losing a whole pair on fractional refresh rates.
-    /// A zero refresh leaves presentation uncapped.
-    pub fn fixed_slots(
-        &mut self,
-        multiplier: u32,
-        refresh: u32,
-        pair: Duration,
-        nominal: Duration,
-    ) -> u32 {
-        if refresh > 0 && pair.as_secs_f64() * f64::from(refresh) + 0.02 < f64::from(multiplier) {
-            self.slots(refresh, pair, pair, nominal)
-                .clamp(1, multiplier)
+#[derive(Clone, Copy)]
+pub enum OutputRate {
+    Fixed(u32),
+    Target(u32),
+}
+
+pub fn can_submit(ready: Instant, due: Instant, output_work: Duration, deadline: Instant) -> bool {
+    ready.max(due) + output_work < deadline
+}
+
+/// Bound late source processing to this input period. Reserve room to display
+/// each remaining picture before the next real input is due.
+pub struct RecoveryWindow {
+    end: Instant,
+    slots: u32,
+    gap: Duration,
+}
+
+impl RecoveryWindow {
+    pub fn new(arrival: Instant, step: Duration, slots: u32, synced_refresh: u32) -> Self {
+        let period = step * slots;
+        let gap = if synced_refresh > 0 {
+            // A rounded-up 24→60 pair has three slots but only two gaps between its
+            // three pictures. Both gaps still need a complete display refresh.
+            Duration::from_secs_f64(1. / f64::from(synced_refresh))
+                .min(period / slots.saturating_sub(1).max(1))
         } else {
-            multiplier
+            step / 3
+        };
+        Self {
+            end: arrival + period,
+            slots,
+            gap,
         }
     }
 
+    pub fn latest(&self, slot: u32) -> Instant {
+        self.end - self.gap * (self.slots - slot)
+    }
+
+    pub fn deadline(&self, slot: u32, when: Instant, start: Instant, budget: Duration) -> Instant {
+        // Only the first dispatch may recover time used preparing capture-side effects.
+        let begin = if slot == 1 { when.max(start) } else { when };
+        (begin + budget).min(self.latest(slot))
+    }
+
+    pub fn next(&self, slot: u32, nominal: Instant, presented: Instant) -> Instant {
+        nominal.min(self.latest(slot)).max(presented + self.gap)
+    }
+}
+
+impl TargetPacing {
+    /// None starts a fresh pair after a discontinuity. Some(0) deliberately drops a capture above target.
     pub fn slots(
         &mut self,
-        target: u32,
+        rate: OutputRate,
+        refresh: u32,
         observed: Duration,
         pair: Duration,
         nominal: Duration,
-    ) -> u32 {
+    ) -> Option<u32> {
         let ticks = observed.as_secs_f64() / nominal.as_secs_f64();
         // Long holds and dropped originals are discontinuities. Show the new original immediately.
         if !(0.65..=8.25).contains(&ticks)
@@ -39,14 +75,20 @@ impl TargetPacing {
             || pair.abs_diff(observed) > nominal.mul_f64(0.55)
         {
             self.remainder = 0.0;
-            return 1;
+            return None;
         }
         let period = if (ticks - ticks.round()).abs() <= 0.18 {
             nominal.as_secs_f64() * ticks.round()
         } else {
             observed.as_secs_f64()
         };
-        let mut slots = period * f64::from(target);
+        let mut slots = match rate {
+            OutputRate::Target(fps) => period * f64::from(fps),
+            OutputRate::Fixed(multiplier) => f64::from(multiplier),
+        };
+        if refresh != 0 {
+            slots = slots.min(period * f64::from(refresh));
+        }
         // Keep 59.94/29.97 feeds on the same stable cadence as 60/30.
         if (slots - slots.round()).abs() < 0.012 {
             slots = slots.round();
@@ -54,7 +96,10 @@ impl TargetPacing {
         let total = slots.clamp(0.0, 8.0) + self.remainder;
         let count = total.round().clamp(0.0, 8.0);
         self.remainder = total - count;
-        count as u32
+        Some(match rate {
+            OutputRate::Fixed(multiplier) => (count as u32).clamp(1, multiplier),
+            OutputRate::Target(_) => count as u32,
+        })
     }
 }
 
@@ -62,6 +107,7 @@ impl TargetPacing {
 #[derive(Default)]
 pub struct InferenceBudget {
     pressure: u8,
+    empty_pairs: u8,
     temporary_limit: Option<(u32, Instant)>,
 }
 
@@ -82,6 +128,25 @@ impl InferenceBudget {
 
     pub fn completed(&mut self) {
         self.pressure = self.pressure.saturating_sub(1);
+    }
+
+    pub fn generated(&mut self) {
+        self.empty_pairs = 0;
+    }
+
+    pub fn missed_all(&mut self, slots: u32, work: Duration, budget: Duration, now: Instant) {
+        // A source effect runs before *any* midpoint. Its per-pair cost can exhaust
+        // the first deadline even when dividing it by 3 or 4 makes the slot look cheap.
+        if slots <= 2 || work < budget.mul_f32(0.8) {
+            self.empty_pairs = 0;
+            return;
+        }
+        self.empty_pairs += 1;
+        if self.empty_pairs == 5 {
+            let next = self.limit(slots - 1, now);
+            self.temporary_limit = Some((next, now + Duration::from_secs(2)));
+            self.empty_pairs = 0;
+        }
     }
 
     pub fn overloaded(&mut self, cost: Duration, budget: Duration) -> bool {
@@ -111,6 +176,7 @@ impl InferenceBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use OutputRate::{Fixed, Target};
     fn hz(rate: f64) -> Duration {
         Duration::from_secs_f64(1.0 / rate)
     }
@@ -132,6 +198,86 @@ mod tests {
         assert_eq!(budget.limit(1, now), 1);
         assert_eq!(budget.limit(4, now + Duration::from_secs(3)), 4);
     }
+
+    #[test]
+    fn source_work_that_starves_every_midpoint_probes_a_wider_slot() {
+        let now = Instant::now();
+        let mut budget = InferenceBudget::default();
+        let source = Duration::from_millis(15);
+        let step = hz(120.);
+        for _ in 0..10 {
+            budget.missed_all(4, Duration::from_millis(1), step, now);
+        }
+        for _ in 0..4 {
+            budget.missed_all(4, source, step, now);
+        }
+        budget.generated();
+        for _ in 0..4 {
+            budget.missed_all(4, source, step, now);
+        }
+        assert_eq!(budget.limit(4, now), 4);
+        budget.missed_all(4, source, step, now);
+        assert_eq!(budget.limit(4, now), 3);
+        for _ in 0..5 {
+            budget.missed_all(3, source, hz(90.), now);
+        }
+        assert_eq!(budget.limit(4, now), 2);
+        assert_eq!(budget.limit(4, now + Duration::from_secs(3)), 4);
+    }
+
+    #[test]
+    fn source_effect_recovery_reserves_visible_spacing_and_ends_in_the_input_period() {
+        let at = Instant::now();
+        let step = Duration::from_millis(16);
+        let window = RecoveryWindow::new(at, step, 2, 0);
+        let finished = at + Duration::from_millis(26);
+        assert!(finished < window.latest(1));
+        let original = window.next(2, at + Duration::from_millis(24), finished);
+        assert!(original >= finished + step / 3 && original <= at + step * 2);
+        let synced = RecoveryWindow::new(at, step, 2, 120);
+        assert_eq!(synced.latest(2) - synced.latest(1), hz(120.));
+        let fractional = RecoveryWindow::new(at, hz(24.) / 3, 3, 60);
+        assert_eq!(fractional.latest(3) - fractional.latest(2), hz(60.));
+        assert_eq!(fractional.latest(2) - fractional.latest(1), hz(60.));
+        assert!(fractional.latest(1) >= at);
+        for slots in 2..=8 {
+            let window = RecoveryWindow::new(at, step, slots, 0);
+            for i in 1..slots {
+                let due = window.next(i + 1, at + Duration::from_secs(1), window.latest(i));
+                assert_eq!(due, window.latest(i + 1));
+                assert!(due <= at + step * slots && due >= window.latest(i) + step / 3);
+            }
+        }
+    }
+
+    #[test]
+    fn late_ready_frames_cannot_consume_the_next_slot_or_original_refresh() {
+        let at = Instant::now();
+        let step = hz(24.) / 3;
+        let window = RecoveryWindow::new(at, step, 3, 60);
+        let budget = step;
+        let output = Duration::from_millis(2);
+        let first = window.deadline(1, at, at + Duration::from_millis(6), budget);
+        assert_eq!(first, window.latest(1));
+        assert!(can_submit(at + Duration::from_millis(6), at, output, first));
+        assert!(!can_submit(first - output, at, output, first));
+        assert!(!can_submit(
+            first + Duration::from_millis(1),
+            at,
+            Duration::ZERO,
+            first
+        ));
+
+        let submitted = first - Duration::from_micros(100);
+        let due = window.next(2, at + step, submitted);
+        assert_eq!(due - submitted, hz(60.));
+        let second = window.deadline(2, due, due, budget);
+        assert!(!can_submit(due - output, due, output, second));
+        assert!(can_submit(due, due, Duration::from_micros(50), second));
+        let last = window.next(3, at + step * 2, due + Duration::from_micros(50));
+        assert!(last >= due + Duration::from_micros(50) + hz(60.));
+        assert!(last <= at + step * 3);
+    }
     #[test]
     fn repeated_frames_native_motion_and_refresh_caps() {
         let mut pacing = TargetPacing::default();
@@ -146,22 +292,55 @@ mod tests {
         ] {
             for _ in 0..90 {
                 assert_eq!(
-                    pacing.slots(target, hz(unique), hz(unique), hz(feed)),
-                    count
+                    pacing.slots(Target(target), 0, hz(unique), hz(unique), hz(feed)),
+                    Some(count)
                 );
             }
         }
-        assert_eq!(pacing.slots(120, hz(1.0), hz(1.0), hz(60.0)), 1);
-        assert_eq!(pacing.slots(120, hz(60.0), hz(30.0), hz(60.0)), 1);
+        assert_eq!(
+            pacing.slots(Target(120), 0, hz(1.0), hz(1.0), hz(60.0)),
+            None
+        );
+        assert_eq!(
+            pacing.slots(Target(120), 0, hz(60.0), hz(30.0), hz(60.0)),
+            None
+        );
+    }
+    #[test]
+    fn fixed_and_target_modes_follow_slow_game_cadence_and_reject_lost_pictures() {
+        let mut p = TargetPacing::default();
+        let tick = hz(60.);
+        for n in 2..=8 {
+            for ticks in [2, 3, 2, 3, 4, 5] {
+                assert_eq!(
+                    p.slots(Fixed(n), 0, tick * ticks, tick * ticks, tick),
+                    Some(n)
+                );
+            }
+            assert_eq!(p.slots(Fixed(n), 0, tick * 2, tick * 4, tick), None);
+            assert_eq!(p.slots(Fixed(n), 0, tick * 10, tick * 10, tick), None);
+        }
+        for target in [60, 90, 120] {
+            let output: u32 = (0..20)
+                .map(|_| {
+                    p.slots(Target(target), 0, tick * 3, tick * 3, tick)
+                        .unwrap()
+                })
+                .sum();
+            assert_eq!(output, target);
+        }
     }
     #[test]
     fn fixed_multipliers_fit_the_display_without_discarding_all_generated_slots() {
         let mut p = TargetPacing::default();
-        assert_eq!(p.fixed_slots(8, 180, hz(30.0), hz(30.0)), 6);
-        assert_eq!(p.fixed_slots(4, 120, hz(29.97), hz(29.97)), 4);
-        assert_eq!(p.fixed_slots(8, 0, hz(30.0), hz(30.0)), 8);
+        assert_eq!(p.slots(Fixed(8), 180, hz(30.), hz(30.), hz(30.)), Some(6));
+        assert_eq!(
+            p.slots(Fixed(4), 120, hz(29.97), hz(29.97), hz(29.97)),
+            Some(4)
+        );
+        assert_eq!(p.slots(Fixed(8), 0, hz(30.), hz(30.), hz(30.)), Some(8));
         let total: u32 = (0..30)
-            .map(|_| p.fixed_slots(4, 100, hz(30.0), hz(30.0)))
+            .map(|_| p.slots(Fixed(4), 100, hz(30.), hz(30.), hz(30.)).unwrap())
             .sum();
         assert_eq!(total, 100);
     }
@@ -174,17 +353,23 @@ mod tests {
                 .into_iter()
                 .map(|n| {
                     let pair = hz(60.0) * n;
-                    p.slots(90, pair, pair, hz(60.0))
+                    p.slots(Target(90), 0, pair, pair, hz(60.0)).unwrap()
                 })
                 .sum();
             assert_eq!(count, 90);
         }
         let count: u32 = (0..24)
-            .map(|_| p.slots(60, hz(24.0), hz(24.0), hz(24.0)))
+            .map(|_| {
+                p.slots(Target(60), 0, hz(24.0), hz(24.0), hz(24.0))
+                    .unwrap()
+            })
             .sum();
         assert_eq!(count, 60);
         let count: u32 = (0..120)
-            .map(|_| p.slots(60, hz(120.0), hz(120.0), hz(120.0)))
+            .map(|_| {
+                p.slots(Target(60), 0, hz(120.0), hz(120.0), hz(120.0))
+                    .unwrap()
+            })
             .sum();
         assert_eq!(count, 60);
     }

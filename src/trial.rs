@@ -77,6 +77,13 @@ impl Trial {
             }
         }
     }
+    // The proxy reports its actual original + generated presents in one call.
+    pub fn record_sdk(&mut self, input: Input, enhanced: bool, now: Instant, count: u32) {
+        if self.phase == Phase::Sample(enhanced) && count > 0 {
+            self.outputs += u64::from(count);
+            self.ages.push(now.saturating_duration_since(input.arrival));
+        }
+    }
     /// Returns true once, when the caller should restore the user's RTX preference.
     pub fn tick(
         &mut self,

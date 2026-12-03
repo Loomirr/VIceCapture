@@ -84,7 +84,10 @@ impl NeuralPicture {
         let gap = self
             .last
             .map_or(Duration::ZERO, |(_, t)| now.saturating_duration_since(t));
-        let reset = self.last.is_none_or(|(prev, _)| !sig.repeats(prev, 45.))
+        let reset = self
+            .last
+            .as_ref()
+            .is_none_or(|(prev, _)| sig.scene_cut(prev))
             || gap > Duration::from_millis(250);
         let repeat = !reset && self.last.is_some_and(|(prev, _)| sig.repeats(prev, 0.));
         unsafe {

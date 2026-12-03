@@ -13,6 +13,7 @@ mod pacing;
 mod platform;
 mod profiles;
 mod replay;
+mod setup;
 mod shortcut;
 mod sound;
 mod telemetry;
@@ -164,9 +165,6 @@ impl Generation {
             return Ok(Self::Fruc(nvidia::fruc::Fruc::new(video, mode, &path)?));
         }
         if settings.engine.experimental() {
-            if settings.engine == Engine::Xess && settings.rtx {
-                bail!("Turn off RTX video enhancement to use the XeSS-FG presentation path");
-            }
             return Ok(Self::Vendor(experimental::Vendor::new(
                 video, mode, settings,
             )?));
@@ -184,7 +182,8 @@ impl Generation {
                         .and_then(|r| r.vfg.as_deref()),
                 )?;
                 let working = rtx_vfg_size(mode, settings, display_height);
-                let (width, height) = working.unwrap_or((mode.width, mode.height));
+                let input = video.hdr_generation_mode().unwrap_or(mode);
+                let (width, height) = working.unwrap_or((input.width, input.height));
                 nvidia::Vfg::new(
                     &path,
                     Mode {
@@ -207,7 +206,8 @@ impl Generation {
                 Ok(vfg) => return Ok(Self::Nvidia(vfg)),
                 Err(error) if settings.engine == Engine::Nvidia => return Err(error),
                 Err(error) => {
-                    eprintln!("NVIDIA VFG unavailable, using GPU optical flow. {error:#}")
+                    eprintln!("NVIDIA VFG unavailable, using GPU optical flow. {error:#}");
+                    video.configure_hdr_generation(true, None)?;
                 }
             }
         }
@@ -247,6 +247,8 @@ impl Generation {
 struct Anchor {
     index: usize,
     input: Input,
+    picture_pts: i64,
+    picture_received: Instant,
 }
 
 struct Scheduled {
@@ -258,8 +260,22 @@ struct Scheduled {
     index: u32,
     missed: bool,
     flow_ready: bool,
+    generated_ready: Option<Duration>,
+    last_submission: Option<Instant>,
     peak_cost: Duration,
     capture_work: Duration,
+}
+
+impl Scheduled {
+    fn wake(&self) -> Instant {
+        // Later timesteps can reuse the pair and its motion field. Prepare at most half
+        // a slot early, then hold the one generated surface until presentation is due.
+        if self.index > 1 && self.index < self.slots && self.generated_ready.is_none() {
+            self.when - self.peak_cost.min(self.step / 2)
+        } else {
+            self.when
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -334,10 +350,11 @@ struct Playback {
     scheduled: Option<Scheduled>,
     pacing: pacing::TargetPacing,
     budget: pacing::InferenceBudget,
-    pending_quality: Option<Quality>,
+    pending_vfg: Option<(Quality, Option<u32>)>,
     signature: Option<Signature>,
     last_image: Option<Image>,
     last_enhanced: bool,
+    output_work: Duration,
     prepared_rtx: Option<Duration>,
     last_sequence: u64,
     last_signal: Instant,
@@ -368,10 +385,11 @@ impl Playback {
             scheduled: None,
             pacing: Default::default(),
             budget: Default::default(),
-            pending_quality: None,
+            pending_vfg: None,
             signature: None,
             last_image: None,
             last_enhanced: false,
+            output_work: Duration::ZERO,
             prepared_rtx: None,
             last_sequence: 0,
             last_signal: Instant::now(),
@@ -469,9 +487,14 @@ impl Playback {
             _ => self.generation.label().to_owned(),
         };
         if self.prepared_rtx.is_some()
-            && let Generation::Nvidia(v) = &self.generation
+            && let Some(rtx) = &self.rtx_request
         {
-            status.push_str(&format!(" · RTX first at {}p", v.height));
+            status.push_str(&format!(" · RTX first at {}p", rtx.output.1));
+        }
+        if let (Some(capture), Some(working)) = (self.mode, self.video.hdr_generation_mode())
+            && working.height < capture.height
+        {
+            status.push_str(&format!(" · {}p midpoints", working.height));
         }
         status
     }
@@ -554,6 +577,7 @@ impl Playback {
     }
 
     fn effects_changed(&mut self, before: &Settings, next: &Settings) -> Result<()> {
+        let was_xess = self.owns_presentation();
         if let Some(mode) = self.mode
             && !mode.hdr10
             && convert_before_effects(before) != convert_before_effects(next)
@@ -649,12 +673,12 @@ impl Playback {
             next.engine,
             next.quality,
             next.fg_scene_detection,
-        ) || (matches!(&self.generation, Generation::Nvidia(v) if v.quality != next.quality)
+        ) || (matches!(&self.generation, Generation::Nvidia(v) if v.quality != next.quality
+            || self.video.hdr_generation_mode().zip(self.mode).is_some_and(|(work, input)| work.height < input.height))
             && (before.fg_multiplier != next.fg_multiplier
                 || before.fg_budget_percent != next.fg_budget_percent
                 || before.target_fps != next.target_fps
                 || before.vfg_rate_priority != next.vfg_rate_priority))
-            || (next.engine == Engine::Xess && before.rtx != next.rtx)
         {
             self.configure_generation(next);
         } else if (
@@ -675,19 +699,21 @@ impl Playback {
             self.reset_pacing();
         }
         self.sync_vfg_size(next);
-        if (
-            before.rtx,
-            before.rtx_color,
-            before.rtx_mode,
-            before.rtx_strength,
-            before.rtx_height,
-        ) != (
-            next.rtx,
-            next.rtx_color,
-            next.rtx_mode,
-            next.rtx_strength,
-            next.rtx_height,
-        ) {
+        if was_xess != self.owns_presentation()
+            || (
+                before.rtx,
+                before.rtx_color,
+                before.rtx_mode,
+                before.rtx_strength,
+                before.rtx_height,
+            ) != (
+                next.rtx,
+                next.rtx_color,
+                next.rtx_mode,
+                next.rtx_strength,
+                next.rtx_height,
+            )
+        {
             self.configure_rtx(next);
         }
         Ok(())
@@ -702,6 +728,10 @@ impl Playback {
         }
     }
     fn configure_generation(&mut self, settings: &Settings) {
+        self.configure_generation_at(settings, None);
+    }
+
+    fn configure_generation_at(&mut self, settings: &Settings, hdr_height: Option<u32>) {
         self.prepared_rtx = None;
         self.last_enhanced = false;
         self.last_image = self.previous.map(|anchor| Image::Anchor(anchor.index));
@@ -718,7 +748,7 @@ impl Playback {
             );
             if let Err(e) = self
                 .video
-                .configure_hdr_generation(settings.framegen && supported)
+                .configure_hdr_generation(settings.framegen && supported, hdr_height)
             {
                 self.fg_error = Some(format!("HDR frame generation unavailable · {e:#}"));
                 return;
@@ -757,8 +787,9 @@ impl Playback {
 
     fn reset_pacing(&mut self) {
         self.video.reset_temporal_history();
+        self.output_work = Duration::ZERO;
         self.budget = Default::default();
-        self.pending_quality = None;
+        self.pending_vfg = None;
         if let Generation::Vendor(v) = &mut self.generation {
             v.reset();
         }
@@ -805,6 +836,13 @@ impl Playback {
         let requested = (|| -> Result<RtxConfig> {
             if self.video.vendor != 0x10de {
                 bail!("Direct3D selected a non-NVIDIA GPU");
+            }
+            if self.owns_presentation() && (width, height) != (mode.width, mode.height) {
+                bail!(
+                    "XeSS-FG uses capture-size color and motion. Set RTX output height to {}p, or select another frame generator for {}p RTX output",
+                    mode.height,
+                    height
+                );
             }
             if height < 360 || width > 8192 {
                 bail!("Unsupported RTX output size {width}×{height}");
@@ -1012,6 +1050,14 @@ impl Playback {
             }
             self.video.sync_hdr_engine(anchor.index);
         }
+        if self.owns_presentation()
+            && self.prepared_rtx.is_none()
+            && self.rtx_visible(settings)
+            && !self.trial.bypass()
+            && let Some(anchor) = self.previous
+        {
+            self.prepared_rtx = self.run_rtx(Image::Anchor(anchor.index), Some(anchor));
+        }
         if !held {
             self.video.end_comparison();
         }
@@ -1042,7 +1088,7 @@ impl Playback {
                     }
                     _ => None,
                 };
-                effect.process(anchor, hdr)?;
+                effect.process(anchor)?;
                 if hdr && let Image::Anchor(i) = image {
                     self.video.store_hdr_rtx(i)?;
                 }
@@ -1066,6 +1112,20 @@ impl Playback {
         settings: &Settings,
         metrics: &mut timing::Stats,
     ) -> Result<bool> {
+        self.present_timed(image, input, settings, metrics, None)
+            .map(|(submitted, _)| submitted.is_some())
+    }
+
+    // Measure output processing before Present, which can block waiting for V-Sync.
+    fn present_timed(
+        &mut self,
+        image: Option<Image>,
+        input: Option<Input>,
+        settings: &Settings,
+        metrics: &mut timing::Stats,
+        deadline: Option<Instant>,
+    ) -> Result<(Option<Instant>, Duration)> {
+        let started = Instant::now();
         let mut rtx_time = None;
         let mut enhanced = false;
         let mut interpolated_rtx = false;
@@ -1101,20 +1161,22 @@ impl Playback {
         };
         self.video.bypass_sharpen = self.compare && !settings.compare_filter;
         self.video.fresh_presentation = input.is_some();
-        let submitted = self.video.present(
+        let drawn = self.video.render(
             image,
             picture,
             self.preview_filter(settings),
-            match settings.scale {
-                Scale::Sharp => settings.sharp_strength,
-                Scale::Nis => settings.nis_sharpness,
-                Scale::Fsr31 => settings.fsr31_sharpness,
-                _ => settings.fsr_sharpness,
-            },
-            settings.vsync,
+            settings.scale.sharpness(settings).unwrap_or(0),
             self.comparison(settings),
         )?;
-        if submitted {
+        let output_work = started.elapsed();
+        let submitted = if drawn {
+            // Composition also ran if submit declines this frame at the final deadline.
+            self.output_work = output_work;
+            self.video.submit(settings.vsync, deadline)?
+        } else {
+            None
+        };
+        if submitted.is_some() {
             self.last_image = image;
             self.last_enhanced = enhanced && !interpolated_rtx;
             if let Some(input) = input {
@@ -1127,7 +1189,7 @@ impl Playback {
                 metrics.submit(input, matches!(image, Some(Image::Generated)), rtx_time);
             }
         }
-        Ok(submitted)
+        Ok((submitted, output_work))
     }
 
     fn emit(
@@ -1140,34 +1202,33 @@ impl Playback {
         if pair.index < multiplier && !matches!(self.generation, Generation::Off) {
             let budget = pair.step * settings.fg_budget_percent / 100;
             let start = Instant::now();
-            let mut cutoff = pair.when + budget;
-            if pair.index == 1 && multiplier > 2 && !pair.capture_work.is_zero() {
-                // The first slot also pays for capture-side effects. Use part of the next
-                // interval when necessary, while keeping later slots and the original on schedule.
-                cutoff = cutoff.max((cutoff + pair.step / 2).min(start + budget));
-            }
+            let recovery = (pair.capture_work >= pair.step / 4).then(|| {
+                pacing::RecoveryWindow::new(
+                    pair.anchor.picture_received,
+                    pair.step,
+                    multiplier,
+                    if settings.vsync { self.refresh } else { 0 },
+                )
+            });
+            let cutoff = recovery.as_ref().map_or(pair.when + budget, |w| {
+                w.deadline(pair.index, pair.when, start, budget)
+            });
+            let output_reserve = recovery
+                .as_ref()
+                .map_or(Duration::ZERO, |_| self.output_work);
             let mut cost = Duration::ZERO;
-            if start < cutoff {
+            if pair.generated_ready.is_none()
+                && pacing::can_submit(start, pair.when, output_reserve, cutoff)
+            {
                 let result = self.generation.generate(&self.video, &pair, settings);
                 cost = start.elapsed();
-                pair.peak_cost = pair.peak_cost.max(cost);
+                pair.peak_cost = pair.peak_cost.max(cost + output_reserve);
                 match result {
-                    Ok(()) if Instant::now() < cutoff => {
-                        pair.flow_ready = true;
-                        if self.present(
-                            Some(Image::Generated),
-                            Some(pair.anchor.input),
-                            settings,
-                            metrics,
-                        )? {
-                            pair.index += 1;
-                            pair.when += pair.step;
-                            self.scheduled = Some(pair);
-                            return Ok(true);
-                        }
-                    }
                     Ok(()) => {
                         pair.flow_ready = true;
+                        pair.generated_ready = ((start >= pair.when || cost <= budget)
+                            && Instant::now() < cutoff)
+                            .then_some(cost);
                     }
                     Err(error) => {
                         pair.flow_ready = false;
@@ -1176,6 +1237,16 @@ impl Playback {
                         self.generation = Generation::Off;
                         self.video.clear_guidance();
                         if settings.engine == Engine::Auto {
+                            if self
+                                .video
+                                .hdr_generation_mode()
+                                .zip(self.mode)
+                                .is_some_and(|(work, input)| work.height != input.height)
+                            {
+                                self.video.configure_hdr_generation(true, None)?;
+                                self.video.sync_hdr_engine(pair.previous.index);
+                                self.video.sync_hdr_engine(pair.anchor.index);
+                            }
                             self.video.prepare_flow()?;
                             self.generation = Generation::OpticalFlow;
                             self.fg_error = None;
@@ -1183,22 +1254,56 @@ impl Playback {
                     }
                 }
             }
+            if let Some(inference) = pair.generated_ready
+                && pacing::can_submit(Instant::now(), pair.when, output_reserve, cutoff)
+            {
+                if Instant::now() < pair.when {
+                    self.scheduled = Some(pair);
+                    return Ok(false);
+                }
+                let (submitted, output_work) = self.present_timed(
+                    Some(Image::Generated),
+                    Some(pair.anchor.input),
+                    settings,
+                    metrics,
+                    recovery.as_ref().map(|_| cutoff),
+                )?;
+                pair.peak_cost = pair.peak_cost.max(inference + output_work);
+                if let Some(submitted) = submitted {
+                    self.budget.generated();
+                    pair.last_submission = Some(submitted);
+                    pair.index += 1;
+                    pair.when += pair.step;
+                    if let Some(window) = &recovery {
+                        pair.when = window.next(pair.index, pair.when, submitted);
+                    }
+                    pair.generated_ready = None;
+                    self.scheduled = Some(pair);
+                    return Ok(true);
+                }
+            }
+            pair.generated_ready = None;
             // Source-side RTX and neural rendering also consume the budget for this pair.
             // Count measured work, excluding time waiting for capture or presentation.
-            let cost_per_slot = pair.peak_cost + pair.capture_work / multiplier;
+            let output_cost = pair.peak_cost.max(output_reserve);
+            let cost_per_slot = output_cost + pair.capture_work / multiplier;
             if !pair.missed
                 && !cost_per_slot.is_zero()
                 && self.budget.overloaded(cost_per_slot, budget)
             {
-                self.pending_quality = match &self.generation {
+                self.pending_vfg = match &self.generation {
                     Generation::Nvidia(vfg) if settings.vfg_rate_priority => match vfg.quality {
-                        Quality::High => Some(Quality::Medium),
-                        Quality::Medium => Some(Quality::Low),
+                        Quality::High => Some((Quality::Medium, None)),
+                        Quality::Medium => Some((Quality::Low, None)),
+                        Quality::Low if self.video.hdr_anchors() => [1080, 720]
+                            .into_iter()
+                            .find(|&height| height < vfg.height)
+                            .map(|height| (Quality::Low, Some(height))),
                         Quality::Low => None,
                     },
                     _ => None,
                 };
-                if self.pending_quality.is_none()
+                if self.pending_vfg.is_none()
                     && (pair.capture_work.is_zero() || cost_per_slot > budget)
                 {
                     self.budget
@@ -1207,17 +1312,44 @@ impl Playback {
             }
             pair.missed = true;
             // One slow wake or an expensive first dispatch need not cancel the whole batch.
-            // Only retry a later timestep when it can still fit ahead of the original.
+            // The first dispatch uploads anchors or estimates flow. Give the next
+            // timestep one full slot with those resources warm before skipping the rest.
             let now = Instant::now();
+            let retry_warm = pair.index == 1 && pair.flow_ready;
             while pair.index < multiplier {
                 metrics.skip(1);
                 pair.index += 1;
                 pair.when += pair.step;
+                let next_cutoff = recovery.as_ref().map_or(pair.when + budget, |w| {
+                    w.deadline(pair.index, pair.when, now, budget)
+                });
                 if pair.index < multiplier
-                    && self.pending_quality.is_none()
+                    && self.pending_vfg.is_none()
                     && !matches!(self.generation, Generation::Off)
-                    && now.max(pair.when) + cost < pair.when + budget
+                    && pacing::can_submit(now, pair.when, output_reserve, next_cutoff)
+                    && (now.max(pair.wake()) + cost + output_reserve < next_cutoff
+                        || (retry_warm && now <= pair.when))
                 {
+                    self.scheduled = Some(pair);
+                    return Ok(false);
+                }
+            }
+            if pair.last_submission.is_none()
+                && self.pending_vfg.is_none()
+                && settings.vfg_rate_priority
+                && matches!(self.generation, Generation::Nvidia(_))
+            {
+                self.budget.missed_all(
+                    multiplier,
+                    pair.capture_work + output_cost,
+                    budget,
+                    Instant::now(),
+                );
+            }
+            if let (Some(window), Some(last)) = (recovery, pair.last_submission) {
+                let earliest_anchor = window.next(multiplier, last, last);
+                if Instant::now() < earliest_anchor {
+                    pair.when = earliest_anchor;
                     self.scheduled = Some(pair);
                     return Ok(false);
                 }
@@ -1260,13 +1392,23 @@ impl Playback {
             anchor,
             settings.quality,
             options,
-            mask.as_ref(),
+            experimental::Composition {
+                reference: mask.as_ref(),
+                enhanced: self.prepared_rtx.is_some(),
+            },
         ) {
             Ok(count) => {
                 if count > 0 {
-                    self.video.replay_vendor_anchor(anchor.index)?;
+                    self.video
+                        .replay_vendor_anchor(anchor.index, self.prepared_rtx.is_some())?;
                     if !redraw {
-                        metrics.submit(anchor.input, false, None);
+                        self.trial.record_sdk(
+                            anchor.input,
+                            self.prepared_rtx.is_some(),
+                            Instant::now(),
+                            count,
+                        );
+                        metrics.submit(anchor.input, false, self.prepared_rtx);
                         metrics.sdk_outputs(count - 1);
                     }
                     self.last_image = Some(Image::Anchor(anchor.index));
@@ -1295,11 +1437,12 @@ impl Playback {
         settings: &Settings,
         metrics: &mut timing::Stats,
     ) -> Result<bool> {
-        if let Some(quality) = self.pending_quality.take() {
+        if let Some((quality, height)) = self.pending_vfg.take() {
             let mut effective = settings.clone();
             effective.quality = quality;
-            eprintln!("VFG rate priority: using {quality:?} after repeated missed deadlines");
-            self.configure_generation(&effective);
+            let size = height.map_or(String::new(), |h| format!(" with {h}p midpoints"));
+            eprintln!("VFG rate priority: using {quality:?}{size} after repeated missed deadlines");
+            self.configure_generation_at(&effective, height);
             self.previous = None;
             self.scheduled = None;
             // The newest capture after model loading starts the new interpolation history.
@@ -1316,10 +1459,7 @@ impl Playback {
         let mut sampled = frame.signature;
         let interpolate = self.interpolating(settings);
         let temporal = self.preview_filter(settings) == Scale::Fsr31 && !self.owns_presentation();
-        if temporal
-            || (interpolate
-                && (dedup || (settings.engine.experimental() && settings.fg_scene_detection)))
-        {
+        if temporal || (interpolate && (dedup || settings.fg_scene_detection)) {
             let signature = match sampled {
                 Some(s) => s,
                 None => Video::signature(frame)?,
@@ -1336,17 +1476,20 @@ impl Playback {
             }
             let scene_change = self
                 .signature
-                .is_some_and(|prev| !signature.repeats(prev, 45.));
+                .as_ref()
+                .is_some_and(|prev| signature.scene_cut(prev));
             if temporal && (scene_change || gap > 1) {
                 self.video.reset_temporal_history();
             }
-            cut = (settings.engine.experimental() && settings.fg_scene_detection || temporal)
-                && scene_change;
+            cut = settings.fg_scene_detection && scene_change;
             self.signature = Some(signature);
         }
         let mut previous = self.previous;
+        let change = frame.change.filter(|_| dedup);
         let anchor = Anchor {
             index: previous.map_or(0, |previous| 1 - previous.index),
+            picture_pts: change.map_or(frame.timestamp, |c| c.timestamp),
+            picture_received: change.map_or(frame.received, |c| c.received),
             input: Input {
                 arrival: frame.received,
                 sequence,
@@ -1388,7 +1531,9 @@ impl Playback {
         if !rtx_first
             && self.rtx_visible(settings)
             && !self.trial.bypass()
-            && (self.video.hdr_anchors() || self.generation.working_frames().is_some())
+            && (self.video.hdr_anchors()
+                || self.generation.working_frames().is_some()
+                || self.owns_presentation())
         {
             self.prepared_rtx = self.run_rtx(Image::Anchor(anchor.index), Some(anchor));
         }
@@ -1403,49 +1548,49 @@ impl Playback {
         if let Some(previous) = previous
             && interpolate
         {
-            let source_delta = frame.timestamp.saturating_sub(previous.input.source_pts);
+            let source_delta = anchor.picture_pts.saturating_sub(previous.picture_pts);
             let nominal = frame.mode.period();
             let period = if source_delta > 0 {
                 Duration::from_secs_f64(source_delta as f64 / 10_000_000.0)
             } else {
+                anchor
+                    .picture_received
+                    .saturating_duration_since(previous.picture_received)
+            };
+            let rate = settings.target_fps.fps().map_or(
+                pacing::OutputRate::Fixed(settings.fg_multiplier),
+                pacing::OutputRate::Target,
+            );
+            let observed = if dedup {
                 frame
-                    .received
-                    .saturating_duration_since(previous.input.arrival)
-            };
-            let (slots, interval_ok) = if let Some(requested) = settings.target_fps.fps() {
-                let target = if settings.vsync && self.refresh > 0 {
-                    requested.min(self.refresh)
-                } else {
-                    requested
-                };
-                let slots = self.pacing.slots(
-                    target,
-                    frame.unique_period.unwrap_or(period),
-                    period,
-                    nominal,
-                );
-                if slots == 0 {
-                    return Ok(false);
-                }
-                (slots, true)
+                    .change
+                    .and_then(|change| change.period)
+                    .unwrap_or(period)
+            } else if gap > 1 {
+                nominal
             } else {
-                let slots = self.pacing.fixed_slots(
-                    settings.fg_multiplier,
-                    if settings.vsync { self.refresh } else { 0 },
-                    period,
-                    nominal,
-                );
-                (
-                    slots,
-                    period >= nominal.mul_f32(0.7) && period <= nominal.mul_f32(2.75),
-                )
+                period
             };
+            let plan = self.pacing.slots(
+                rate,
+                if settings.vsync { self.refresh } else { 0 },
+                observed,
+                period,
+                nominal,
+            );
+            if plan == Some(0) {
+                return Ok(false);
+            }
+            let interval_ok = plan.is_some();
+            let slots = plan.unwrap_or(1);
             let slots = if settings.engine.experimental() {
                 slots.min(2)
             } else {
                 slots
             };
-            let slots = self.budget.limit(slots, Instant::now());
+            let scheduled_slots = self.budget.limit(slots, Instant::now());
+            metrics.skip(slots - scheduled_slots);
+            let slots = scheduled_slots;
             let step = period / slots;
             let available = slots > 1 && interval_ok;
             if self.owns_presentation() {
@@ -1465,24 +1610,26 @@ impl Playback {
             }
             if available && !cut {
                 let processed_at_capture = self.prepared_rtx.is_some()
-                    || (self.video.hdr_anchors()
-                        && self.neural.is_some()
-                        && (!self.compare || settings.compare_neural));
+                    || self.video.converted_anchors()
+                    || (self.neural.is_some() && (!self.compare || settings.compare_neural));
                 return self.emit(
                     Scheduled {
                         anchor,
                         previous,
                         when: if processed_at_capture {
                             // Allow capture-side processing to use half a slot without adding a full frame of latency.
-                            Instant::now().clamp(frame.received, frame.received + step / 2)
+                            Instant::now()
+                                .clamp(anchor.picture_received, anchor.picture_received + step / 2)
                         } else {
-                            frame.received
+                            anchor.picture_received
                         },
                         step,
                         slots,
                         index: 1,
                         missed: false,
                         flow_ready: false,
+                        generated_ready: None,
+                        last_submission: None,
                         peak_cost: Duration::ZERO,
                         capture_work: if processed_at_capture {
                             processing_start.elapsed()
@@ -1675,7 +1822,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
     let mut end = None;
     let startup_deadline =
         Instant::now() + Duration::from_secs(if settings.rtx { 120 } else { 20 });
-    let mut metrics = timing::Stats::new(args.timing_csv.is_some());
+    let mut metrics = timing::Stats::for_run(args.timing_csv.is_some(), timed);
     let mut hardware: Option<telemetry::Monitor> = None;
     let mut redraw = true;
     let mut permit = false;
@@ -1855,10 +2002,6 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 Command::Benchmark => {
                     if playback.trial.active() {
                         playback.cancel_trial(&settings, "Test canceled");
-                    } else if playback.owns_presentation() {
-                        playback
-                            .trial
-                            .stop("RTX test unavailable with XeSS-FG presentation");
                     } else if reported_fault.is_some() || playback.previous.is_none() {
                         playback
                             .trial
@@ -1960,6 +2103,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     ui.reveal();
                 }
                 Command::Stats => settings.stats = !settings.stats,
+                Command::Setup => ui.toggle_setup(),
                 Command::ReopenCapture => {
                     playback.cancel_trial(&settings, "Test canceled · capture disconnected");
                     apply_settings = Some(settings.clone());
@@ -2324,7 +2468,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
             if playback.previous.is_some()
                 && (!settings.rtx || settings.rtx_strength == 0 || playback.rtx.is_some())
             {
-                metrics = timing::Stats::new(args.timing_csv.is_some());
+                metrics = timing::Stats::for_run(args.timing_csv.is_some(), timed);
                 metrics.reset_rates(inbox.counts());
                 end = Some(Instant::now() + duration);
             }
@@ -2357,7 +2501,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
             if playback
                 .scheduled
                 .as_ref()
-                .is_some_and(|frame| frame.when <= Instant::now())
+                .is_some_and(|frame| frame.wake() <= Instant::now())
             {
                 let frame = playback.scheduled.take().unwrap();
                 used = playback.emit(frame, &settings, &mut metrics)?;
@@ -2546,6 +2690,11 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                         .output_filter(playback.preview_filter(&settings))
                 };
             });
+            let setup = playback.setup_summary(&settings, &ui.current_view(), waiting, rates);
+            if args.background_test && setup.headline != ui.current_view().setup.headline {
+                println!("Live setup · {}", setup.headline);
+            }
+            ui.set_setup(setup);
             update_panel_status(
                 &ui,
                 &playback,
@@ -2587,19 +2736,11 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                         format!("Receive → Present p95 {lag}"),
                         playback.generation_status(&settings),
                     ]);
-                    let requested_rate = settings.target_fps.fps().map(f64::from).unwrap_or(
-                        rates.game.unwrap_or(rates.input) * f64::from(settings.fg_multiplier),
-                    );
-                    if settings.vsync
-                        && playback.refresh > 0
-                        && requested_rate > f64::from(playback.refresh) + 1.0
-                        && !matches!(playback.generation, Generation::Off)
-                    {
+                    let limits = playback.output_limits(&settings, rates);
+                    if limits.display {
                         rows.push(format!("V-Sync display limit · {} Hz", playback.refresh));
                     }
-                    if let Some((limit, until)) = playback.budget.current_limit()
-                        && Instant::now() < until
-                    {
+                    if let Some(limit) = limits.gpu {
                         rows.push(format!("GPU budget · up to {limit}×"));
                     }
                     if playback.preview_filter(&settings) == Scale::Fsr31
@@ -2658,7 +2799,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
             && permit
             && let Some(frame) = &playback.scheduled
         {
-            timer.arm(frame.when.saturating_duration_since(Instant::now()))?;
+            timer.arm(frame.wake().saturating_duration_since(Instant::now()))?;
             Some(timer.handle())
         } else {
             None

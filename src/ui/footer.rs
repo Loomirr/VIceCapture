@@ -3,6 +3,7 @@ use super::*;
 // Keys are ordered for reading across a row, starting with the playback controls.
 const KEYS: &[(&str, &str)] = &[
     ("F11 / ↵", "Fullscreen"),
+    ("I", "Live setup"),
     ("G", "Frame gen"),
     ("R", "RTX VSR"),
     ("Hold C", "Compare"),
@@ -35,7 +36,14 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    pub fn new(width_px: i32, dpi: i32, settings: &Settings, docked: bool, peek: bool) -> Self {
+    pub fn new(
+        width_px: i32,
+        dpi: i32,
+        settings: &Settings,
+        docked: bool,
+        peek: bool,
+        bar_height: i32,
+    ) -> Self {
         let width = width_px * 96 / dpi;
         let inner = (width - 36).max(1);
         let wing = (inner - super::BAR_WIDTH) / 2 - 14;
@@ -79,9 +87,9 @@ impl Layout {
             stat_rows * 19 + plot_height
         });
         let height = if stacked {
-            58 + 6 + rows_height
+            bar_height + 6 + rows_height
         } else {
-            58.max(rows_height)
+            bar_height.max(rows_height)
         };
         Self {
             dpi,
@@ -89,8 +97,12 @@ impl Layout {
             keys_width,
             stats_width,
             height,
-            control_y: if stacked { 0 } else { (height - 58) / 2 },
-            content_y: if stacked { 64 } else { 0 },
+            control_y: if stacked {
+                0
+            } else {
+                (height - bar_height) / 2
+            },
+            content_y: if stacked { bar_height + 6 } else { 0 },
         }
     }
     fn key_cols(w: i32) -> i32 {
@@ -236,8 +248,8 @@ mod tests {
             hud_timing: true,
             ..Settings::default()
         };
-        let compact = Layout::new(644, 96, &settings, true, false);
-        let peek = Layout::new(644, 96, &settings, true, true);
+        let compact = Layout::new(644, 96, &settings, true, false, BAR_HEIGHT);
+        let peek = Layout::new(644, 96, &settings, true, true, BAR_HEIGHT);
         let detailed = Layout::new(
             644,
             96,
@@ -247,6 +259,7 @@ mod tests {
             },
             true,
             false,
+            BAR_HEIGHT,
         );
         assert_eq!(compact.height - compact.content_y, 19);
         assert_eq!(peek.height, detailed.height);
@@ -258,7 +271,7 @@ mod tests {
         let settings = Settings::default();
         for dpi in [96, 144, 192] {
             for width in [644, 844, 1750, 2444] {
-                let layout = Layout::new(width * dpi / 96, dpi, &settings, true, false);
+                let layout = Layout::new(width * dpi / 96, dpi, &settings, true, false, BAR_HEIGHT);
                 let (left, right) = (18 + layout.keys_width, width - 18 - layout.stats_width);
                 assert!(left < right);
                 if width >= 1750 {
@@ -266,9 +279,9 @@ mod tests {
                         left < (width - super::BAR_WIDTH) / 2
                             && right > (width + super::BAR_WIDTH) / 2
                     );
-                    assert!(layout.control_y + 58 <= layout.height);
+                    assert!(layout.control_y + BAR_HEIGHT <= layout.height);
                 } else {
-                    assert!(layout.content_y >= layout.control_y + 58);
+                    assert!(layout.content_y >= layout.control_y + BAR_HEIGHT);
                 }
                 let key_rows = KEYS
                     .len()
@@ -281,10 +294,10 @@ mod tests {
             show_keybinds: false,
             ..settings
         };
-        let layout = Layout::new(644, 96, &hidden, false, false);
+        let layout = Layout::new(644, 96, &hidden, false, false, BAR_HEIGHT);
         assert_eq!(
             (layout.keys_width, layout.stats_width, layout.height),
-            (0, 0, 58)
+            (0, 0, BAR_HEIGHT)
         );
     }
 }

@@ -65,6 +65,12 @@ pub struct Vendor {
     pub engine: Engine,
     last: Option<u64>,
 }
+
+#[derive(Default)]
+pub struct Composition<'a> {
+    pub reference: Option<&'a (ID3D11Texture2D, [u32; 4])>,
+    pub enhanced: bool,
+}
 fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
@@ -310,16 +316,16 @@ impl Vendor {
         current: Anchor,
         quality: Quality,
         options: Dispatch,
-        reference: Option<&(ID3D11Texture2D, [u32; 4])>,
+        composition: Composition<'_>,
     ) -> Result<u32> {
         let motion = video.guidance(previous, current.index, quality)?;
         let tex = video.textures().context("Missing video frames")?;
         let color = if self.engine == Engine::Xess {
-            video.sdk_color(current.index, &mut self.sharpened)?
+            video.sdk_color(current.index, composition.enhanced, &mut self.sharpened)?
         } else {
             tex[current.index].clone()
         };
-        let count = if let Some((raw, region)) = reference {
+        let count = if let Some((raw, region)) = composition.reference {
             let compose = self
                 .context
                 .compare_frame
@@ -364,11 +370,18 @@ impl Vendor {
                 pair.previous,
                 quality,
                 opts,
-                None,
+                Composition::default(),
             )?;
         }
         opts.reset = false;
-        self.dispatch(video, pair.previous.index, pair.anchor, quality, opts, None)?;
+        self.dispatch(
+            video,
+            pair.previous.index,
+            pair.anchor,
+            quality,
+            opts,
+            Composition::default(),
+        )?;
         Ok(())
     }
     pub fn present(
@@ -378,7 +391,7 @@ impl Vendor {
         anchor: Anchor,
         quality: Quality,
         mut options: Dispatch,
-        reference: Option<&(ID3D11Texture2D, [u32; 4])>,
+        composition: Composition<'_>,
     ) -> Result<u32> {
         options.reset |= previous.is_none_or(|p| self.last != Some(p.input.sequence));
         self.dispatch(
@@ -387,7 +400,7 @@ impl Vendor {
             anchor,
             quality,
             options,
-            reference,
+            composition,
         )
     }
 }

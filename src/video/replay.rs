@@ -143,12 +143,22 @@ impl Tap {
             }
             let (w, h) = self.size;
             let rows = (h + h / 2) as usize;
-            let mut bytes = Vec::with_capacity(w as usize * rows);
-            for y in 0..rows {
-                bytes.extend_from_slice(std::slice::from_raw_parts(
-                    data.pData.cast::<u8>().add(y * data.RowPitch as usize),
-                    w as usize,
-                ));
+            let width = w as usize;
+            let pitch = data.RowPitch as usize;
+            let mut bytes = std::sync::Arc::<[u8]>::new_uninit_slice(width * rows);
+            // Write directly into the shared replay frame. Every pixel byte is
+            // initialized before unmapping, excluding any D3D row padding.
+            let dest = std::sync::Arc::get_mut(&mut bytes)
+                .unwrap()
+                .as_mut_ptr()
+                .cast::<u8>();
+            let src = data.pData.cast::<u8>();
+            if pitch == width {
+                std::ptr::copy_nonoverlapping(src, dest, width * rows);
+            } else {
+                for y in 0..rows {
+                    std::ptr::copy_nonoverlapping(src.add(y * pitch), dest.add(y * width), width);
+                }
             }
             ctx.Unmap(tex, 0);
             self.pending.pop_front();
@@ -156,7 +166,7 @@ impl Tap {
                 time,
                 w,
                 h,
-                pixels: bytes.into(),
+                pixels: bytes.assume_init(),
                 nv12: true,
                 encoded: None,
             }))
@@ -249,7 +259,7 @@ impl Video {
             self.fail_replay(e);
         }
     }
-    pub fn replay_vendor_anchor(&mut self, index: usize) -> Result<()> {
+    pub fn replay_vendor_anchor(&mut self, index: usize, enhanced: bool) -> Result<()> {
         if self.replay_options.effects
             && self.replay_options.seconds > 0
             && self.tap.as_ref().is_none_or(|t| {
@@ -258,7 +268,11 @@ impl Video {
         {
             self.render(
                 Some(Image::Anchor(index)),
-                Picture::Capture,
+                if enhanced {
+                    Picture::Enhanced
+                } else {
+                    Picture::Capture
+                },
                 Scale::Linear,
                 0,
                 None,

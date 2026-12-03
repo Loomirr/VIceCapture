@@ -45,6 +45,7 @@ pub struct PaceSample {
 
 pub const PACE_BINS: usize = 96;
 pub type PacePlot = [PaceSample; PACE_BINS];
+const LIVE_TIMING_SAMPLES: usize = 4096;
 
 const HITCH_WINDOW: Duration = Duration::from_secs(5);
 
@@ -119,9 +120,10 @@ pub struct Stats {
     pub skipped: u64,
     pub missed: u64,
     pub enhanced: u64,
-    kept: Vec<Duration>,
-    intervals: Vec<Duration>,
-    rtx: Vec<Duration>,
+    full_summary: bool,
+    kept: VecDeque<Duration>,
+    intervals: VecDeque<Duration>,
+    rtx: VecDeque<Duration>,
     output_gaps: GapHistory,
 }
 
@@ -145,10 +147,18 @@ impl Stats {
             skipped: 0,
             enhanced: 0,
             missed: 0,
-            kept: Vec::new(),
-            intervals: Vec::new(),
-            rtx: Vec::new(),
+            full_summary: csv,
+            kept: VecDeque::new(),
+            intervals: VecDeque::new(),
+            rtx: VecDeque::new(),
             output_gaps: GapHistory::default(),
+        }
+    }
+
+    pub fn for_run(csv: bool, timed: Option<Duration>) -> Self {
+        Self {
+            full_summary: csv || timed.is_some(),
+            ..Self::new(csv)
         }
     }
 
@@ -165,17 +175,20 @@ impl Stats {
         };
         if let Some(duration) = rtx {
             self.enhanced += 1;
-            self.rtx.push(duration);
+            record_sample(&mut self.rtx, duration, self.full_summary);
         }
         if let Some(gap) = interval {
-            self.intervals.push(gap);
+            record_sample(&mut self.intervals, gap, self.full_summary);
         }
         if generated {
             self.generated += 1;
         } else {
             self.originals += 1;
-            self.kept
-                .push(presented.saturating_duration_since(input.arrival));
+            record_sample(
+                &mut self.kept,
+                presented.saturating_duration_since(input.arrival),
+                self.full_summary,
+            );
         }
         if let Some(all) = &mut self.all {
             all.push(entry);
@@ -333,8 +346,13 @@ impl Stats {
             self.missed,
             self.skipped
         );
-        let p50 = percentile(&mut self.kept, 0.50);
-        let p95 = percentile(&mut self.kept, 0.95);
+        if !self.full_summary && self.intervals.len() == LIVE_TIMING_SAMPLES {
+            println!(
+                "Timing percentiles cover the most recent {LIVE_TIMING_SAMPLES} samples per metric."
+            );
+        }
+        let p50 = percentile(self.kept.make_contiguous(), 0.50);
+        let p95 = percentile(self.kept.make_contiguous(), 0.95);
         if let (Some(p50), Some(p95)) = (p50, p95) {
             println!(
                 "Original receive → Present call return: p50 {:.2} ms, p95 {:.2} ms",
@@ -342,12 +360,12 @@ impl Stats {
                 ms(p95)
             );
         }
-        if let Some(p95) = percentile(&mut self.intervals, 0.95) {
+        if let Some(p95) = percentile(self.intervals.make_contiguous(), 0.95) {
             println!("Present submission interval p95: {:.2} ms", ms(p95));
         }
         if let (Some(p50), Some(p95)) = (
-            percentile(&mut self.rtx, 0.50),
-            percentile(&mut self.rtx, 0.95),
+            percentile(self.rtx.make_contiguous(), 0.50),
+            percentile(self.rtx.make_contiguous(), 0.95),
         ) {
             println!(
                 "RTX stage (interop + inference): {} frames, p50 {:.2} ms, p95 {:.2} ms",
@@ -408,9 +426,57 @@ fn ms(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
 }
 
+fn record_sample(values: &mut VecDeque<Duration>, sample: Duration, full_summary: bool) {
+    if !full_summary && values.len() == LIVE_TIMING_SAMPLES {
+        values.pop_front();
+    }
+    values.push_back(sample);
+}
+
+fn percentile(values: &mut [Duration], percentile: f64) -> Option<Duration> {
+    if values.is_empty() {
+        return None;
+    }
+    let index = ((values.len() as f64 * percentile).ceil() as usize)
+        .saturating_sub(1)
+        .min(values.len() - 1);
+    Some(*values.select_nth_unstable(index).1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_summary_is_bounded_and_benchmark_samples_are_complete() {
+        for (csv, timed) in [
+            (false, None),
+            (false, Some(Duration::from_secs(60))),
+            (true, None),
+        ] {
+            let mut stats = Stats::for_run(csv, timed);
+            let input = Input {
+                arrival: Instant::now(),
+                sequence: 0,
+                source_pts: 0,
+            };
+            let count = LIVE_TIMING_SAMPLES + 17;
+            for i in 0..count {
+                stats.submit(input, false, Some(Duration::from_micros(i as u64)));
+            }
+            let full = csv || timed.is_some();
+            let retained = if full { count } else { LIVE_TIMING_SAMPLES };
+            assert_eq!(stats.kept.len(), retained);
+            assert_eq!(stats.intervals.len(), (count - 1).min(retained));
+            assert_eq!(stats.rtx.len(), retained);
+            assert_eq!(
+                stats.rtx[0],
+                Duration::from_micros((count - retained) as u64)
+            );
+            assert_eq!(stats.originals, count as u64);
+            assert_eq!(stats.all.as_ref().map(Vec::len), csv.then_some(count));
+        }
+    }
 
     #[test]
     fn cadence_distinguishes_a_still_feed_from_missing_samples() {
@@ -486,14 +552,4 @@ mod tests {
         std::fs::remove_dir(dir)?;
         Ok(())
     }
-}
-
-fn percentile(values: &mut [Duration], percentile: f64) -> Option<Duration> {
-    if values.is_empty() {
-        return None;
-    }
-    let index = ((values.len() as f64 * percentile).ceil() as usize)
-        .saturating_sub(1)
-        .min(values.len() - 1);
-    Some(*values.select_nth_unstable(index).1)
 }

@@ -12,7 +12,9 @@ First launch
      For another card, select its video input and apply. Then pick a USB
      capture mode reported by that card, its HDMI audio input, and your speakers.
   3. Start with frame generation off. Press F11 for fullscreen. Move the
-     pointer to the bottom edge for controls. Press O for input and output FPS.
+     pointer to the bottom edge for controls. The line under the buttons shows
+     your input, HDR mode and active effects. Click Setup or press I for details.
+     Press O for input and output FPS.
 
 Picture and motion
   Click RTX or DLSS 5 to toggle the effect. Right-click to adjust strength.
@@ -61,8 +63,8 @@ Gameplay tools
   moving picture. An open review or export can hold another clip in memory.
   For longer clips on NVIDIA, choose Playback > Clips > Instant replay >
   1080p60 or 1080p90. Select Enhanced to save generated frames. Set its rewind history (5-120 seconds), time before F4 (0-120)
-  and time after F4 (0-60). The encoder runs while you play. F9 uses small
-  thumbnails to scrub. Saved videos and stills retain recording resolution.
+  and time after F4 (0-60). The encoder runs while you play. F9 shows a quick
+  thumbnail while seeking, then displays the selected full-resolution frame.
   For slow motion, install NvOFFRUC below. In F9, trim the selection,
   choose Export 1/2x or 1/4x, then Save clip. A two-second selection becomes
   four or eight seconds at the recording frame rate. Audio slows and drops
