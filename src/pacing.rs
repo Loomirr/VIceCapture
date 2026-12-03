@@ -5,6 +5,48 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub struct TargetPacing {
     remainder: f64,
+    pulldown: Pulldown,
+}
+
+#[derive(Default)]
+struct Pulldown {
+    last: Option<(u8, Duration)>,
+    alternations: u8,
+    locked: bool,
+}
+
+impl Pulldown {
+    /// With 3:2 pulldown the window after a three-tick picture is two ticks,
+    /// and vice versa. Learn the pattern from PTS without waiting for a capture.
+    fn next_period(&mut self, observed: Duration, ticks: f64) -> Option<Duration> {
+        let tick_count = ticks.round();
+        if !(2.0..=3.0).contains(&tick_count) || (ticks - tick_count).abs() > 0.1 {
+            *self = Self::default();
+            return None;
+        }
+        let tick_count = tick_count as u8;
+        let previous = self.last.replace((tick_count, observed));
+        if let Some((last_count, last_period)) = previous
+            && last_count != tick_count
+        {
+            self.alternations = self.alternations.saturating_add(1);
+            // Enter at the start of a complete short/long pair. Over the pair
+            // the same source time feeds the target's fractional slot counter.
+            self.locked |= self.alternations >= 4 && tick_count == 2;
+            if self.locked {
+                return Some(last_period);
+            }
+        } else {
+            self.alternations = 0;
+            self.locked = false;
+        }
+        None
+    }
+}
+
+pub struct SlotPlan {
+    pub slots: u32,
+    pub display_period: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -73,26 +115,31 @@ impl RecoveryWindow {
 
 impl TargetPacing {
     /// None starts a fresh pair after a discontinuity. Some(0) deliberately drops a capture above target.
-    pub fn slots(
+    pub fn plan(
         &mut self,
         rate: OutputRate,
         refresh: u32,
         observed: Duration,
         pair: Duration,
         nominal: Duration,
-    ) -> Option<u32> {
+    ) -> Option<SlotPlan> {
         let ticks = observed.as_secs_f64() / nominal.as_secs_f64();
         // Long holds and dropped originals are discontinuities. Show the new original immediately.
         if !(0.65..=8.25).contains(&ticks)
             || observed > Duration::from_millis(100)
             || pair.abs_diff(observed) > nominal.mul_f64(0.55)
         {
-            self.remainder = 0.0;
+            *self = Self::default();
             return None;
         }
         // Sum the actual source PTS for an FPS target. Rounding a slightly slow
         // two-tick pair to 1/30 s on every capture permanently loses that time.
-        let period = observed.as_secs_f64();
+        let predicted = match rate {
+            OutputRate::Target(_) => self.pulldown.next_period(observed, ticks),
+            OutputRate::Fixed(_) => None,
+        };
+        let display_period = predicted.unwrap_or(pair);
+        let period = predicted.unwrap_or(observed).as_secs_f64();
         let mut slots = match rate {
             OutputRate::Target(fps) => period * f64::from(fps),
             OutputRate::Fixed(multiplier) => f64::from(multiplier),
@@ -107,10 +154,27 @@ impl TargetPacing {
         let total = slots.clamp(0.0, 8.0) + self.remainder;
         let count = total.round().clamp(0.0, 8.0);
         self.remainder = total - count;
-        Some(match rate {
+        let slots = match rate {
             OutputRate::Fixed(multiplier) => (count as u32).clamp(1, multiplier),
             OutputRate::Target(_) => count as u32,
+        };
+        Some(SlotPlan {
+            slots,
+            display_period,
         })
+    }
+
+    #[cfg(test)]
+    fn slots(
+        &mut self,
+        rate: OutputRate,
+        refresh: u32,
+        observed: Duration,
+        pair: Duration,
+        nominal: Duration,
+    ) -> Option<u32> {
+        self.plan(rate, refresh, observed, pair, nominal)
+            .map(|plan| plan.slots)
     }
 }
 
@@ -358,6 +422,63 @@ mod tests {
                     assert!((f64::from(total) - elapsed.as_secs_f64() * 90.).abs() <= 0.501);
                     assert_eq!(fixed.slots(Fixed(3), 120, pair, pair, feed), Some(3));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn telecine_displays_each_original_before_the_next_picture_and_holds_target() {
+        for clock in [60.0, 59.94] {
+            let tick = hz(clock);
+            for target in [60, 90, 120] {
+                let mut pacing = TargetPacing::default();
+                let mut elapsed = Duration::ZERO;
+                let mut shown = 0;
+                for n in 0..244 {
+                    let (previous, next) = if n % 2 == 0 {
+                        (tick * 2, tick * 3)
+                    } else {
+                        (tick * 3, tick * 2)
+                    };
+                    let plan = pacing
+                        .plan(Target(target), 0, previous, previous, tick)
+                        .unwrap();
+                    if n < 4 {
+                        assert_eq!(plan.display_period, previous);
+                        continue;
+                    }
+                    assert_eq!(plan.display_period, next);
+                    let step = plan.display_period / plan.slots;
+                    // The first midpoint can dispatch on arrival. Even with 4 ms of
+                    // work, the real anchor clears before the next distinct capture.
+                    let last = step * (plan.slots - 1) + Duration::from_millis(4);
+                    assert!(last < next);
+                    elapsed += next;
+                    shown += plan.slots;
+                }
+                assert!((f64::from(shown) - elapsed.as_secs_f64() * f64::from(target)).abs() < 1.0);
+                let repeated = tick * 3;
+                assert_eq!(
+                    pacing
+                        .plan(Target(target), 0, repeated, repeated, tick)
+                        .unwrap()
+                        .display_period,
+                    repeated
+                );
+                let short = tick * 2;
+                assert_eq!(
+                    pacing
+                        .plan(Target(target), 0, short, short, tick)
+                        .unwrap()
+                        .display_period,
+                    short
+                );
+            }
+            let mut fixed = TargetPacing::default();
+            for ticks in [2, 3].repeat(10) {
+                let previous = tick * ticks;
+                let plan = fixed.plan(Fixed(3), 0, previous, previous, tick).unwrap();
+                assert_eq!((plan.slots, plan.display_period), (3, previous));
             }
         }
     }

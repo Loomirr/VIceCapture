@@ -1683,18 +1683,23 @@ impl Playback {
             } else {
                 period
             };
-            let plan = self.pacing.slots(
-                rate,
-                if settings.vsync { self.refresh } else { 0 },
-                observed,
-                period,
-                nominal,
-            );
-            if plan == Some(0) {
+            let plan = if cut {
+                self.pacing = Default::default();
+                None
+            } else {
+                self.pacing.plan(
+                    rate,
+                    if settings.vsync { self.refresh } else { 0 },
+                    observed,
+                    period,
+                    nominal,
+                )
+            };
+            if plan.as_ref().is_some_and(|p| p.slots == 0) {
                 return Ok(false);
             }
             let interval_ok = plan.is_some();
-            let slots = plan.unwrap_or(1);
+            let (slots, display_period) = plan.map_or((1, period), |p| (p.slots, p.display_period));
             let slots = if settings.engine.experimental() {
                 slots.min(2)
             } else {
@@ -1703,7 +1708,7 @@ impl Playback {
             let scheduled_slots = self.budget.limit(slots, Instant::now());
             metrics.skip(slots - scheduled_slots);
             let slots = scheduled_slots;
-            let step = period / slots;
+            let step = display_period / slots;
             let available = slots > 1 && interval_ok;
             if self.owns_presentation() {
                 return self.present_xess(
