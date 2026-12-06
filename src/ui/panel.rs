@@ -691,6 +691,9 @@ impl Panel {
                         controls.push(combo);
                     }
                     Input::Benchmark => controls.push(button(self.body, "Compare latency", base)?),
+                    Input::ResyncCapture => {
+                        controls.push(button(self.body, "Resync capture", base)?)
+                    }
                     Input::ScanNvidia => controls.push(button(self.body, "Scan again", base)?),
                     Input::SetupNeural => controls.push(button(self.body, "Set up DLSS 5", base)?),
                     Input::Reading(_) => controls.push(label(self.body, "—", false)?),
@@ -1614,6 +1617,7 @@ impl Panel {
                 if self.rows.get(i).is_some() {
                     let command = match PAGES[self.page][i].input {
                         Input::Benchmark => Some(Command::Benchmark),
+                        Input::ResyncCapture => Some(Command::ResyncCapture),
                         Input::ScanNvidia => Some(Command::ScanNvidia),
                         Input::SetupNeural => Some(Command::SetupNeural),
                         _ => None,
@@ -2202,6 +2206,34 @@ mod tests {
             );
         }
         std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn basic_capture_resync_queues_one_action_without_saving_a_profile() -> Result<()> {
+        let settings = Settings::default();
+        let ui = Ui::create(&settings, None)?;
+        let mut panel = Panel::new(ui.window, &ui.shared, &settings)?;
+        panel.event(Event::Click(TAB + CAPTURE as u16), &settings, &ui.shared)?;
+        let row = PAGES[CAPTURE]
+            .iter()
+            .position(|field| matches!(field.input, Input::ResyncCapture))
+            .unwrap();
+        assert!(!panel.show_details && panel.rows[row].visible);
+        assert_eq!(caption(panel.rows[row].controls[0]), "Resync capture");
+        let saved = panel.event(
+            Event::Click(FIELD + row as u16 * STRIDE),
+            &settings,
+            &ui.shared,
+        )?;
+        assert!(saved.is_none() && !panel.has_pending_edits());
+        assert_eq!(
+            ui.commands()
+                .iter()
+                .filter(|c| matches!(c, Command::ResyncCapture))
+                .count(),
+            1
+        );
         Ok(())
     }
 

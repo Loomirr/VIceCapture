@@ -2026,6 +2026,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
     let mut first_open = true;
     let mut match_input = settings.preferred_profile.is_none();
     let mut opened_or_failed = None;
+    let mut resync_pending = false;
     let mut next_device_check = Instant::now();
     let timer = Timer::new()?;
     let timed = args.seconds.map(Duration::from_secs);
@@ -2317,6 +2318,14 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 }
                 Command::Stats => settings.stats = !settings.stats,
                 Command::Setup => ui.toggle_setup(),
+                Command::ResyncCapture => {
+                    if opened_or_failed.is_none() {
+                        ui.capture_notice("Capture connection is already opening…");
+                        continue;
+                    }
+                    playback.cancel_trial(&settings, "Test canceled · resyncing capture");
+                    apply_settings = Some(settings.clone());
+                }
                 Command::ReopenCapture => {
                     playback.cancel_trial(&settings, "Test canceled · capture disconnected");
                     apply_settings = Some(settings.clone());
@@ -2435,8 +2444,25 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     || next.hdr != settings.hdr
                     || next.pixel_format != settings.pixel_format
                     || next.auto_capture_mode != settings.auto_capture_mode;
-                let recovering = matches!(command, Command::ReopenCapture);
-                if recovering
+                let resync = matches!(command, Command::ResyncCapture);
+                let reconnect_audio = matches!(command, Command::ReopenCapture);
+                let recovering = resync || reconnect_audio;
+                if source_changed || recovering {
+                    if args.test_pattern_dropout && recovering {
+                        pattern = Some(capture::Pattern::Motion(2));
+                    }
+                    if let Err(error) = inbox.reopen(next.clone(), pattern) {
+                        if resync {
+                            ui.capture_notice(&format!(
+                                "Could not start capture resync · {error:#}"
+                            ));
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                    resync_pending = resync;
+                }
+                if reconnect_audio
                     || source_changed
                     || replay::CaptureOptions::from_settings(&next)
                         != replay::CaptureOptions::from_settings(&settings)
@@ -2450,21 +2476,20 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     playback.video.reset_replay(options);
                 }
                 if source_changed || recovering {
-                    if recovering {
+                    if resync {
+                        ui.capture_notice("Resyncing capture…");
+                    } else if reconnect_audio {
                         eprintln!("Reopening selected capture and audio devices");
-                        if args.test_pattern_dropout {
-                            pattern = Some(capture::Pattern::Motion(2));
-                        }
                     }
                     opened_or_failed = None;
-                    match_input = recovering
-                        || (!matches!(command, Command::UseProfile(_))
+                    match_input = reconnect_audio
+                        || (!resync
+                            && !matches!(command, Command::UseProfile(_))
                             && !next.preferred_profile.is_some_and(|i| {
                                 next.profiles
                                     .get(i)
                                     .is_some_and(|p| p.matches_inputs(&next))
                             }));
-                    inbox.reopen(next.clone(), pattern)?;
                     playback.generation = Generation::Off;
                     playback.mode = None;
                     playback.configure_neural(&next);
@@ -2492,7 +2517,7 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 } else {
                     playback.effects_changed(&settings, &next)?;
                 }
-                if recovering
+                if reconnect_audio
                     || next.mic_input != settings.mic_input
                     || next.audio_input != settings.audio_input
                     || next.audio_output != settings.audio_output
@@ -2610,7 +2635,11 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     }
                     first_open = false;
                     match_input = true;
-                    replay.configure(replay::CaptureOptions::from_settings(&settings));
+                    // A manual reconnect keeps completed replay frames, clip marks and audio.
+                    // The new GPU tap starts a fresh encoder; Replay handles format changes.
+                    if !resync_pending {
+                        replay.configure(replay::CaptureOptions::from_settings(&settings));
+                    }
                     playback
                         .video
                         .reset_replay(replay::CaptureOptions::from_settings(&settings));
@@ -2646,6 +2675,9 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                 }
                 Update::Fault(error) => {
                     opened_or_failed = Some(Instant::now());
+                    if std::mem::take(&mut resync_pending) {
+                        ui.capture_notice(&format!("Capture resync failed · {error}"));
+                    }
                     eprintln!("{error}");
                     reported_fault = Some(error);
                     ui.view(|view| {
@@ -2804,7 +2836,13 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     }
                 }
                 match playback.accept(&frame, &settings, &mut metrics) {
-                    Ok(presented) => used = presented,
+                    Ok(presented) => {
+                        used = presented;
+                        if resync_pending && playback.previous.is_some() {
+                            resync_pending = false;
+                            ui.capture_notice("Capture resynced · live video is back");
+                        }
+                    }
                     Err(error) => {
                         let error = format!("Processing captured frame: {error:#}");
                         if reported_fault.is_none() {

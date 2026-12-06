@@ -41,6 +41,7 @@ pub enum Input {
     NewProfile,
     Slider(u32, u32),
     Benchmark,
+    ResyncCapture,
     ScanNvidia,
     SetupNeural,
     Reading(usize),
@@ -775,6 +776,11 @@ pub const PAGES: [&[Field]; 8] = [
                 Ok(())
             },
         }.advanced(),
+        action(
+            "Picture alignment",
+            "Reopen the input if the picture wraps at the edges.",
+            Input::ResyncCapture,
+        ),
         toggle!(
             "Reconnect automatically",
             "Retry the selected video and audio devices after signal loss.",

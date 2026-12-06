@@ -67,6 +67,7 @@ pub enum Command {
     Profiles,
     UseProfile(usize),
     ReopenCapture,
+    ResyncCapture,
     Fullscreen,
     Escape,
     FrameGen,
@@ -590,6 +591,15 @@ impl Ui {
                     let _ = ShowWindow(status, SW_HIDE);
                 }
             }
+        }
+    }
+
+    pub fn capture_notice(&self, message: &str) {
+        eprintln!("{message}");
+        if let Some(panel) = &self.panel {
+            panel.note(message);
+        } else {
+            self.notice(message);
         }
     }
 
