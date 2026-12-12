@@ -691,9 +691,7 @@ impl Panel {
                         controls.push(combo);
                     }
                     Input::Benchmark => controls.push(button(self.body, "Compare latency", base)?),
-                    Input::ResyncCapture => {
-                        controls.push(button(self.body, "Resync capture", base)?)
-                    }
+                    Input::ResyncCapture => controls.push(button(self.body, "Refresh card", base)?),
                     Input::ScanNvidia => controls.push(button(self.body, "Scan again", base)?),
                     Input::SetupNeural => controls.push(button(self.body, "Set up DLSS 5", base)?),
                     Input::Reading(_) => controls.push(label(self.body, "—", false)?),
@@ -2220,7 +2218,7 @@ mod tests {
             .position(|field| matches!(field.input, Input::ResyncCapture))
             .unwrap();
         assert!(!panel.show_details && panel.rows[row].visible);
-        assert_eq!(caption(panel.rows[row].controls[0]), "Resync capture");
+        assert_eq!(caption(panel.rows[row].controls[0]), "Refresh card");
         let saved = panel.event(
             Event::Click(FIELD + row as u16 * STRIDE),
             &settings,

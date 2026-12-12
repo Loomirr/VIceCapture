@@ -777,8 +777,8 @@ pub const PAGES: [&[Field]; 8] = [
             },
         }.advanced(),
         action(
-            "Picture alignment",
-            "Reopen the input if the picture wraps at the edges.",
+            "Capture connection",
+            "Reconnect video and check HDR again.",
             Input::ResyncCapture,
         ),
         toggle!(

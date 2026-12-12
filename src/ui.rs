@@ -98,6 +98,8 @@ pub enum Command {
 
 const BAR_WIDTH: i32 = 806;
 const BAR_HEIGHT: i32 = 80;
+const REFRESH_LEFT: i32 = 12;
+const REFRESH_RIGHT: i32 = 114;
 const SETUP_ROW: i32 = 19;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quick {
@@ -1679,7 +1681,13 @@ unsafe extern "system" fn toolbar_proc(
                         / rect.bottom.max(1);
                     if y >= 54 && !drag {
                         if message == WM_LBUTTONUP {
-                            shared.commands.borrow_mut().push(Command::Setup);
+                            let action =
+                                if y < BAR_HEIGHT && (REFRESH_LEFT..REFRESH_RIGHT).contains(&x) {
+                                    Command::ResyncCapture
+                                } else {
+                                    Command::Setup
+                                };
+                            shared.commands.borrow_mut().push(action);
                         }
                         return LRESULT(0);
                     }
@@ -1845,8 +1853,11 @@ fn draw_toolbar(surface: &Canvas, view: &View) {
         canvas.rect(12, 53, BAR_WIDTH - 12, 54),
         STROKE,
     );
+    let refresh = canvas.rect(REFRESH_LEFT, 56, REFRESH_RIGHT, BAR_HEIGHT - 3);
+    canvas.round(refresh, 8, BUTTON, STROKE);
+    canvas.text(refresh, "Refresh card", BLUE, 12, 650, true);
     canvas.text(
-        canvas.rect(12, 54, BAR_WIDTH - 78, BAR_HEIGHT - 2),
+        canvas.rect(REFRESH_RIGHT + 10, 54, BAR_WIDTH - 78, BAR_HEIGHT - 2),
         &view.setup.headline,
         WHITE,
         13,
@@ -2302,6 +2313,10 @@ mod framing_tests {
             let actions = ui.commands();
             assert!(actions.iter().any(|a| matches!(a, Command::Setup)));
             assert!(!actions.iter().any(|a| matches!(a, Command::Rtx)));
+            unsafe {
+                SendMessageW(bar, WM_LBUTTONUP, None, Some(LPARAM((65 << 16) | 60)));
+            }
+            assert!(matches!(ui.commands().as_slice(), [Command::ResyncCapture]));
             ui.toggle_setup();
             assert!(ui.current_view().bar_height() > BAR_HEIGHT);
             ui.toggle_setup();
