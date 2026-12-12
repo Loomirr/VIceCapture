@@ -780,6 +780,15 @@ impl Playback {
         ) {
             self.reset_pacing();
         }
+        if before.frame_warp != next.frame_warp
+            || before.warp_ms != next.warp_ms
+            || before.warp_strength != next.warp_strength
+            || before.warp_generated_only != next.warp_generated_only
+            || before.framegen != next.framegen
+            || before.engine != next.engine
+        {
+            self.video.reset_warp();
+        }
         self.sync_vfg_size(next);
         if before.fg_deghost_strength != next.fg_deghost_strength {
             self.configure_deghost(next);
@@ -1696,6 +1705,17 @@ impl Playback {
             },
         };
         let processing_start = Instant::now();
+        let warp_enabled = interpolate
+            && !self.owns_presentation()
+            && settings.frame_warp
+            && settings.warp_strength > 0
+            && settings.warp_ms > 0;
+        self.video.track_warp(
+            frame,
+            settings,
+            warp_enabled,
+            previous.is_none() || cut || known_gap == Some(true) || gap > 4,
+        )?;
         self.video.upload(frame, anchor.index)?;
         let finish_hdr_anchor = self.video.hdr_effect_surfaces();
         let was_prepared = self.prepared_rtx.take().is_some();
@@ -3127,6 +3147,9 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
             "GPU replay samples · {} original · {} generated",
             playback.video.replay_counts[0], playback.video.replay_counts[1]
         );
+    }
+    if args.background_test && settings.frame_warp {
+        println!("Frame Warp draws · {}", playback.video.warp_draws());
     }
     metrics.finish(args.timing_csv.as_deref())?;
     if args.seconds.is_some() {

@@ -225,6 +225,114 @@ mod tests {
     include!("replay_hdr_tests.rs");
 
     #[test]
+    #[ignore = "requires an explicitly selected GPU"]
+    fn camera_warp_predicts_a_pan_and_stops_on_reversal() -> Result<()> {
+        hidden_video(|mut video| {
+            let mut settings = Settings {
+                width: 640,
+                height: 360,
+                frame_warp: true,
+                warp_ms: 10,
+                warp_strength: 100,
+                ..Default::default()
+            };
+            let mode = Mode::pattern(&settings);
+            video.set_mode(mode)?;
+            let fixture = std::env::var("VICE_CAPTURE_TEST_BGRA")
+                .ok()
+                .map(std::fs::read)
+                .transpose()?;
+            let picture = |offset: usize, seq: u64| {
+                let mut bytes = vec![255; 640 * 360 * 4];
+                for y in 0..360 {
+                    for x in 0..640 {
+                        let sx = (x + 640 - offset) % 640;
+                        let i = (y * 640 + x) * 4;
+                        if let Some(src) = &fixture {
+                            let j = (y * 216 / 360 * 384 + sx * 384 / 640) * 4;
+                            bytes[i..i + 3].copy_from_slice(&src[j..j + 3]);
+                        } else {
+                            bytes[i..i + 3]
+                                .fill(((sx / 4 * 127 + y / 4 * 41 + sx / 4 * (y / 4)) % 191) as u8);
+                        }
+                    }
+                }
+                let mut f = Frame::from_pattern(mode, bytes, seq);
+                f.timestamp = seq as i64 * 300000;
+                f
+            };
+            for (seq, offset) in [0, 12, 24].into_iter().enumerate() {
+                let frame = picture(offset, seq as u64);
+                video.track_warp(&frame, &settings, true, seq == 0)?;
+                video.upload(&frame, 0)?;
+                video.render(
+                    Some(Image::Anchor(0)),
+                    Picture::Capture,
+                    Scale::Linear,
+                    0,
+                    None,
+                )?;
+                assert_eq!(video.warp_draws(), u64::from(seq == 2));
+            }
+            let read = |v: &Video| -> Result<Vec<u8>> {
+                let tex: ID3D11Texture2D = unsafe { v.swap_chain.GetBuffer(0)? };
+                readback(v, &tex)
+            };
+            let predicted = read(&video)?;
+            video.track_warp(&picture(12, 3), &settings, true, false)?;
+            video.render(
+                Some(Image::Anchor(0)),
+                Picture::Capture,
+                Scale::Linear,
+                0,
+                None,
+            )?;
+            assert_eq!(video.warp_draws(), 1);
+            let plain = read(&video)?;
+            let mut before = 0u64;
+            let mut after = 0u64;
+            for y in 80..640 {
+                for x in 100..1180 {
+                    let i = (y * 1280 + x) * 4;
+                    let truth = plain[i - 8 * 4];
+                    before += u64::from(plain[i].abs_diff(truth));
+                    after += u64::from(predicted[i].abs_diff(truth));
+                }
+            }
+            eprintln!("Pan error before {before}, after {after}");
+            assert!(before > 0 && after * 10 < before);
+            assert_eq!(&plain[..4], &predicted[..4]);
+            settings.warp_generated_only = true;
+            for (seq, offset) in [(4, 24), (5, 36), (6, 48)] {
+                video.track_warp(&picture(offset, seq), &settings, true, seq == 4)?;
+            }
+            video.render(
+                Some(Image::Anchor(0)),
+                Picture::Capture,
+                Scale::Linear,
+                0,
+                None,
+            )?;
+            assert_eq!(video.warp_draws(), 1);
+            unsafe {
+                video.context.CopyResource(
+                    &video.frames.as_ref().unwrap().generated.raw,
+                    &video.frames.as_ref().unwrap().anchors[0].raw,
+                );
+            }
+            video.render(
+                Some(Image::Generated),
+                Picture::Capture,
+                Scale::Linear,
+                0,
+                None,
+            )?;
+            assert_eq!(video.warp_draws(), 2);
+            Ok(())
+        })
+    }
+
+    #[test]
     #[ignore = "requires an explicitly selected hardware adapter"]
     fn hidden_picture_grades_menu_masks_and_smart_scaling() -> Result<()> {
         hidden_video(|mut v| {

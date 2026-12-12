@@ -752,6 +752,7 @@ pub fn reconnect_due(
 #[derive(Clone, Copy)]
 pub enum Pattern {
     Motion(u32),
+    Pan(u32),
     Hdr(u32),
     Hud { repeat: u32, banded_sky: bool },
     VariableCadence,
@@ -773,9 +774,10 @@ impl Pattern {
     fn picture(self, tick: u64) -> u64 {
         match self {
             Self::Dropout => tick / 2,
-            Self::Motion(repeat) | Self::Hdr(repeat) | Self::Hud { repeat, .. } => {
-                tick / u64::from(repeat)
-            }
+            Self::Motion(repeat)
+            | Self::Pan(repeat)
+            | Self::Hdr(repeat)
+            | Self::Hud { repeat, .. } => tick / u64::from(repeat),
             Self::VariableCadence => {
                 // Each phase is 180 HDMI samples. At 60 Hz that is three seconds per phase.
                 let offset = tick % 180;
@@ -1093,6 +1095,17 @@ impl Inbox {
                     continue;
                 }
                 for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+                    if matches!(pattern, Pattern::Pan(_)) {
+                        let tile = (x * 160 / width + y * 90 / height * 160) as u32;
+                        let shade = 40
+                            + (tile
+                                .wrapping_mul(0x9e3779b9)
+                                .rotate_left(13)
+                                .wrapping_mul(0x85ebca6b)
+                                >> 25) as u8;
+                        pixel.copy_from_slice(&[shade, shade + 18, shade + 32, 255]);
+                        continue;
+                    }
                     let section = (x.div_ceil(48) + y.div_ceil(48)) % 2 + (2 * y / height) * 2;
                     pixel.copy_from_slice(&colors[section]);
                 }
@@ -1110,7 +1123,13 @@ impl Inbox {
             }
             let mut bytes = base.clone();
             let picture = pattern.picture(sequence);
-            if hdr {
+            if matches!(pattern, Pattern::Pan(_)) {
+                let phase = (picture % 180) as usize;
+                let offset = (phase.min(180 - phase) * width / 80) % width;
+                for row in bytes.chunks_exact_mut(width * 4) {
+                    row.rotate_right(offset * 4);
+                }
+            } else if hdr {
                 pq_pattern_motion(&mut bytes, width, height, picture);
             } else {
                 for (y, row) in bytes.chunks_exact_mut(width * 4).enumerate() {

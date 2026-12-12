@@ -406,6 +406,10 @@ pub struct Settings {
     pub fg_budget_percent: u32,
     pub fg_scene_detection: bool,
     pub fg_deghost_strength: u32,
+    pub frame_warp: bool,
+    pub warp_ms: u32,
+    pub warp_strength: u32,
+    pub warp_generated_only: bool,
     pub window_width: u32,
     pub window_height: u32,
     pub overlay_position: BarPosition,
@@ -540,6 +544,10 @@ impl Default for Settings {
             fg_budget_percent: 100,
             fg_scene_detection: true,
             fg_deghost_strength: default_deghost_strength(),
+            frame_warp: false,
+            warp_ms: 8,
+            warp_strength: 70,
+            warp_generated_only: false,
             window_width: 860,
             window_height: 560,
             overlay_position: BarPosition::Bottom,
@@ -569,6 +577,9 @@ pub struct Args {
     /// Exact hidden presentation surface in pixels, independent of desktop size and controls.
     #[arg(long, requires = "background_test", value_name = "WIDTHxHEIGHT", value_parser = parse_test_output)]
     pub test_output_size: Option<(u32, u32)>,
+    /// Pan a textured scene back and forth for camera prediction checks.
+    #[arg(long, requires = "test_pattern", conflicts_with_all=["test_pattern_hdr","test_pattern_hud","test_pattern_dropout","test_pattern_cadence"])]
+    pub test_pattern_pan: bool,
     /// Repeat each test image this many times on the simulated capture feed.
     #[arg(long, requires = "test_pattern", value_parser = clap::value_parser!(u32).range(1..=8))]
     pub test_pattern_repeat: Option<u32>,
@@ -736,7 +747,9 @@ fn parse_test_output(text: &str) -> Result<(u32, u32)> {
 impl Args {
     pub fn pattern(&self) -> Option<crate::capture::Pattern> {
         self.test_pattern.then(|| {
-            if self.test_pattern_hdr {
+            if self.test_pattern_pan {
+                crate::capture::Pattern::Pan(self.test_pattern_repeat.unwrap_or(2))
+            } else if self.test_pattern_hdr {
                 crate::capture::Pattern::Hdr(self.test_pattern_repeat.unwrap_or(1))
             } else if self.test_pattern_hud {
                 crate::capture::Pattern::Hud {
@@ -929,7 +942,9 @@ impl Args {
         ensure!(
             (2..=8).contains(&settings.fg_multiplier)
                 && (25..=100).contains(&settings.fg_budget_percent)
-                && settings.fg_deghost_strength <= 100,
+                && settings.fg_deghost_strength <= 100
+                && settings.warp_ms <= 33
+                && settings.warp_strength <= 100,
             "Invalid frame generation multiplier or budget"
         );
         ensure!(

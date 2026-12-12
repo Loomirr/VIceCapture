@@ -34,6 +34,7 @@ mod replay;
 mod scene;
 mod temporal;
 mod treatment;
+mod warp;
 pub use compare::Comparison;
 pub(crate) use replay::ReplaySource;
 pub use scene::Signature;
@@ -128,6 +129,7 @@ pub struct Video {
     pub bypass_sharpen: bool,
     sharpening: Option<(ID3D11PixelShader, u32, u32)>,
     sharpen_target: Option<(Texture, (u32, u32))>,
+    warp: Option<warp::Warp>,
     tap: Option<replay::Tap>,
     replay_options: crate::replay::CaptureOptions,
     pub replay_error: Option<String>,
@@ -426,6 +428,7 @@ impl Video {
                 bypass_sharpen: false,
                 sharpening: None,
                 sharpen_target: None,
+                warp: None,
                 tap: None,
                 replay_options: Default::default(),
                 replay_error: None,
@@ -471,6 +474,7 @@ impl Video {
 
     pub fn set_mode(&mut self, mode: Mode) -> Result<()> {
         self.tap = None;
+        self.warp = None;
         self.deghost = None;
         self.temporal = None;
         self.temporal_failure = None;
@@ -1260,6 +1264,15 @@ impl Video {
                     MinDepth: 0.0,
                     MaxDepth: 1.0,
                 };
+                // Warp the finished preview before restoring the original HUD and compare side.
+                let warp_target = self
+                    .warp
+                    .as_mut()
+                    .and_then(|warp| warp.target(&self.device, output, native, image));
+                let (destination, area) =
+                    warp_target.as_ref().map_or((&surface, viewport), |target| {
+                        (&target.target, full_view(output.0, output.1))
+                    });
                 if let Some((post, strength, options)) =
                     self.sharpening.as_ref().filter(|_| !self.bypass_sharpen)
                 {
@@ -1299,14 +1312,12 @@ impl Video {
                         *strength,
                         *options | (u32::from(native) << 16),
                     );
-                    self.draw(
-                        post,
-                        &surface,
-                        std::slice::from_ref(&scratch.view),
-                        viewport,
-                    );
+                    self.draw(post, destination, std::slice::from_ref(&scratch.view), area);
                 } else {
-                    self.draw(shader, &surface, std::slice::from_ref(&source), viewport);
+                    self.draw(shader, destination, std::slice::from_ref(&source), area);
+                }
+                if let (Some(warp), Some(target)) = (&self.warp, warp_target) {
+                    warp.draw(self, &target, &surface, viewport);
                 }
                 if let Some((latest, _, _)) = self.last_upload {
                     let i = match image {

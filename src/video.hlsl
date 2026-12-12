@@ -22,6 +22,16 @@ Vertex fullscreenVertex(uint id : SV_VertexID) {
     return vertex;
 }
 
+// Fade the camera offset to zero at the frame boundary. This keeps the full
+// viewport covered without exposing an opposite edge or zooming the picture.
+float4 predictPan(Vertex v) : SV_Target {
+    float2 shift = asfloat(uint2(inputFormat, options));
+    float2 border = min(v.uv, 1.0 - v.uv);
+    float2 weight = smoothstep(0.0, max(abs(shift)*3.0, 0.035), border);
+    float2 uv = v.uv - shift * min(weight.x, weight.y);
+    return image0.SampleLevel(smoothSampler, saturate(uv), 0);
+}
+
 // ST 2084 EOTF, BT.2020 to BT.709, and a luminance-preserving SDR shoulder.
 float3 pqToNits(float3 pq) {
     float3 p = pow(pq, 32.0 / 2523.0);

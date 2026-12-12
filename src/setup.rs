@@ -176,6 +176,18 @@ impl Playback {
             "FG unavailable".into()
         };
         summary.push(fg.clone());
+        if self.interpolating(s)
+            && !self.owns_presentation()
+            && s.frame_warp
+            && s.warp_ms > 0
+            && s.warp_strength > 0
+        {
+            summary.push(if self.video.warp_failed() {
+                "Warp unavailable".into()
+            } else {
+                format!("Warp {} ms · {}%", s.warp_ms, s.warp_strength)
+            });
+        }
         let scale = if self.owns_presentation() {
             "XeSS presentation"
         } else {

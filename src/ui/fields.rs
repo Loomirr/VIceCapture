@@ -283,6 +283,10 @@ pub const PAGES: [&[Field]; 8] = [
             "Ghost reduction", "Reduce doubled edges on generated frames. Zero disables it.",
             fg_deghost_strength, 0, 100
         ).when(|s| s.framegen && s.engine != Engine::Xess).quick(super::Quick::FrameGen),
+        toggle!("Frame Warp (experimental)", "Predict steady camera turns from video motion.", frame_warp).when(|s| s.framegen && s.engine != Engine::Xess).quick(super::Quick::FrameGen),
+        slider!("Prediction (ms)", "Look ahead up to one source frame.", warp_ms, 0, 33).when(|s| s.framegen && s.engine != Engine::Xess && s.frame_warp).quick(super::Quick::FrameGen),
+        slider!("Warp strength", "Reduce if turns overshoot when you stop.", warp_strength, 0, 100).when(|s| s.framegen && s.engine != Engine::Xess && s.frame_warp).quick(super::Quick::FrameGen),
+        toggle!("Generated frames only", "Leave original frames in place.", warp_generated_only).when(|s| s.framegen && s.engine != Engine::Xess && s.frame_warp).advanced(),
         choices!(
             "Prioritize", "Frame rate adapts VFG quality and can reduce HDR midpoint size.", vfg_rate_priority,
             ["Frame rate" => true, "Keep quality" => false]
