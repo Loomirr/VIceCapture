@@ -270,6 +270,7 @@ struct Scheduled {
     missed: bool,
     flow_ready: bool,
     generated_ready: Option<Duration>,
+    real_frame_due: Option<Instant>,
     last_submission: Option<Instant>,
     peak_cost: Duration,
     capture_work: Duration,
@@ -332,6 +333,7 @@ mod capture_recovery_tests {
             missed: false,
             flow_ready: true,
             generated_ready: Some(Duration::from_millis(1)),
+            real_frame_due: None,
             last_submission: Some(at),
             peak_cost: Duration::ZERO,
             capture_work: Duration::ZERO,
@@ -1413,8 +1415,35 @@ impl Playback {
                     if let Some(window) = &recovery {
                         pair.when = window.next(pair.index, pair.when, submitted);
                     }
-                    if self.fg_timing(settings) == config::FgTiming::LowLatency {
-                        pair.when = pair.when.max(submitted + pair.step * 2 / 3);
+                    match self.fg_timing(settings) {
+                        config::FgTiming::LowLatency => {
+                            pair.when = if multiplier == 3 && !pair.capture_work.is_zero() {
+                                // Keep the spacing within the current source period.
+                                let end = pair.anchor.picture_received + pair.step * multiplier;
+                                let remaining = end.saturating_duration_since(submitted);
+                                let gap = (pair.step * 3 / 4)
+                                    .min(remaining / (multiplier - pair.index + 1))
+                                    .max(pair.step / 3);
+                                submitted + gap
+                            } else {
+                                pair.when.max(submitted + pair.step * 2 / 3)
+                            };
+                        }
+                        config::FgTiming::Fastest if multiplier == 3 && pair.index == 2 => {
+                            // Move the second generated frame toward the middle of
+                            // the available interval. Keep the original's deadline.
+                            let due = pair.when + pair.step;
+                            pair.real_frame_due = Some(due);
+                            pair.when = pair
+                                .when
+                                .max(submitted + due.saturating_duration_since(submitted) / 2);
+                        }
+                        config::FgTiming::Fastest if pair.index == multiplier => {
+                            if let Some(due) = pair.real_frame_due.take() {
+                                pair.when = due.max(submitted + pair.step / 3);
+                            }
+                        }
+                        _ => {}
                     }
                     pair.generated_ready = None;
                     self.scheduled = Some(pair);
@@ -1481,6 +1510,11 @@ impl Playback {
                 metrics.skip(1);
                 pair.index += 1;
                 pair.when += pair.step;
+                if pair.index == multiplier
+                    && let Some(due) = pair.real_frame_due.take()
+                {
+                    pair.when = due;
+                }
                 let next_cutoff = recovery.as_ref().map_or(pair.when + budget, |w| {
                     w.deadline(pair.index, pair.when, now, budget)
                 });
@@ -1879,6 +1913,7 @@ impl Playback {
                         missed: false,
                         flow_ready: false,
                         generated_ready: None,
+                        real_frame_due: None,
                         last_submission: None,
                         peak_cost: Duration::ZERO,
                         capture_work: if processed_at_capture {
