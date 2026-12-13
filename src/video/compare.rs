@@ -280,6 +280,42 @@ mod tests {
             eprintln!("Hold error {hold_error}, prediction error {prediction_error}");
             assert!(prediction_error * 4 < hold_error * 3);
             assert_eq!(predicted[..4], held[..4]);
+
+            // Reverse the camera and treat the freshly captured frame as the
+            // truth for a camera that immediately settles after the turn.
+            let mut reverse = picture(0, 3);
+            reverse.timestamp = 666666;
+            video.track_warp(&reverse, &settings, true, false)?;
+            video.upload(&reverse, 0)?;
+            video.optical_flow(1, 0, crate::config::Quality::High, 5, 3, true)?;
+            let frames = video.frames.as_ref().unwrap();
+            let guarded = readback(&video, &frames.generated.raw)?;
+            let settled = readback(&video, &frames.anchors[0].raw)?;
+            unsafe {
+                video.set_constants(mode, (5.0_f32 / 3.).to_bits(), 1.0_f32.to_bits());
+                video.draw(
+                    &video.flow.as_ref().unwrap().1,
+                    &frames.generated.target,
+                    &[
+                        frames.anchors[1].view.clone(),
+                        frames.anchors[0].view.clone(),
+                        frames.motion.view.clone(),
+                    ],
+                    full_view(mode.width, mode.height),
+                );
+            }
+            let unguarded = readback(&video, &frames.generated.raw)?;
+            let deviation = |pixels: &[u8]| -> u64 {
+                pixels
+                    .chunks_exact(4)
+                    .zip(settled.chunks_exact(4))
+                    .map(|(pixel, reference)| u64::from(pixel[0].abs_diff(reference[0])))
+                    .sum()
+            };
+            let guarded_error = deviation(&guarded);
+            let unguarded_error = deviation(&unguarded);
+            eprintln!("Quick turn displacement error {unguarded_error} → {guarded_error}");
+            assert!(unguarded_error > 0 && guarded_error * 2 < unguarded_error);
             Ok(())
         })
     }

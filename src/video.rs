@@ -788,6 +788,7 @@ impl Video {
                 0
             };
             self.set_constants(mode, hint, quality as u32);
+            let tile = if predicting { 20 } else { 16 };
             self.draw(
                 estimate,
                 &frames.motion.target,
@@ -795,7 +796,7 @@ impl Video {
                     frames.fg_anchor(previous).view.clone(),
                     frames.fg_anchor(current).view.clone(),
                 ],
-                full_view(mode.width.div_ceil(16), mode.height.div_ceil(16)),
+                full_view(mode.width.div_ceil(tile), mode.height.div_ceil(tile)),
             );
         }
         Ok(())
@@ -825,7 +826,12 @@ impl Video {
             if estimate_motion {
                 self.estimate_motion(frames, previous, current, quality, index > multiplier)?;
             }
-            self.set_constants(mode, (index as f32 / multiplier as f32).to_bits(), 0);
+            let gain = if index > multiplier {
+                self.prediction_gain().to_bits()
+            } else {
+                0
+            };
+            self.set_constants(mode, (index as f32 / multiplier as f32).to_bits(), gain);
             self.draw(
                 synthesize,
                 &frames.fg_output().target,

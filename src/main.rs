@@ -1804,16 +1804,17 @@ impl Playback {
             },
         };
         let processing_start = Instant::now();
-        let warp_enabled = interpolate
-            && !self.owns_presentation()
-            && (matches!(self.generation, Generation::Prediction)
-                || (settings.frame_warp && settings.warp_strength > 0 && settings.warp_ms > 0));
-        self.video.track_warp(
-            frame,
-            settings,
-            warp_enabled,
-            previous.is_none() || cut || known_gap == Some(true) || gap > 4,
-        )?;
+        let predicting = matches!(self.generation, Generation::Prediction);
+        let warp_reset = previous.is_none() || cut || known_gap == Some(true) || gap > 4;
+        if !predicting {
+            let warp_enabled = interpolate
+                && !self.owns_presentation()
+                && settings.frame_warp
+                && settings.warp_strength > 0
+                && settings.warp_ms > 0;
+            self.video
+                .track_warp(frame, settings, warp_enabled, warp_reset)?;
+        }
         self.video.upload(frame, anchor.index)?;
         let finish_hdr_anchor = self.video.hdr_effect_surfaces();
         let was_prepared = self.prepared_rtx.take().is_some();
@@ -1854,7 +1855,7 @@ impl Playback {
         {
             self.prepared_rtx = self.run_rtx(Image::Anchor(anchor.index), Some(anchor));
         }
-        if finish_hdr_anchor {
+        if finish_hdr_anchor && !predicting {
             self.video.sync_hdr_engine(anchor.index);
         }
         if dedup && known_gap == Some(true) {
@@ -1981,7 +1982,18 @@ impl Playback {
                         None,
                     )?;
                     if let Some(submitted) = presented {
-                        pair.when = submitted + step;
+                        // These steps feed the predictions. Keep them off the real-frame path.
+                        if finish_hdr_anchor {
+                            self.video.sync_hdr_engine(anchor.index);
+                        }
+                        self.video.track_warp(frame, settings, true, warp_reset)?;
+                        // Leave room for the next capture even when HDR preparation
+                        // delays the real frame. Never hold a real frame to pad cadence.
+                        let source_end = anchor.picture_received + display_period;
+                        let available = source_end.saturating_duration_since(submitted);
+                        pair.step = (available.saturating_sub(step / 3) / (slots - 1))
+                            .clamp(step * 2 / 3, step);
+                        pair.when = submitted + pair.step;
                         self.scheduled = Some(pair);
                     }
                     return Ok(presented.is_some());
@@ -2005,12 +2017,20 @@ impl Playback {
                 false,
             );
         }
-        self.present(
+        let presented = self.present(
             Some(Image::Anchor(anchor.index)),
             Some(anchor.input),
             settings,
             metrics,
-        )
+        )?;
+        if predicting {
+            if finish_hdr_anchor {
+                self.video.sync_hdr_engine(anchor.index);
+            }
+            self.video
+                .track_warp(frame, settings, interpolate, warp_reset)?;
+        }
+        Ok(presented)
     }
 }
 

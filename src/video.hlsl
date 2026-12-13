@@ -213,8 +213,9 @@ float matchCost(float2 center, float2 shift) {
 }
 
 float4 estimate(Vertex vertex) : SV_Target {
-    float2 center = min(floor(vertex.position.xy) * 16 + 8, size - 1);
     bool predicting = inputFormat != 0;
+    float tileSize = predicting ? 20.0 : 16.0;
+    float2 center = min((floor(vertex.position.xy) + 0.5) * tileSize, size - 1);
     float2 hint = float2(int(inputFormat << 24) >> 24, int(inputFormat << 16) >> 24);
     float2 best = 0;
     float score = matchCost(center, best);
@@ -268,14 +269,17 @@ float4 estimate(Vertex vertex) : SV_Target {
 }
 
 float4 synthesize(Vertex vertex) : SV_Target {
-    float2 grid = ceil(size / 16);
-    float3 flow = motionField.SampleLevel(smoothSampler, vertex.position.xy / (grid * 16), 0).xyz;
-    float2 shift = flow.xy / size;
     float t = asfloat(inputFormat);
+    float tileSize = t > 1.0 ? 20.0 : 16.0;
+    float2 grid = ceil(size / 16);
+    float2 cell = min(vertex.position.xy / tileSize, ceil(size / tileSize) - 0.5);
+    float3 flow = motionField.SampleLevel(smoothSampler, cell / grid, 0).xyz;
+    float2 shift = flow.xy / size;
     if (t > 1.0) {
         float2 border = min(vertex.uv, 1.0 - vertex.uv);
-        float2 fade = smoothstep(0.0, 0.025, border);
-        float2 currentUv = saturate(vertex.uv - 2.0 * shift * (t - 1.0) * min(fade.x, fade.y));
+        float2 displacement = 2.0 * shift * (t - 1.0) * asfloat(options);
+        float2 fade = smoothstep(0.0, max(0.025, 3.0 * abs(displacement)), border);
+        float2 currentUv = saturate(vertex.uv - displacement * min(fade.x, fade.y));
         float3 original = image1.SampleLevel(smoothSampler, vertex.uv, 0).rgb;
         float3 predicted = image1.SampleLevel(smoothSampler, currentUv, 0).rgb;
         float3 history = image0.SampleLevel(smoothSampler, saturate(currentUv - 2.0 * shift), 0).rgb;

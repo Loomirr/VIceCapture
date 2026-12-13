@@ -88,12 +88,42 @@ fn pan_requires_consistent_background_motion() {
     assert_eq!(pan(&moved, &texture), [-3., 2.]);
 }
 
+// Cap the prediction horizon when measured camera motion changes direction or
+// speed. With no background motion, local GPU optical flow can still predict.
+fn prediction_gain(prior: [f32; 2], motion: [f32; 2], dt: f32) -> f32 {
+    let speed = motion[0].hypot(motion[1]);
+    let previous_speed = prior[0].hypot(prior[1]);
+    let dot = prior[0] * motion[0] + prior[1] * motion[1];
+    if previous_speed >= 2.0 && (speed < 0.5 || dot < 0.65 * previous_speed * speed) {
+        return 0.2;
+    }
+    let speed_at_30 = speed * 33.333 / dt.max(4.);
+    let cap = (4.5 / speed_at_30.max(4.5)).max(0.35);
+    if speed - previous_speed > 4.0 {
+        cap.min(0.5)
+    } else {
+        cap
+    }
+}
+
+#[test]
+fn prediction_tapers_on_camera_turns_and_stops() {
+    assert_eq!(prediction_gain([3., 0.], [3., 0.], 33.333), 1.);
+    assert_eq!(prediction_gain([3., 0.], [-3., 0.], 33.333), 0.2);
+    assert_eq!(prediction_gain([3., 0.], [0., 3.], 33.333), 0.2);
+    assert_eq!(prediction_gain([3., 0.], [0., 0.], 33.333), 0.2);
+    assert_eq!(prediction_gain([0., 0.], [0., 0.], 33.333), 1.);
+    assert!(prediction_gain([7., 0.], [7., 0.], 33.333) < 0.7);
+    assert!(prediction_gain([0., 0.], [7., 0.], 33.333) <= 0.5);
+}
+
 #[derive(Default)]
 pub(super) struct Warp {
     previous: Vec<u8>,
     current: Vec<u8>,
     last_pts: Option<i64>,
     last_pan: [f32; 2],
+    prediction_gain: f32,
     shift: [f32; 2],
     generated_only: bool,
     shader: Option<ID3D11PixelShader>,
@@ -115,6 +145,10 @@ impl Video {
             .round()
             .clamp(-127., 127.) as i8;
         (1 << 16) | (u32::from(y as u8) << 8) | u32::from(x as u8)
+    }
+
+    pub(super) fn prediction_gain(&self) -> f32 {
+        self.warp.as_ref().map_or(1., |w| w.prediction_gain)
     }
 
     pub fn warp_failed(&self) -> bool {
@@ -163,6 +197,11 @@ impl Video {
         // Require two agreeing intervals. Drop prediction immediately on a stop,
         // reversal, missing frame or scene cut. Never integrate a prior offset.
         let prior = std::mem::replace(&mut warp.last_pan, motion);
+        warp.prediction_gain = if reset {
+            0.
+        } else {
+            prediction_gain(prior, motion, dt)
+        };
         warp.shift = [0.; 2];
         warp.generated_only = settings.warp_generated_only;
         if motion[0] * prior[0] + motion[1] * prior[1] > 0.
