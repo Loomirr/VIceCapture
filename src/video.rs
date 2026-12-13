@@ -130,6 +130,7 @@ pub struct Video {
     sharpening: Option<(ID3D11PixelShader, u32, u32)>,
     sharpen_target: Option<(Texture, (u32, u32))>,
     warp: Option<warp::Warp>,
+    pub predicting: bool,
     tap: Option<replay::Tap>,
     replay_options: crate::replay::CaptureOptions,
     pub replay_error: Option<String>,
@@ -429,6 +430,7 @@ impl Video {
                 sharpening: None,
                 sharpen_target: None,
                 warp: None,
+                predicting: false,
                 tap: None,
                 replay_options: Default::default(),
                 replay_error: None,
@@ -757,7 +759,7 @@ impl Video {
     ) -> Result<&ID3D11Texture2D> {
         let f = self.frames.as_ref().context("Missing capture textures")?;
         let (export, target) = self.guidance.as_ref().context("Missing motion guidance")?;
-        self.estimate_motion(f, previous, current, quality)?;
+        self.estimate_motion(f, previous, current, quality, false)?;
         unsafe {
             self.draw(
                 export,
@@ -775,11 +777,17 @@ impl Video {
         previous: usize,
         current: usize,
         quality: Quality,
+        predicting: bool,
     ) -> Result<()> {
         let (estimate, _) = self.flow.as_ref().context("Missing motion estimator")?;
         let mode = frames.mode;
         unsafe {
-            self.set_constants(mode, 0, quality as u32);
+            let hint = if predicting {
+                self.prediction_hint(mode)
+            } else {
+                0
+            };
+            self.set_constants(mode, hint, quality as u32);
             self.draw(
                 estimate,
                 &frames.motion.target,
@@ -815,7 +823,7 @@ impl Video {
         let b = frames.fg_anchor(current).view.clone();
         unsafe {
             if estimate_motion {
-                self.estimate_motion(frames, previous, current, quality)?;
+                self.estimate_motion(frames, previous, current, quality, index > multiplier)?;
             }
             self.set_constants(mode, (index as f32 / multiplier as f32).to_bits(), 0);
             self.draw(
@@ -1268,6 +1276,7 @@ impl Video {
                 let warp_target = self
                     .warp
                     .as_mut()
+                    .filter(|_| !self.predicting)
                     .and_then(|warp| warp.target(&self.device, output, native, image));
                 let (destination, area) =
                     warp_target.as_ref().map_or((&surface, viewport), |target| {
@@ -1322,6 +1331,7 @@ impl Video {
                 if let Some((latest, _, _)) = self.last_upload {
                     let i = match image {
                         Image::Anchor(i) => i,
+                        Image::Generated if self.predicting => latest,
                         Image::Generated => 1 - latest,
                     };
                     let encoding = if !native {
@@ -1350,6 +1360,7 @@ impl Video {
                 {
                     let reference = match image {
                         Image::Anchor(i) => i,
+                        Image::Generated if self.predicting => latest,
                         Image::Generated => 1 - latest,
                     };
                     self.draw_display_reference(split, reference, viewport);

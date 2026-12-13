@@ -125,6 +125,7 @@ enum Generation {
     Vendor(experimental::Vendor),
     Fruc(Box<nvidia::fruc::Fruc>),
     OpticalFlow,
+    Prediction,
 }
 
 impl Generation {
@@ -142,6 +143,7 @@ impl Generation {
             Self::Fruc(_) => "NVIDIA NvOFFRUC 2×",
             Self::Nvidia(_) => "NVIDIA VFG",
             Self::OpticalFlow => "GPU optical flow",
+            Self::Prediction => "GPU optical flow (real frame first)",
         }
     }
 
@@ -153,6 +155,10 @@ impl Generation {
     ) -> Result<Self> {
         if !settings.framegen {
             return Ok(Self::Off);
+        }
+        if settings.fg_timing.predicts(settings) {
+            video.prepare_flow()?;
+            return Ok(Self::Prediction);
         }
         if settings.engine == Engine::Nvoffruc {
             let path = nvidia::find_sdk(
@@ -230,16 +236,24 @@ impl Generation {
                 pair.slots,
                 settings.target_fps.fps().is_some(),
             ),
-            Self::OpticalFlow => video.optical_flow(
+            Self::OpticalFlow | Self::Prediction => video.optical_flow(
                 pair.previous.index,
                 pair.anchor.index,
                 settings.quality,
-                pair.index,
+                pair.index
+                    + if matches!(self, Self::Prediction) {
+                        pair.slots
+                    } else {
+                        0
+                    },
                 pair.slots,
                 !pair.flow_ready,
             ),
             Self::Off => Ok(()),
         }?;
+        if matches!(self, Self::Prediction) {
+            return Ok(());
+        }
         video.suppress_ghosts(
             self.working_frames(),
             pair.previous.index,
@@ -757,12 +771,13 @@ impl Playback {
             next.engine,
             next.quality,
             next.fg_scene_detection,
-        ) || (matches!(&self.generation, Generation::Nvidia(v) if v.quality != next.quality
+        ) || before.fg_timing.predicts(before) != next.fg_timing.predicts(next)
+            || (matches!(&self.generation, Generation::Nvidia(v) if v.quality != next.quality
             || self.video.hdr_generation_mode().zip(self.mode).is_some_and(|(work, input)| work.height < input.height))
-            && (before.fg_multiplier != next.fg_multiplier
-                || before.fg_budget_percent != next.fg_budget_percent
-                || before.target_fps != next.target_fps
-                || before.vfg_rate_priority != next.vfg_rate_priority))
+                && (before.fg_multiplier != next.fg_multiplier
+                    || before.fg_budget_percent != next.fg_budget_percent
+                    || before.target_fps != next.target_fps
+                    || before.vfg_rate_priority != next.vfg_rate_priority))
         {
             self.configure_generation(next);
         } else if (
@@ -834,7 +849,7 @@ impl Playback {
     }
     fn configure_deghost(&mut self, settings: &Settings) {
         let enabled = settings.fg_deghost_strength > 0
-            && !matches!(self.generation, Generation::Off)
+            && !matches!(self.generation, Generation::Off | Generation::Prediction)
             && !self.owns_presentation();
         if let Err(e) = self
             .video
@@ -854,6 +869,7 @@ impl Playback {
         self.last_image = self.previous.map(|anchor| Image::Anchor(anchor.index));
         self.fg_error = None;
         self.generation = Generation::Off;
+        self.video.predicting = false;
         if self.video.hdr_anchors() {
             self.previous = None;
             self.scheduled = None;
@@ -898,6 +914,8 @@ impl Playback {
         if !matches!(self.generation, Generation::Vendor(_)) {
             self.video.clear_guidance();
         }
+        self.video.predicting = matches!(self.generation, Generation::Prediction);
+        self.video.reset_warp();
         self.configure_deghost(settings);
         self.reset_pacing();
         eprintln!("{}", self.generation.label());
@@ -1322,12 +1340,46 @@ impl Playback {
         }
     }
 
+    fn emit_prediction(
+        &mut self,
+        mut pair: Scheduled,
+        settings: &Settings,
+        metrics: &mut timing::Stats,
+    ) -> Result<bool> {
+        let deadline = pair.when + pair.step;
+        if pair.index >= pair.slots || Instant::now() >= deadline {
+            metrics.skip(pair.slots - pair.index);
+            return Ok(false);
+        }
+        self.generation.generate(&self.video, &pair, settings)?;
+        let (presented, _) = self.present_timed(
+            Some(Image::Generated),
+            Some(pair.anchor.input),
+            settings,
+            metrics,
+            Some(deadline),
+        )?;
+        pair.index += 1;
+        if presented.is_none() {
+            metrics.skip(1);
+        }
+        if pair.index < pair.slots {
+            pair.when += pair.step;
+            pair.flow_ready = true;
+            self.scheduled = Some(pair);
+        }
+        Ok(presented.is_some())
+    }
+
     fn emit(
         &mut self,
         mut pair: Scheduled,
         settings: &Settings,
         metrics: &mut timing::Stats,
     ) -> Result<bool> {
+        if matches!(self.generation, Generation::Prediction) {
+            return self.emit_prediction(pair, settings, metrics);
+        }
         let multiplier = pair.slots;
         if pair.index < multiplier && !matches!(self.generation, Generation::Off) {
             let budget = pair.step * settings.fg_budget_percent / 100;
@@ -1754,9 +1806,8 @@ impl Playback {
         let processing_start = Instant::now();
         let warp_enabled = interpolate
             && !self.owns_presentation()
-            && settings.frame_warp
-            && settings.warp_strength > 0
-            && settings.warp_ms > 0;
+            && (matches!(self.generation, Generation::Prediction)
+                || (settings.frame_warp && settings.warp_strength > 0 && settings.warp_ms > 0));
         self.video.track_warp(
             frame,
             settings,
@@ -1889,42 +1940,53 @@ impl Playback {
                 let processed_at_capture = self.prepared_rtx.is_some()
                     || self.video.converted_anchors()
                     || (self.neural.is_some() && (!self.compare || settings.compare_neural));
-                return self.emit(
-                    Scheduled {
-                        anchor,
-                        previous,
-                        when: if processed_at_capture {
-                            // Allow capture-side processing to use half a slot without adding a full frame of latency.
-                            Instant::now().clamp(
-                                anchor.picture_received,
-                                anchor.picture_received
-                                    + if self.fg_timing(settings) != config::FgTiming::Standard {
-                                        step / 8
-                                    } else {
-                                        step / 2
-                                    },
-                            )
-                        } else {
+                let mut pair = Scheduled {
+                    anchor,
+                    previous,
+                    when: if processed_at_capture {
+                        // Allow capture-side processing to use half a slot without adding a full frame of latency.
+                        Instant::now().clamp(
+                            anchor.picture_received,
                             anchor.picture_received
-                        },
-                        step,
-                        slots,
-                        index: 1,
-                        missed: false,
-                        flow_ready: false,
-                        generated_ready: None,
-                        real_frame_due: None,
-                        last_submission: None,
-                        peak_cost: Duration::ZERO,
-                        capture_work: if processed_at_capture {
-                            processing_start.elapsed()
-                        } else {
-                            Duration::ZERO
-                        },
+                                + if self.fg_timing(settings) != config::FgTiming::Standard {
+                                    step / 8
+                                } else {
+                                    step / 2
+                                },
+                        )
+                    } else {
+                        anchor.picture_received
                     },
-                    settings,
-                    metrics,
-                );
+                    step,
+                    slots,
+                    index: 1,
+                    missed: false,
+                    flow_ready: false,
+                    generated_ready: None,
+                    real_frame_due: None,
+                    last_submission: None,
+                    peak_cost: Duration::ZERO,
+                    capture_work: if processed_at_capture {
+                        processing_start.elapsed()
+                    } else {
+                        Duration::ZERO
+                    },
+                };
+                if matches!(self.generation, Generation::Prediction) {
+                    let (presented, _) = self.present_timed(
+                        Some(Image::Anchor(anchor.index)),
+                        Some(anchor.input),
+                        settings,
+                        metrics,
+                        None,
+                    )?;
+                    if let Some(submitted) = presented {
+                        pair.when = submitted + step;
+                        self.scheduled = Some(pair);
+                    }
+                    return Ok(presented.is_some());
+                }
+                return self.emit(pair, settings, metrics);
             }
             metrics.skip(slots - 1);
         }
@@ -2818,6 +2880,16 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
         }
         let mut used = false;
         if showable && permit {
+            if matches!(playback.generation, Generation::Prediction)
+                && playback
+                    .scheduled
+                    .as_ref()
+                    .and_then(|pair| pair.anchor.picture_sequence)
+                    .is_some_and(|id| inbox.has_new_picture(id))
+                && let Some(pair) = playback.scheduled.take()
+            {
+                metrics.skip(pair.slots - pair.index);
+            }
             if let Some(pair) = &mut playback.scheduled
                 && pair
                     .anchor

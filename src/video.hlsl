@@ -214,10 +214,22 @@ float matchCost(float2 center, float2 shift) {
 
 float4 estimate(Vertex vertex) : SV_Target {
     float2 center = min(floor(vertex.position.xy) * 16 + 8, size - 1);
+    bool predicting = inputFormat != 0;
+    float2 hint = float2(int(inputFormat << 24) >> 24, int(inputFormat << 16) >> 24);
     float2 best = 0;
     float score = matchCost(center, best);
-    if (score < 0.006) return float4(0, 0, score, 1);
+    if (any(hint != 0)) {
+        // Coherent camera motion can break ties on low-detail tiles. Keep
+        // zero motion when the hint makes the actual match worse.
+        float hinted = matchCost(center, hint) - dot(abs(hint), float2(0.0008, 0.0008));
+        if (hinted <= score + 0.001) {
+            best = hint;
+            score = hinted;
+        }
+    }
+    if (score < 0.006) return float4(best, score, 1);
     float coarseStep = options == 0 ? 3 : (options == 1 ? 5 : 8);
+    if (predicting) coarseStep = options == 0 ? 3 : (options == 1 ? 4 : 6);
     [loop] for (int y = -2; y <= 2; ++y) {
         [loop] for (int x = -2; x <= 2; ++x) {
             float2 candidate = float2(x, y) * coarseStep;
@@ -239,6 +251,19 @@ float4 estimate(Vertex vertex) : SV_Target {
             }
         }
     }
+    if (predicting) {
+        float2 refined = best;
+        [loop] for (int ry = -1; ry <= 1; ++ry) {
+            [loop] for (int rx = -1; rx <= 1; ++rx) {
+                float2 candidate = refined + float2(rx, ry);
+                float candidateScore = matchCost(center, candidate);
+                if (candidateScore < score) {
+                    best = candidate;
+                    score = candidateScore;
+                }
+            }
+        }
+    }
     return float4(best, score, 1);
 }
 
@@ -247,6 +272,16 @@ float4 synthesize(Vertex vertex) : SV_Target {
     float3 flow = motionField.SampleLevel(smoothSampler, vertex.position.xy / (grid * 16), 0).xyz;
     float2 shift = flow.xy / size;
     float t = asfloat(inputFormat);
+    if (t > 1.0) {
+        float2 border = min(vertex.uv, 1.0 - vertex.uv);
+        float2 fade = smoothstep(0.0, 0.025, border);
+        float2 currentUv = saturate(vertex.uv - 2.0 * shift * (t - 1.0) * min(fade.x, fade.y));
+        float3 original = image1.SampleLevel(smoothSampler, vertex.uv, 0).rgb;
+        float3 predicted = image1.SampleLevel(smoothSampler, currentUv, 0).rgb;
+        float3 history = image0.SampleLevel(smoothSampler, saturate(currentUv - 2.0 * shift), 0).rgb;
+        float error = max(flow.z, lumaAt(abs(predicted - history)));
+        return float4(lerp(original, predicted, 1.0 - smoothstep(0.04, 0.16, error)), 1);
+    }
     float3 previous = image0.SampleLevel(smoothSampler, vertex.uv - shift * (2 * t), 0).rgb;
     float3 current = image1.SampleLevel(smoothSampler, vertex.uv + shift * (2 * (1 - t)), 0).rgb;
     // Equal-brightness colors can belong to different objects. Take the

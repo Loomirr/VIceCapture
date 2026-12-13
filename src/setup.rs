@@ -178,6 +178,7 @@ impl Playback {
         summary.push(fg.clone());
         if self.interpolating(s)
             && !self.owns_presentation()
+            && !self.video.predicting
             && s.frame_warp
             && s.warp_ms > 0
             && s.warp_strength > 0

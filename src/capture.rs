@@ -990,6 +990,16 @@ impl Inbox {
         Some(frame)
     }
 
+    pub fn has_new_picture(&self, last: u64) -> bool {
+        self.latest
+            .lock()
+            .unwrap()
+            .frame
+            .as_ref()
+            .and_then(|frame| frame.change)
+            .is_some_and(|change| change.sequence > last)
+    }
+
     pub fn lost_picture_since(&self, last: u64) -> bool {
         self.latest
             .lock()

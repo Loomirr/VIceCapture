@@ -96,9 +96,15 @@ pub enum FgTiming {
     Standard,
     LowLatency,
     Fastest,
+    RealFrameFirst,
 }
 
 impl FgTiming {
+    pub fn predicts(self, settings: &Settings) -> bool {
+        self.active(settings) == Self::RealFrameFirst
+            && matches!(settings.engine, Engine::Auto | Engine::Nvidia)
+    }
+
     pub fn active(self, settings: &Settings) -> Self {
         if !settings.vsync && settings.target_fps == FrameTarget::Fps90 {
             self

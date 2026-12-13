@@ -106,6 +106,17 @@ impl Video {
     pub fn warp_draws(&self) -> u64 {
         self.warp.as_ref().map_or(0, |w| w.draws)
     }
+    pub(super) fn prediction_hint(&self, mode: Mode) -> u32 {
+        let motion = self.warp.as_ref().map_or([0.; 2], |w| w.last_pan);
+        let x = (motion[0] * mode.width as f32 / (2 * W) as f32)
+            .round()
+            .clamp(-127., 127.) as i8;
+        let y = (motion[1] * mode.height as f32 / (2 * H) as f32)
+            .round()
+            .clamp(-127., 127.) as i8;
+        (1 << 16) | (u32::from(y as u8) << 8) | u32::from(x as u8)
+    }
+
     pub fn warp_failed(&self) -> bool {
         self.warp.as_ref().is_some_and(|w| w.failed)
     }

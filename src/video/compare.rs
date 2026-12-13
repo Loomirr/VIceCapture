@@ -226,6 +226,66 @@ mod tests {
 
     #[test]
     #[ignore = "requires an explicitly selected GPU"]
+    fn optical_flow_predicts_a_future_frame_without_a_future_input() -> Result<()> {
+        hidden_video(|mut video| {
+            let settings = Settings {
+                width: 640,
+                height: 360,
+                ..Default::default()
+            };
+            let mode = Mode::pattern(&settings);
+            video.set_mode(mode)?;
+            video.prepare_flow()?;
+            let width = mode.width as usize;
+            let height = mode.height as usize;
+            let picture = |offset: usize, seq| {
+                let mut bytes = vec![255; width * height * 4];
+                for y in 0..height {
+                    for x in 0..width {
+                        let sx = (x + width - offset) % width;
+                        let i = (y * width + x) * 4;
+                        let tile = (sx / 16 + y / 12 * 53) as u32;
+                        let shade = (tile
+                            .wrapping_mul(0x9e3779b9)
+                            .rotate_left(13)
+                            .wrapping_mul(0x85ebca6b)
+                            >> 25) as u8;
+                        bytes[i..i + 3].fill(40 + shade);
+                    }
+                }
+                Frame::from_pattern(mode, bytes, seq)
+            };
+            let mut first = picture(0, 1);
+            first.timestamp = 0;
+            let mut second = picture(12, 2);
+            second.timestamp = 333333;
+            video.track_warp(&first, &settings, true, true)?;
+            video.upload(&first, 0)?;
+            video.track_warp(&second, &settings, true, false)?;
+            video.upload(&second, 1)?;
+            video.optical_flow(0, 1, crate::config::Quality::High, 5, 3, true)?;
+            let frames = video.frames.as_ref().unwrap();
+            let predicted = readback(&video, &frames.generated.raw)?;
+            let held = readback(&video, &frames.anchors[1].raw)?;
+            video.upload(&picture(20, 3), 0)?;
+            let truth = readback(&video, &video.frames.as_ref().unwrap().anchors[0].raw)?;
+            let error = |pixels: &[u8]| -> u64 {
+                (20..height - 20)
+                    .flat_map(|y| (40..width - 40).map(move |x| (y * width + x) * 4))
+                    .map(|i| u64::from(pixels[i].abs_diff(truth[i])))
+                    .sum()
+            };
+            let hold_error = error(&held);
+            let prediction_error = error(&predicted);
+            eprintln!("Hold error {hold_error}, prediction error {prediction_error}");
+            assert!(prediction_error * 4 < hold_error * 3);
+            assert_eq!(predicted[..4], held[..4]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly selected GPU"]
     fn camera_warp_predicts_a_pan_and_stops_on_reversal() -> Result<()> {
         hidden_video(|mut video| {
             let mut settings = Settings {
