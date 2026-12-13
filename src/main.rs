@@ -770,6 +770,7 @@ impl Playback {
             before.duplicate_threshold,
             before.fg_budget_percent,
             before.vfg_rate_priority,
+            before.fg_timing,
         ) != (
             next.cadence,
             next.target_fps,
@@ -777,6 +778,7 @@ impl Playback {
             next.duplicate_threshold,
             next.fg_budget_percent,
             next.vfg_rate_priority,
+            next.fg_timing,
         ) {
             self.reset_pacing();
         }
@@ -1310,6 +1312,14 @@ impl Playback {
         Ok((submitted, output_work))
     }
 
+    fn fg_timing(&self, settings: &Settings) -> config::FgTiming {
+        if matches!(self.generation, Generation::Nvidia(_)) {
+            settings.fg_timing.active(settings)
+        } else {
+            config::FgTiming::Standard
+        }
+    }
+
     fn emit(
         &mut self,
         mut pair: Scheduled,
@@ -1402,6 +1412,9 @@ impl Playback {
                     pair.when += pair.step;
                     if let Some(window) = &recovery {
                         pair.when = window.next(pair.index, pair.when, submitted);
+                    }
+                    if self.fg_timing(settings) == config::FgTiming::LowLatency {
+                        pair.when = pair.when.max(submitted + pair.step * 2 / 3);
                     }
                     pair.generated_ready = None;
                     self.scheduled = Some(pair);
@@ -1848,8 +1861,15 @@ impl Playback {
                         previous,
                         when: if processed_at_capture {
                             // Allow capture-side processing to use half a slot without adding a full frame of latency.
-                            Instant::now()
-                                .clamp(anchor.picture_received, anchor.picture_received + step / 2)
+                            Instant::now().clamp(
+                                anchor.picture_received,
+                                anchor.picture_received
+                                    + if self.fg_timing(settings) != config::FgTiming::Standard {
+                                        step / 8
+                                    } else {
+                                        step / 2
+                                    },
+                            )
                         } else {
                             anchor.picture_received
                         },

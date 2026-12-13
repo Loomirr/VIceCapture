@@ -89,6 +89,25 @@ pub enum FrameTarget {
     Fps120,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum FgTiming {
+    #[default]
+    Standard,
+    LowLatency,
+    Fastest,
+}
+
+impl FgTiming {
+    pub fn active(self, settings: &Settings) -> Self {
+        if !settings.vsync && settings.target_fps == FrameTarget::Fps90 {
+            self
+        } else {
+            Self::Standard
+        }
+    }
+}
+
 impl FrameTarget {
     pub fn fps(self) -> Option<u32> {
         match self {
@@ -406,6 +425,7 @@ pub struct Settings {
     pub fg_budget_percent: u32,
     pub fg_scene_detection: bool,
     pub fg_deghost_strength: u32,
+    pub fg_timing: FgTiming,
     pub frame_warp: bool,
     pub warp_ms: u32,
     pub warp_strength: u32,
@@ -544,6 +564,7 @@ impl Default for Settings {
             fg_budget_percent: 100,
             fg_scene_detection: true,
             fg_deghost_strength: default_deghost_strength(),
+            fg_timing: FgTiming::Standard,
             frame_warp: false,
             warp_ms: 8,
             warp_strength: 70,

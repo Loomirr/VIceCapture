@@ -283,6 +283,10 @@ pub const PAGES: [&[Field]; 8] = [
             "Ghost reduction", "Reduce doubled edges on generated frames. Zero disables it.",
             fg_deghost_strength, 0, 100
         ).when(|s| s.framegen && s.engine != Engine::Xess).quick(super::Quick::FrameGen),
+        choices!(
+            "Presentation timing", "Earlier frames trade even spacing for lower latency. Applies at Target 90 with VSync off.", fg_timing,
+            ["Standard" => crate::config::FgTiming::Standard, "Low latency" => crate::config::FgTiming::LowLatency, "Fastest" => crate::config::FgTiming::Fastest]
+        ).when(|s| s.framegen && matches!(s.engine, Engine::Auto | Engine::Nvidia) && s.target_fps.fps() == Some(90)).advanced(),
         toggle!("Frame Warp (experimental)", "Predict steady camera turns from video motion.", frame_warp).when(|s| s.framegen && s.engine != Engine::Xess).quick(super::Quick::FrameGen),
         slider!("Prediction (ms)", "Look ahead up to one source frame.", warp_ms, 0, 33).when(|s| s.framegen && s.engine != Engine::Xess && s.frame_warp).quick(super::Quick::FrameGen),
         slider!("Warp strength", "Reduce if turns overshoot when you stop.", warp_strength, 0, 100).when(|s| s.framegen && s.engine != Engine::Xess && s.frame_warp).quick(super::Quick::FrameGen),

@@ -62,6 +62,8 @@ pub struct Effects {
     #[serde(default = "crate::config::default_deghost_strength")]
     fg_deghost_strength: u32,
     #[serde(default)]
+    fg_timing: crate::config::FgTiming,
+    #[serde(default)]
     frame_warp: bool,
     #[serde(default = "default_warp_ms")]
     warp_ms: u32,
@@ -144,6 +146,7 @@ impl Effects {
             fg_budget_percent: settings.fg_budget_percent,
             fg_scene_detection: settings.fg_scene_detection,
             fg_deghost_strength: settings.fg_deghost_strength,
+            fg_timing: settings.fg_timing,
             frame_warp: settings.frame_warp,
             warp_ms: settings.warp_ms,
             warp_strength: settings.warp_strength,
@@ -195,6 +198,7 @@ impl Effects {
         settings.fg_budget_percent = self.fg_budget_percent;
         settings.fg_scene_detection = self.fg_scene_detection;
         settings.fg_deghost_strength = self.fg_deghost_strength;
+        settings.fg_timing = self.fg_timing;
         settings.frame_warp = self.frame_warp;
         settings.warp_ms = self.warp_ms;
         settings.warp_strength = self.warp_strength;
@@ -392,6 +396,7 @@ pub fn defaults() -> Vec<Profile> {
         fg_budget_percent: 100,
         fg_scene_detection: true,
         fg_deghost_strength: crate::config::default_deghost_strength(),
+        fg_timing: Default::default(),
         frame_warp: false,
         warp_ms: 8,
         warp_strength: 70,
