@@ -907,6 +907,7 @@ impl Inbox {
 
     pub fn track(&self, settings: &Settings, observing: bool) {
         let t = if observing
+            || (settings.idle_pause_minutes > 0 && settings.idle_pause_watch_picture)
             || (settings.stats && settings.hud_timing)
             || (settings.framegen
                 && (settings.target_fps.fps().is_some()
@@ -1359,6 +1360,7 @@ mod tests {
         };
         let hidden_hud = Settings {
             stats: false,
+            idle_pause_minutes: 0,
             ..settings.clone()
         };
         inbox.track(&hidden_hud, true);
@@ -1366,6 +1368,13 @@ mod tests {
         assert!(threshold().is_finite());
         inbox.track(&hidden_hud, false);
         assert!(threshold().is_nan());
+        let idle_detection = Settings {
+            idle_pause_minutes: 5,
+            idle_pause_watch_picture: true,
+            ..hidden_hud
+        };
+        inbox.track(&idle_detection, false);
+        assert!(threshold().is_finite());
         inbox.track(&settings, false);
         let mode = Mode::pattern(&settings);
         let mut previous = None;

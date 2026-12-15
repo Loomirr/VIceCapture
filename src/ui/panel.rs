@@ -1994,6 +1994,60 @@ pub(super) unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "requires an explicitly selected GPU"]
+    fn pause_button_releases_effects_and_restores_the_profile() -> Result<()> {
+        let adapter = std::env::var("VICE_CAPTURE_TEST_ADAPTER")?;
+        let mut settings = Settings {
+            width: 640,
+            height: 360,
+            framegen: true,
+            engine: crate::config::Engine::OpticalFlow,
+            scale: Scale::Fsr1,
+            ..Settings::default()
+        };
+        settings.profiles.push(crate::profiles::Profile::capture(
+            "Console".into(),
+            &settings,
+        ));
+        settings.preferred_profile = Some(settings.profiles.len() - 1);
+        let ui = Ui::background_test(&settings, Some((640, 360)))?;
+        let mut playback =
+            crate::Playback::new(crate::video::Video::new(ui.video_window, Some(&adapter))?);
+        playback.set_mode(crate::capture::Mode::pattern(&settings), &settings)?;
+        for paused in [true, false] {
+            let x = isize::try_from((PAUSE_LEFT + PAUSE_RIGHT) / 2)?;
+            for bar in [ui.dock, ui.toolbar] {
+                unsafe {
+                    SetWindowPos(
+                        bar,
+                        None,
+                        0,
+                        0,
+                        BAR_WIDTH,
+                        BAR_HEIGHT,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )?;
+                    SendMessageW(bar, WM_LBUTTONUP, None, Some(LPARAM(x + (68 << 16))));
+                }
+                assert!(
+                    ui.commands()
+                        .iter()
+                        .any(|command| matches!(command, Command::PauseEffects))
+                );
+            }
+            playback.set_effects_paused(paused, &settings)?;
+            assert_eq!(playback.interpolating(&settings), !paused);
+            assert_eq!(
+                playback.preview_filter(&settings),
+                if paused { Scale::Linear } else { Scale::Fsr1 }
+            );
+            assert!(settings.framegen);
+            assert_eq!(settings.scale, Scale::Fsr1);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn toolbar_adjustments_use_the_selected_filter_and_saved_profile() -> Result<()> {
         let mut s = Settings {
             rtx: true,

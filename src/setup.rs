@@ -142,6 +142,20 @@ impl Playback {
         } else {
             format!("{feed} → {color}")
         }];
+        if self.effects_paused {
+            let (w, h) = self.video.presentation_size();
+            return Summary {
+                headline: format!("{feed} · Effects paused"),
+                lines: [
+                    format!("{w}×{h} preview · {color}"),
+                    format!("Effects paused · {:.1} FPS out", rates.output),
+                    "Linear scaling".into(),
+                    "Off".into(),
+                    "Off".into(),
+                    "Recording settings still apply".into(),
+                ],
+            };
+        }
         if let Some(rtx) = effect("RTX VSR", view.rtx) {
             summary.push(rtx);
         }

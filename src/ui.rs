@@ -71,6 +71,7 @@ pub enum Command {
     Fullscreen,
     Escape,
     FrameGen,
+    PauseEffects,
     Rtx,
     Neural,
     Adjust(Quick),
@@ -100,6 +101,8 @@ const BAR_WIDTH: i32 = 806;
 const BAR_HEIGHT: i32 = 80;
 const REFRESH_LEFT: i32 = 12;
 const REFRESH_RIGHT: i32 = 114;
+const PAUSE_LEFT: i32 = 120;
+const PAUSE_RIGHT: i32 = 249;
 const SETUP_ROW: i32 = 19;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quick {
@@ -145,6 +148,7 @@ pub struct View {
     pub compact_reading: String,
     pub fullscreen: bool,
     pub framegen: bool,
+    pub effects_paused: bool,
     pub target: crate::config::FrameTarget,
     pub fg_multiplier: u32,
     pub rtx: EffectState,
@@ -204,6 +208,7 @@ impl View {
             dock_stats: Vec::new(),
             fullscreen: false,
             framegen: false,
+            effects_paused: false,
             target: settings.target_fps,
             fg_multiplier: if settings.engine.experimental() {
                 2
@@ -1684,6 +1689,8 @@ unsafe extern "system" fn toolbar_proc(
                             let action =
                                 if y < BAR_HEIGHT && (REFRESH_LEFT..REFRESH_RIGHT).contains(&x) {
                                     Command::ResyncCapture
+                                } else if y < BAR_HEIGHT && (PAUSE_LEFT..PAUSE_RIGHT).contains(&x) {
+                                    Command::PauseEffects
                                 } else {
                                     Command::Setup
                                 };
@@ -1856,8 +1863,21 @@ fn draw_toolbar(surface: &Canvas, view: &View) {
     let refresh = canvas.rect(REFRESH_LEFT, 56, REFRESH_RIGHT, BAR_HEIGHT - 3);
     canvas.round(refresh, 8, BUTTON, STROKE);
     canvas.text(refresh, "Refresh card", BLUE, 12, 650, true);
+    let pause = canvas.rect(PAUSE_LEFT, 56, PAUSE_RIGHT, BAR_HEIGHT - 3);
+    let (label, fill, text) = if view.effects_paused {
+        ("Resume effects", PINK, BLACK)
+    } else {
+        ("Pause effects", BUTTON, BLUE)
+    };
+    canvas.round(
+        pause,
+        8,
+        fill,
+        if view.effects_paused { PINK } else { STROKE },
+    );
+    canvas.text(pause, label, text, 12, 650, true);
     canvas.text(
-        canvas.rect(REFRESH_RIGHT + 10, 54, BAR_WIDTH - 78, BAR_HEIGHT - 2),
+        canvas.rect(PAUSE_RIGHT + 10, 54, BAR_WIDTH - 78, BAR_HEIGHT - 2),
         &view.setup.headline,
         WHITE,
         13,

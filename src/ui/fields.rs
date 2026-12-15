@@ -60,7 +60,7 @@ pub struct Field {
 pub fn sections(page: usize) -> &'static [&'static str] {
     match page {
         RTX => &["Scaling & HDR", "RTX", "DLSS 5", "Finishing"],
-        2 => &["Window", "Sound", "Clips"],
+        2 => &["Window", "Sound", "Clips", "Idle pause"],
         CAPTURE => &["Video", "Audio"],
         _ => &[],
     }
@@ -489,6 +489,16 @@ pub const PAGES: [&[Field]; 8] = [
             "Match the monitor’s refresh to reduce tearing.",
             vsync
         ),
+        number!(
+            "Pause effects after (minutes)",
+            "0 turns idle pause off. Activity automatically resumes effects.",
+            idle_pause_minutes, |v| v <= 120, "Enter 0 to 120 minutes"
+        ).section("Idle pause"),
+        toggle!(
+            "Count capture motion as activity",
+            "Use picture changes as well as Windows keyboard and mouse input. Useful for console controllers.",
+            idle_pause_watch_picture
+        ).when(|s| s.idle_pause_minutes > 0).section("Idle pause"),
         slider!("HDMI volume", "Playback volume · 0–100%", volume, 0, 100).section("Sound").quick(super::Quick::Volume),
         number!(
             "Audio delay",

@@ -362,6 +362,8 @@ pub struct Settings {
     pub render_adapter: Option<String>,
     pub auto_capture_mode: bool,
     pub auto_reconnect: bool,
+    pub idle_pause_minutes: u32,
+    pub idle_pause_watch_picture: bool,
     pub device: String,
     pub width: u32,
     pub height: u32,
@@ -501,6 +503,8 @@ impl Default for Settings {
             render_adapter: None,
             auto_capture_mode: false,
             auto_reconnect: true,
+            idle_pause_minutes: 5,
+            idle_pause_watch_picture: true,
             device: "Elgato HD60 X".into(),
             width: 1920,
             height: 1080,
@@ -947,6 +951,10 @@ impl Args {
         ensure!(
             (1..=25).contains(&settings.volume_step),
             "Volume shortcut step must be 1–25%"
+        );
+        ensure!(
+            settings.idle_pause_minutes <= 120,
+            "Idle pause must be between 0 and 120 minutes"
         );
         ensure!(
             settings.audio_delay_ms <= 500,

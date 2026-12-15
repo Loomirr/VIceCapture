@@ -4,6 +4,7 @@ mod audio;
 mod capture;
 mod chrome;
 mod config;
+mod effects_pause;
 mod experimental;
 mod looks;
 mod neural_setup;
@@ -431,6 +432,7 @@ struct Playback {
     mode: Option<Mode>,
     native_mode: Option<Mode>,
     generation: Generation,
+    effects_paused: bool,
     fg_error: Option<String>,
     previous: Option<Anchor>,
     scheduled: Option<Scheduled>,
@@ -467,6 +469,7 @@ impl Playback {
             mode: None,
             native_mode: None,
             generation: Generation::Off,
+            effects_paused: false,
             fg_error: None,
             previous: None,
             scheduled: None,
@@ -506,7 +509,7 @@ impl Playback {
     }
 
     fn preview_filter(&self, settings: &Settings) -> Scale {
-        if self.compare && !settings.compare_filter {
+        if self.effects_paused || self.compare && !settings.compare_filter {
             Scale::Linear
         } else {
             settings.scale
@@ -514,6 +517,12 @@ impl Playback {
     }
 
     fn toolbar_effects(&self, view: &mut ui::View, settings: &Settings) {
+        view.effects_paused = self.effects_paused;
+        if self.effects_paused {
+            view.rtx = ui::EffectState::Off;
+            view.neural = ui::EffectState::Off;
+            return;
+        }
         let state = |selected: bool,
                      running: bool,
                      loading: bool,
@@ -561,6 +570,9 @@ impl Playback {
         );
     }
     fn generation_status(&self, settings: &Settings) -> String {
+        if self.effects_paused {
+            return "Effects paused".into();
+        }
         if self.compare && !settings.compare_fg {
             return "Frame generation off in split view".into();
         }
@@ -587,7 +599,32 @@ impl Playback {
         status
     }
 
+    fn set_effects_paused(&mut self, paused: bool, settings: &Settings) -> Result<()> {
+        if self.effects_paused == paused {
+            return Ok(());
+        }
+        self.effects_paused = paused;
+        if self.trial.active() {
+            self.trial.stop("Test canceled · effects pause changed");
+        }
+        if self.compare {
+            self.set_compare(false, settings)?;
+        }
+        if let Some(mode) = self.mode {
+            // Rebuild the video pipeline without reopening capture or resetting clip history.
+            self.set_mode(mode, settings)?;
+        }
+        Ok(())
+    }
+
     fn set_mode(&mut self, mode: Mode, settings: &Settings) -> Result<()> {
+        let bypassed;
+        let settings = if self.effects_paused {
+            bypassed = effects_pause::picture_without_effects(settings);
+            &bypassed
+        } else {
+            settings
+        };
         self.generation = Generation::Off;
         self.rtx = None;
         self.neural = None;
@@ -626,6 +663,9 @@ impl Playback {
         }
     }
     fn configure_neural(&mut self, settings: &Settings) {
+        if self.effects_paused && settings.neural {
+            return;
+        }
         self.neural = None;
         self.neural_input = None;
         self.neural_status.clear();
@@ -665,6 +705,9 @@ impl Playback {
     }
 
     fn effects_changed(&mut self, before: &Settings, next: &Settings) -> Result<()> {
+        if self.effects_paused {
+            return Ok(());
+        }
         let mut regrade_hdr = None;
         let was_xess = self.owns_presentation();
         if let Some(mode) = self.mode
@@ -859,6 +902,9 @@ impl Playback {
         }
     }
     fn configure_generation(&mut self, settings: &Settings) {
+        if self.effects_paused && settings.framegen {
+            return;
+        }
         self.quality_recovery = Default::default();
         self.configure_generation_at(settings, None);
     }
@@ -953,6 +999,9 @@ impl Playback {
     }
 
     fn configure_rtx(&mut self, settings: &Settings) {
+        if self.effects_paused && settings.rtx {
+            return;
+        }
         self.clear_prepared_pair();
         self.rtx = None;
         self.rtx_request = None;
@@ -2202,6 +2251,8 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
     let mut last_waiting = true;
     let mut hitch_notice = None;
     let mut neural_setup: Option<mpsc::Receiver<Result<()>>> = None;
+    let mut effects_pause = effects_pause::IdlePause::new(Instant::now());
+    let mut next_idle_check = Instant::now();
     loop {
         if !ui.pump() || end.is_some_and(|end| Instant::now() >= end) {
             break;
@@ -2233,6 +2284,13 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
 
         let mut commands = ui.commands();
         let now = Instant::now();
+        if timed.is_none()
+            && now >= next_idle_check
+            && !commands.iter().any(|c| matches!(c, Command::PauseEffects))
+        {
+            next_idle_check = now + Duration::from_millis(250);
+            effects_pause.poll(now, &settings, &inbox);
+        }
         if commands.is_empty()
             && settings.auto_reconnect
             && ((!args.test_pattern && timed.is_none()) || args.test_pattern_dropout)
@@ -2293,7 +2351,10 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
             }
             match command {
                 Command::Compare(held) => {
-                    let compare = held && ui.panel.is_none() && !playback.trial.active();
+                    let compare = held
+                        && !playback.effects_paused
+                        && ui.panel.is_none()
+                        && !playback.trial.active();
                     if compare != playback.compare {
                         if let Err(error) = playback.set_compare(compare, &settings) {
                             eprintln!("Comparison unavailable · {error:#}");
@@ -2371,7 +2432,9 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     }
                 }
                 Command::Benchmark => {
-                    if playback.trial.active() {
+                    if playback.effects_paused {
+                        playback.trial.stop("Resume effects to compare RTX latency");
+                    } else if playback.trial.active() {
                         playback.cancel_trial(&settings, "Test canceled");
                     } else if reported_fault.is_some() || playback.previous.is_none() {
                         playback
@@ -2408,6 +2471,10 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                         ui.fullscreen(false)?;
                         redraw = true;
                     }
+                }
+                Command::PauseEffects => {
+                    effects_pause.toggle(Instant::now());
+                    ui.reveal();
                 }
                 Command::FrameGen => {
                     settings.framegen = !settings.framegen;
@@ -2714,7 +2781,11 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     settings.volume,
                     muted,
                     settings.audio_delay_ms,
-                    settings.night_strength,
+                    if playback.effects_paused {
+                        0
+                    } else {
+                        settings.night_strength
+                    },
                 );
             }
             ui.view(|view| {
@@ -2741,6 +2812,32 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                     settings.fg_multiplier
                 };
             });
+        }
+        if playback.effects_paused != effects_pause.paused() {
+            playback.set_effects_paused(effects_pause.paused(), &settings)?;
+            if let Some(audio) = &monitor {
+                audio.set(
+                    settings.volume,
+                    muted,
+                    settings.audio_delay_ms,
+                    if playback.effects_paused {
+                        0
+                    } else {
+                        settings.night_strength
+                    },
+                );
+            }
+            metrics.reset_rates(inbox.counts());
+            ui.view(|view| {
+                view.framegen = playback.interpolating(&settings);
+                view.xess_presentation = playback.owns_presentation();
+                view.comparing = playback.compare;
+                view.scale = playback
+                    .video
+                    .output_filter(playback.preview_filter(&settings));
+                playback.toolbar_effects(view, &settings);
+            });
+            redraw = true;
         }
         if let Some(update) = inbox.take_update() {
             match update {
@@ -2781,7 +2878,16 @@ fn preview(args: Args, mut settings: Settings, config_path: &Path) -> Result<()>
                             monitor = open_audio(&args, &next, muted, &replay.sound)?;
                         }
                         if let Some(audio) = &monitor {
-                            audio.set(next.volume, muted, next.audio_delay_ms, next.night_strength);
+                            audio.set(
+                                next.volume,
+                                muted,
+                                next.audio_delay_ms,
+                                if playback.effects_paused {
+                                    0
+                                } else {
+                                    next.night_strength
+                                },
+                            );
                         }
                         settings = next;
                         inbox.track(&settings, ui.observing());
